@@ -12,22 +12,59 @@ const path = require('path');
 const crypto = require('crypto');
 const { now, atomicWrite, sha1 } = require('../core/util');
 const { AppError, CODES } = require('../core/errors');
+const { stateName } = require('../core/geo');
+
+// Optional trailing metadata on a proxy line:
+//   http://user:pass@1.2.3.4:8080#state=virginia&city=norfolk&session=isp1
+//   host:port:user:pass?geo_state=va
+// The fragment is stripped before the socket URL is built (a `#` in the proxy
+// URL would otherwise corrupt auth) but it still feeds parseProxyGeo, which is
+// the only way a Static ISP exit can prove its state.
+const META_KEYS = ['state', 'geo_state', 'st', 'region', 'country', 'cc', 'city', 'session', 'sessid', 'sid'];
+
+function parseMeta(q) {
+  const out = {};
+  for (const part of String(q || '').split(/[&;,]/)) {
+    const m = part.match(/^\s*([A-Za-z_]+)\s*=\s*([^&;,\s]+)\s*$/);
+    if (!m) continue;
+    const key = m[1].toLowerCase();
+    if (!META_KEYS.includes(key)) continue;
+    let val = m[2];
+    try { val = decodeURIComponent(val); } catch (e) { /* keep raw */ }
+    if (!val) continue;
+    if (key === 'state' || key === 'geo_state' || key === 'st' || key === 'region') out.state = val;
+    else if (key === 'country' || key === 'cc') out.country = val;
+    else if (key === 'city') out.city = val;
+    else out.session = val;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function splitMeta(line) {
+  const m = String(line).match(/^(.*?)[#?]([^#?]*)$/);
+  if (!m) return { line, meta: null };
+  const meta = parseMeta(m[2]);
+  if (!meta) return { line, meta: null };
+  return { line: m[1], meta };
+}
 
 function parseProxyLine(line) {
-  const s = String(line || '').trim();
+  const split = splitMeta(String(line || '').trim());
+  const s = split.line.trim();
   if (!s || s.startsWith('#')) return null;
+  const withMeta = px => (split.meta ? { ...px, meta: split.meta } : px);
   if (/^(https?|socks5h?):\/\//i.test(s)) {
     try {
       const u = new URL(s);
       const socks = /^socks/i.test(u.protocol);
-      return {
+      return withMeta({
         host: u.hostname,
         port: Number(u.port) || (socks ? 1080 : 7777),
         u: decodeURIComponent(u.username || ''),
         p: decodeURIComponent(u.password || ''),
         kind: socks ? 'socks5' : 'http',
         explicit: true,
-      };
+      });
     } catch (e) {
       return null;
     }
@@ -35,17 +72,17 @@ function parseProxyLine(line) {
   const parts = s.split(':');
   if (parts.length >= 4 && /^\d+$/.test(parts[1])) {
     const kind = /^socks/i.test(parts[0]) ? 'socks5' : 'http';
-    return { host: parts[0], port: Number(parts[1]), u: parts[2], p: parts.slice(3).join(':'), kind, explicit: true };
+    return withMeta({ host: parts[0], port: Number(parts[1]), u: parts[2], p: parts.slice(3).join(':'), kind, explicit: true });
   }
   if (parts.length === 2 && /^\d+$/.test(parts[1])) {
-    return { host: parts[0], port: Number(parts[1]), u: '', p: '', kind: /^socks/i.test(parts[0]) ? 'socks5' : 'http', explicit: true };
+    return withMeta({ host: parts[0], port: Number(parts[1]), u: '', p: '', kind: /^socks/i.test(parts[0]) ? 'socks5' : 'http', explicit: true });
   }
   if (parts.length === 2) {
-    return { host: 'pr.oxylabs.io', port: 7777, u: parts[0], p: parts[1], kind: 'http', explicit: false };
+    return withMeta({ host: 'pr.oxylabs.io', port: 7777, u: parts[0], p: parts[1], kind: 'http', explicit: false });
   }
   if (parts.length === 3 && /@/.test(parts[0])) {
     const [user, pass] = parts[0].split('@');
-    return { host: parts[1], port: Number(parts[2]), u: user, p: pass, kind: 'http', explicit: true };
+    return withMeta({ host: parts[1], port: Number(parts[2]), u: user, p: pass, kind: 'http', explicit: true });
   }
   return null;
 }
@@ -85,20 +122,63 @@ function citySuffix(city) {
 // Gateway usernames encode geo and the rotating session, e.g.
 // `user-country-us-state-virginia-asn-123-session-abcd-lifetime-10`. Reading it
 // is the only way to prove a static `host:port:user:pass` exit is in-metro.
+//
+// Every major provider spells the same three facts differently:
+//   SocksNode  country-us-state-virginia-session-x-lifetime-60
+//   BrightData -country-us-state-va-session-x
+//   Oxylabs    -cc-us-st-virginia-sessid-x
+//   Decodo     -region-va-sid-x
+//   Static ISP (no geo in username) -> `#state=virginia&session=isp1` fragment
+// `state` is always returned as the full lowercase name ("virginia"), because
+// that is what pickSameGeo() and identity --auto-pin compare against.
+const STATE_KEYS = ['state', 'st', 'region'];
+const COUNTRY_KEYS = ['country', 'cc', 'geo'];
+const CITY_KEYS = ['city'];
+const SESSION_KEYS = ['session', 'sessid', 'sid'];
+
+function canonicalState(raw) {
+  if (!raw) return null;
+  const t = String(raw).toLowerCase().replace(/[_-]+/g, ' ').trim();
+  if (!t) return null;
+  // Two-letter USPS code -> full name; anything else is already a name.
+  if (t.length === 2) return stateName(t) || t;
+  return t;
+}
+
+function tokenAfter(tokens, keys) {
+  for (let i = 0; i < tokens.length - 1; i++) {
+    if (keys.includes(tokens[i])) return tokens[i + 1];
+  }
+  return null;
+}
+
 function parseProxyGeo(px) {
+  const meta = (px && px.meta) || null;
+  if (meta && (meta.country || meta.state || meta.city || meta.session)) {
+    const fromMeta = {
+      country: meta.country ? String(meta.country).toLowerCase() : null,
+      state: canonicalState(meta.state),
+      city: meta.city ? String(meta.city).toLowerCase().replace(/[-_]/g, ' ') : null,
+      session: meta.session ? String(meta.session) : null,
+      source: 'meta',
+    };
+    if (fromMeta.country || fromMeta.state || fromMeta.city) return fromMeta;
+  }
   const u = String((px && px.u) || '');
   if (!u) return null;
-  const country = (u.match(/(?:^|-)country-([a-z]{2})(?=-|$)/i) || [])[1];
-  // state may be followed by -asn-, -city-, -session- or -lifetime-.
-  const state = (u.match(/(?:^|-)state-([a-z][a-z_]*?)(?=-asn-|-city-|-session-|-lifetime-|$)/i) || [])[1];
-  const city = (u.match(/(?:^|-)city-([a-z][a-z_-]*?)(?=-asn-|-session-|-lifetime-|$)/i) || [])[1];
-  const session = (u.match(/(?:^|-)session-([A-Za-z0-9]+)/i) || [])[1];
+  const tokens = u.toLowerCase().split('-').filter(Boolean);
+  const country = tokenAfter(tokens, COUNTRY_KEYS);
+  const rawState = tokenAfter(tokens, STATE_KEYS);
+  const city = tokenAfter(tokens, CITY_KEYS);
+  const session = tokenAfter(tokens, SESSION_KEYS);
+  const state = canonicalState(rawState);
   if (!country && !state) return null;
   return {
-    country: country ? country.toLowerCase() : null,
-    state: state ? state.toLowerCase().replace(/_/g, ' ') : null,
-    city: city ? city.toLowerCase().replace(/[-_]/g, ' ') : null,
+    country: country ? String(country).toLowerCase() : null,
+    state,
+    city: city ? String(city).replace(/[-_]/g, ' ') : null,
     session: session || null,
+    source: 'username',
   };
 }
 
@@ -213,7 +293,13 @@ class ProxyPool {
     const base = top[this.used++ % top.length];
     const ttl = Number(opts.ttl || 1800);
     const city = citySuffix(opts.city);
-    const suffix = base.explicit ? '' : `${city}-sessid-${crypto.randomBytes(4).toString('hex')}-sesstime-${ttl}`;
+    // Only Oxylabs-style `user:pass` lines get the dynamic `-sessid-…-sesstime-…`
+    // suffix. Appending it to a static ISP credential (or to a username that
+    // already pins its own session) is what returns 407 Proxy Authentication
+    // Required on every non-SocksNode provider.
+    const geo = parseProxyGeo(base);
+    const pinsOwnSession = !!(geo && geo.session) || !!(base.meta && base.meta.session);
+    const suffix = (base.explicit || pinsOwnSession) ? '' : `${city}-sessid-${crypto.randomBytes(4).toString('hex')}-sesstime-${ttl}`;
     return { ...base, u: base.u ? base.u + suffix : base.u, key: base.key };
   }
 
@@ -286,11 +372,17 @@ class ProxyPool {
   stats() {
     return this.items.map(px => {
       const h = this.health[px.key] || {};
+      const geo = /** @type {{ country?: string|null, state?: string|null, city?: string|null, session?: string|null, source?: string|null }} */ (parseProxyGeo(px) || {});
       return {
         key: px.key,
         host: px.host,
         port: px.port,
         kind: px.kind,
+        country: geo.country || null,
+        state: geo.state || null,
+        city: geo.city || null,
+        session: geo.session || null,
+        geoSource: geo.source || null,
         ok: Number(h.ok) || 0,
         fail: Number(h.fail) || 0,
         quota: Number(h.quota) || 0,
@@ -302,10 +394,16 @@ class ProxyPool {
   }
 
   summary() {
+    const byState = {};
+    for (const row of this.stats()) {
+      if (!row.state) continue;
+      byState[row.state] = (byState[row.state] || 0) + 1;
+    }
     return {
       total: this.items.length,
       alive: this.alive().length,
       dead: this.stats().filter(x => !x.alive).length,
+      byState,
     };
   }
 }
@@ -324,4 +422,4 @@ function requireProxies(pool) {
   return pool;
 }
 
-module.exports = { ProxyPool, parseProxies, parseProxyLine, requireProxies, keyOf, citySlug, citySuffix, parseProxyGeo };
+module.exports = { ProxyPool, parseProxies, parseProxyLine, requireProxies, keyOf, citySlug, citySuffix, parseProxyGeo, parseMeta, canonicalState };

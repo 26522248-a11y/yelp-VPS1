@@ -1132,7 +1132,8 @@ async function cmdProxies(ctx) {
   const file = f.out ? path.resolve(ctx.root, f.out) : (ctx.cfg.proxiesFile || path.join(ctx.root, 'proxies.txt'));
 
   if (action === 'status') {
-    const pool = ProxyPool.fromFile(file).summary();
+    const poolObj = ProxyPool.fromFile(file);
+    const pool = poolObj.summary();
     let balance = null;
     let balanceError = null;
     if (key) {
@@ -1147,9 +1148,10 @@ async function cmdProxies(ctx) {
         keyHint: keyHint(key) || 'none',
         alive: pool.alive,
         total: pool.total,
+        states: Object.keys(pool.byState || {}).sort().join(',') || 'none',
         remainingGb: balance ? balance.remainingGb : 'n/a',
       },
-      data: { file, proxies: pool, balance, balanceError },
+      data: { file, proxies: pool, sessions: poolObj.stats(), balance, balanceError },
       next: key
         ? ['node agent/bin/cli.js proxies --action ensure --json']
         : ['# set SOCKSNODE_API_KEY or agent/data/socksnode.json, then retry'],
@@ -1244,6 +1246,39 @@ async function cmdDoctor(ctx) {
     return 'not_configured (GQL fallback)';
   })();
   add('fusion', true, fusion, 'Optional: agent/data/fusion.json {"apiKey":"..."} or YELP_FUSION_API_KEY', false);
+  // Google Sheet export: non-fatal, but a revoked service-account key must be
+  // visible here instead of surfacing as a mysterious 400 during a job.
+  try {
+    const { loadSheetConfig } = require('../ops/sheetSync');
+    const sheet = loadSheetConfig(ctx.cfg);
+    if (!sheet.spreadsheetId) {
+      add('sheet', true, 'not_configured', 'Optional: agent/data/sheet.json {"spreadsheetId":"...","credentialsFile":"..."}', false);
+    } else {
+      let creds = null;
+      let credErr = null;
+      try { creds = JSON.parse(fs.readFileSync(sheet.credentialsFile || '', 'utf8')); } catch (e) { credErr = e; }
+      const hasEmail = !!(creds && creds.client_email);
+      const hasKey = !!(creds && typeof creds.private_key === 'string' && /BEGIN [A-Z ]*PRIVATE KEY/.test(creds.private_key));
+      if (!creds || !hasEmail || !hasKey) {
+        add('sheet', false, `credentials unreadable: ${sheet.credentialsFile || '(unset)'}`,
+          'Point sheet.configFile at a service-account JSON with client_email + private_key, then run doctor --probe --json', false);
+      } else if (ctx.args.flags.probe && !ctx.cfg.offline) {
+        const { getAccessToken } = require('../ops/sheetSync');
+        try {
+          await getAccessToken(sheet);
+          add('sheet', true, `oauth ok (${creds.client_email})`, '', false);
+        } catch (e) {
+          add('sheet', false, String((e && e.message) || e).slice(0, 180),
+            (e && e.hint) || 'Download a new service-account key and run doctor --probe --json', false);
+        }
+      } else {
+        add('sheet', true, `configured (${creds.client_email})`,
+          'Run doctor --probe --json to verify the key still gets an OAuth token', false);
+      }
+    }
+  } catch (e) {
+    add('sheet', false, String((e && e.message) || e).slice(0, 160), 'Check agent/data/sheet.json', false);
+  }
   const acc = ctx.bridge.accountCounts();
   add('accounts', acc.total > 0, `${acc.total} total / ${acc.valid} usable / ${acc.withSession} with session`, 'Run: seed --accounts inbox.txt', false);
   add('targets', ctx.bridge.targetCount() > 0, `${ctx.bridge.targetCount()} targets`, 'Run: seed --targets maps.txt', false);

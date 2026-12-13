@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { now } = require('../core/util');
+const { AppError, CODES } = require('../core/errors');
 
 const SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
 const DEFAULT_TAB = 'Tài khoản';
@@ -44,7 +45,9 @@ function b64url(buf) {
 async function getAccessToken(conf, fetchImpl = fetch) {
   const creds = readJson(conf.credentialsFile);
   if (!creds || !creds.client_email || !creds.private_key) {
-    throw new Error(`sheet credentials unreadable: ${conf.credentialsFile || '(unset)'}`);
+    throw new AppError(CODES.CONFIG_ERROR, `sheet credentials unreadable: ${conf.credentialsFile || '(unset)'}`, {
+      hint: 'credentialsFile must be a service-account JSON with client_email and private_key (PEM).',
+    });
   }
   const iat = Math.floor(Date.now() / 1000);
   const tokenUri = creds.token_uri || 'https://oauth2.googleapis.com/token';
@@ -54,7 +57,9 @@ async function getAccessToken(conf, fetchImpl = fetch) {
   try {
     sig = /** @type {any} */ (crypto.createSign('RSA-SHA256').update(`${header}.${claim}`).sign(creds.private_key)).toString('base64');
   } catch (e) {
-    throw new Error(`sheet private key invalid: ${String(e.message || e).slice(0, 120)}`);
+    throw new AppError(CODES.CONFIG_ERROR, `sheet private key invalid: ${String(e.message || e).slice(0, 120)}`, {
+      hint: `Replace ${conf.credentialsFile} with a freshly downloaded service-account key for ${creds.client_email}.`,
+    });
   }
   const body = new URLSearchParams({
     grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
@@ -66,9 +71,26 @@ async function getAccessToken(conf, fetchImpl = fetch) {
     body: body.toString(),
     signal: AbortSignal.timeout(7000),
   });
-  if (!res.ok) throw new Error(`sheet token request failed: ${res.status}`);
+  if (!res.ok) {
+    // 400 invalid_grant / "Invalid JWT Signature" means the key no longer
+    // belongs to this client_email (rotated or revoked). 403 is a key that the
+    // spreadsheet owner never shared. Both are operator actions, not crashes.
+    let detail = '';
+    try { detail = String(await res.text()).replace(/\s+/g, ' ').slice(0, 240); } catch (e) { /* ignore */ }
+    const revoked = /invalid_grant|invalid jwt|unauthorized_client|invalid_client/i.test(detail);
+    const message = revoked
+      ? `sheet OAuth rejected the key for ${creds.client_email}: ${detail || `HTTP ${res.status}`}`
+      : `sheet token request failed: ${res.status}${detail ? ` ${detail}` : ''}`;
+    throw new AppError(CODES.CONFIG_ERROR, message, {
+      hint: revoked
+        ? `Key in ${conf.credentialsFile} is revoked or does not match ${creds.client_email}. Download a new JSON key for that service account (or create a new one), overwrite the file, then run doctor --probe.`
+        : `Check ${conf.credentialsFile} and that ${creds.client_email} still exists; then run doctor --probe --json.`,
+    });
+  }
   const j = await res.json();
-  if (!j || !j.access_token) throw new Error('sheet token missing in response');
+  if (!j || !j.access_token) throw new AppError(CODES.CONFIG_ERROR, 'sheet token missing in response', {
+    hint: `Token endpoint returned no access_token for ${creds.client_email}; re-run doctor --probe --json.`,
+  });
   return j.access_token;
 }
 
@@ -99,6 +121,11 @@ async function sheetRequest({ token, spreadsheetId, pathname, method = 'GET', bo
   if (!res.ok) {
     let detail = '';
     try { detail = (await res.text()).slice(0, 200); } catch (e) { /* ignore */ }
+    if (res.status === 403) {
+      throw new AppError(CODES.CONFIG_ERROR, `sheets ${method} 403 ${detail}`.trim(), {
+        hint: 'Share the spreadsheet with the service account client_email as Editor (see agent/data/sheet.json credentialsFile).',
+      });
+    }
     throw new Error(`sheets ${method} ${res.status} ${detail}`.trim());
   }
   return res.json();

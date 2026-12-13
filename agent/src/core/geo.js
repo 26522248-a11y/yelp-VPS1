@@ -70,6 +70,20 @@ function stateName(abbr) {
   return STATE_NAMES[String(abbr || '').toUpperCase()] || null;
 }
 
+const NAME_TO_ABBR = Object.fromEntries(
+  Object.entries(STATE_NAMES).map(([abbr, name]) => [name, abbr]),
+);
+
+// Reverse lookup for provider usernames that spell the state out
+// (`state-virginia`, `st-new_york`). Returns null for anything unknown.
+function stateAbbr(name) {
+  if (!name) return null;
+  const key = norm(String(name)).replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!key) return null;
+  if (STATE_NAMES[key.toUpperCase()]) return key.toUpperCase();
+  return NAME_TO_ABBR[key] || null;
+}
+
 function findMetro(city) {
   const key = norm(city);
   if (!key) return null;
@@ -177,5 +191,5 @@ function travelCheck(prev, next, opts = {}) {
 }
 
 module.exports = {
-  METROS, FALLBACK, metros, findMetro, stateName, haversineKm, deriveProfile, consistency, travelCheck, norm,
+  METROS, FALLBACK, metros, findMetro, stateName, stateAbbr, haversineKm, deriveProfile, consistency, travelCheck, norm,
 };
