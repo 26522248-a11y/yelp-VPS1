@@ -5,7 +5,8 @@ kiểm đăng nhập tại chỗ, guard reconcile, chạy journey thật rồi s
 recover item `RUNNING` sau crash và claim tuần tự. Observer đọc bucket ẩn danh theo cohort
 1/3/7/30 ngày bằng pool proxy riêng.
 
-- SQLite WAL chỉ còn 4 bảng lõi (`accounts`, `targets`, `items`, `observer_checks`) + `kv`.
+- SQLite WAL 4 bảng lõi (`accounts`, `targets`, `items`, `observer_checks`) + `kv` +
+  `review_history` — sổ cái vĩnh viễn của cặp (account,target), `clean` không bao giờ xoá.
 - Log event/run là JSONL append-only, đã redact; không ghi log vào SQLite.
 - CLI trả đúng 1 JSON/lệnh khi có `--json`; exit code 0/1/2/3/4.
 
@@ -19,17 +20,22 @@ recover item `RUNNING` sau crash và claim tuần tự. Observer đọc bucket �
 
 ```
 agent/
-  bin/            cli.js (entrypoint duy nhất), daemon.js, soak.js, alert.js
-  src/cli/        parse args, commands, context, output
+  bin/            cli.js (entrypoint duy nhất), daemon.js, scheduled-post.js, soak.js, alert.js
+  src/cli/        args, commands, planCommands, context, output
   src/engines/    execute.js, runner.js, observer.js, daemonEngine.js
-  src/state/      bridge.js (SQLite 4 bảng), proxies.js, seed.js, legacy.js, importDone.js
-  src/adapters/   yelp.js (YelpAdapter), yelp/gql.js (wire format), yelp/dom.js (DOM helpers)
-  src/browser/    loginfarm.js, http.js, cookies.js (CDP + login; tunnel qua net/pool)
-  src/core/       config, errors, forensics, geo, log, logger, lock, redact, schema, util
-  src/ops/        hygiene.js (killTree + ProfilePolicy + cache), chrome, control, daemon
+  src/state/      bridge.js (SQLite 4 bảng + kv + review_history), proxies.js, proxiesApi.js,
+                  seed.js, importDone.js, legacy.js
+  src/adapters/   yelp.js (facade), yelp/{browser,gql,dom}.js, mock.js (offline)
+  src/browser/    loginfarm.js, http.js, cookies.js, bw-blocklist.js (CDP + login qua net/pool)
+  src/core/       config, errors, forensics, geo, lock, log, logger, policy, redact,
+                  schema, util, genReview, sample, types
+  src/content/    timing.js (sampleTimeVisited)
+  src/ops/        hygiene.js (killTree + ProfilePolicy + cache), chrome, control, daemon,
+                  maintenance, notify, preview, sheetSync, util
   src/net/        pool.js (keep-alive H2/TLS + openTunnel), fingerprint, exitGeo, proxyUrl
-  test/           helpers.js + bridge/observer/policy-seed/execute-runner/adapter-yelp/
-                  cli-ops/integration .test.js (offline; integration dùng loopback 127.0.0.1)
+  test/           helpers.js + bridge/observer/policy-seed/circadian/execute-runner/
+                  adapter-yelp/cli-ops/profiles/proxy-formats/state-v11/os-net/
+                  antidetect/gen-review .test.js + integration.test.js (offline; loopback 127.0.0.1)
 tools/            bridge-archive.js, staging-smoke.js (chạy tay sau staging, KHÔNG trong npm test)
 config.yaml       cấu hình duy nhất (strict schema)
 _local/           dữ liệu/proxy/archive (gitignored, không commit)
@@ -54,6 +60,9 @@ node agent/bin/cli.js batch --accounts inbox.txt --targets maps.txt --limit 3 --
 node agent/bin/cli.js gen --alias <A> --count 3 --out targets.txt --json
 node agent/bin/cli.js batch --accounts inbox.txt --targets targets.txt --limit 3 --json
 
+# geo: ghim city/tz/proxy cho account (--repin ghi đè, --auto-pin tự chọn)
+node agent/bin/cli.js identity --action pin --alias <A> --auto-pin --json
+
 # quality gate
 tsc -p tsconfig.json        # = npm run typecheck, 0 errors
 
@@ -64,11 +73,16 @@ node agent/bin/cli.js retry-dead --id <id> --unlock-email --force-unmutate --jso
 # queue thủ công
 node agent/bin/cli.js seed --accounts inbox.txt --targets maps.txt --limit 10 --json
 node agent/bin/cli.js run --limit 3 --json
+node agent/bin/cli.js run --limit 3 --ignore-active-hours --json   # bỏ cửa sổ 8.5-22
 
 # observer
 node agent/bin/cli.js observe --enrich --alias <alias> --json
 node agent/bin/cli.js observe --verify --limit 50 --json
 node agent/bin/cli.js observe --report --json
+
+# profile snapshot
+node agent/bin/cli.js profiles --json
+node agent/bin/cli.js profiles --sync-sheet --json
 
 node agent/bin/cli.js retry-dead --state DEAD --limit 3 --json
 node agent/bin/cli.js pause --reason "..." --json
@@ -96,6 +110,9 @@ Sync thành công + `sheet.clearSessionAfterSync` → xoá `accounts.session_jso
 trên sheet.
 Secret sheet nằm ở `agent/data/sheet.json` (gitignored) hoặc env `SPREADSHEET_ID` /
 `GOOGLE_APPLICATION_CREDENTIALS`; `config.yaml` chỉ có `sheet.tab/autoSync/clearSessionAfterSync/configFile`.
+Lỗi auth là `CONFIG_ERROR` kèm `hint`: key bị thu hồi (`invalid_grant` / "Invalid JWT
+Signature") thì tải key mới cho đúng `client_email`; 403 khi ghi nghĩa là spreadsheet chưa
+share cho service account (cần quyền Editor).
 
 ```powershell
 node agent/bin/cli.js profiles --json                     # xem snapshot
@@ -108,6 +125,31 @@ node agent/bin/cli.js profiles --sync-sheet --append --json
 Mặc định bật: trước khi retry/mở lại form, `listMyReviews` phải chứng minh bài chưa lên.
 Tắt bằng `--no-guard` (hoặc `--guard=false`, cấu hình `action.guard: false`) để chạy thẳng
 login -> review -> observe; đổi lại là mất lớp chống trùng bài.
+
+## Proxy pool
+
+Pool đăng bài và pool observer là hai file riêng (`_local/pools/proxies.txt`,
+`_local/pools/observers.txt`), không commit. Mỗi dòng nhận:
+
+```
+host:port
+host:port:user:pass
+socks5://user:pass@host:port
+user:pass@host:port
+http://user:pass@1.2.3.4:8080#state=virginia&city=norfolk&session=isp1
+```
+
+Metadata `#...` / `?...` (`state, country, city, session`) bị cắt trước khi dựng URL
+nhưng vẫn dùng để chứng minh geo. `parseProxyGeo` đọc được username của SocksNode,
+BrightData (`st-va`), Oxylabs (`cc-us-st-...`, `sessid-`), Decodo (`region-`, `sid-`)
+và static ISP (qua metadata). Engine chỉ nối suffix `-sessid-...-sesstime-...` cho dòng
+Oxylabs-style chưa pin session — nối vào credential static/đã pin session gây 407.
+
+## Challenge
+
+`_waitLoad` không fail ngay ở HTTP 403: DataDome interstitial (~1.5KB, có `#cmsg`) được
+Chrome tự giải trong ~5s rồi reload `?dd_referrer=`; engine poll tới hết budget của bước
+mới kết luận `CHALLENGE_BLOCKED`. Bị chặn thật thì giữ sticky exit + cooldown, không xoay IP.
 
 ## Dữ liệu & secret
 

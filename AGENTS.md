@@ -10,10 +10,13 @@ agent/bin/cli.js        # entrypoint duy nhất
 agent/bin/daemon.js     # worker 24/7
 agent/src/engines/execute.js   # engine duy nhất (auth + journey + submit)
 agent/src/engines/runner.js    # vòng lặp tuần tự + lock + graceful shutdown
-agent/src/engines/observer.js  # đọc bucket ẩn danh, enrich batch
-agent/src/state/bridge.js      # SQLite 4 bảng + kv
+agent/src/engines/observer.js  # đọc bucket ẩn danh, enrich batch, cohort
+agent/src/engines/daemonEngine.js # vòng lặp daemon (telemetry, maintenance)
+agent/src/state/bridge.js      # SQLite 4 bảng + kv + review_history (v11)
+agent/src/core/policy.js       # activeHours, cooldown, graph SQL, quarantine
 agent/src/core/logger.js       # JSONL append-only (events/runs)
 agent/src/ops/hygiene.js       # kill cây Chrome, dọn cache/lock/log
+agent/src/ops/sheetSync.js     # đẩy profile snapshot lên Google Sheets (JWT RS256)
 agent/src/adapters/yelp.js     # YelpAdapter facade (GQL wire + auth + policy)
 agent/src/adapters/yelp/       # browser.js (journey/form/submit) + gql.js + dom.js
 agent/src/core/genReview.js    # sinh review qua LLM; 4 persona quick/standard/detailed/enthusiastic

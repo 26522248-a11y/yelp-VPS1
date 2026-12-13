@@ -1,84 +1,109 @@
-# agent/ — pipeline 2 tầng, agent-native
+# agent/ — một engine duy nhất (v2)
 
-Đọc `../AGENTS.md` (luật vận hành) và `../ARCHITECTURE.md` (sơ đồ + state table) trước.
+Đọc `../AGENTS.md` (luật vận hành), `../ARCHITECTURE.md` (state table + trace) và
+`../systemdesign.txt` (walkthrough từng section) trước.
 
 ## Cây module
 
 ```
 agent/
   bin/
-    cli.js                 entry CLI (parse → context → command → exit)
-    daemon.js              long-lived daemon 24/7
-    watchdog.js            watchdog ngoài process
+    cli.js                 entrypoint duy nhất (parse → context → command → exit)
+    daemon.js              worker 24/7, concurrency = 1
+    scheduled-post.js      chạy batch theo lịch
+    soak.js                soak test nhiều giờ
+    alert.js               hook thông báo (webhook/telegram)
   src/
     cli/
       args.js              parser strict, spec từng command, không prompt
-      commands.js          status/inspect/seed/recon/act/run/retry-dead/clean/sweep/doctor/snapshot/pause/resume
+      commands.js          status/seed/gen/run/post/batch/clean/doctor/profiles/pause…
+      planCommands.js      identity (pin/import) + observe (enrich/verify/report)
       context.js           bootstrap, lock, hard timeout, error → exit code
       output.js            envelope JSON 1 dòng, human view, next[]
     core/
-      config.js            config.yaml → object + validate + paths
-      errors.js             taxonomy + semantic exit + decideExit
-      schema.js             contract recon/create/verify
-      util.js               timeout, semaphore, rate limit, atomic write, ids
-      redact.js             deep redaction + HTML outline + shape
-      log.js                JSONL logger rotate, mask
-      forensics.js          latest_drift.html/json (async, CPU offload)
-      cpu.js / cpu-worker.js  worker_threads cho payload lớn
-      breaker.js            circuit breaker
-      cleanup.js            registry tài nguyên, force exit
-      lock.js               single-writer lock, stale detection
+      config.js            config.yaml → object + validate + paths (strict schema)
+      errors.js            taxonomy + semantic exit + decideExit
+      policy.js            pacing, activeHours, cooldown, graph SQL, quarantine
+      genReview.js         sinh review qua LLM: 4 persona + lint chống trùng
+      sample.js            lấy mẫu phân bố (dùng chung cho gen/timing)
+      types.js             JSDoc typedefs (chỉ phục vụ tsc --noEmit)
+      geo.js               METROS, stateName/stateAbbr, deriveProfile, travelCheck
+      schema.js            contract create/verify
+      util.js              timeout, semaphore, rate limit, atomic write, ids
+      redact.js            deep redaction + HTML outline + shape
+      log.js / logger.js   JSONL logger + event/run append-only
+      forensics.js         latest_drift.html/json (sanitize + retention)
+      lock.js              single-writer lock, stale detection
+    content/
+      timing.js            sampleTimeVisited (nguồn duy nhất cho timeVisited)
     state/
-      bridge.js             SQLite WAL: items/accounts/targets/events/runs
-      session.js            SessionContext (proxy+UA+cookie+TTL)
-      proxies.js            parse/health/cooldown
-      seed.js               nạp account/target → item idempotent
-      legacy.js             đọc read-only state.db/YelpAutoReview
-      proxiesApi.js         SocksNode API: balance + generate proxy khi pool thấp
+      bridge.js            SQLite WAL: accounts/targets/items/observer_checks + kv
+                           + review_history (v11, append-only, không archive)
+      proxies.js           parse/geo/health/pick/pickSameGeo (multi-provider)
+      proxiesApi.js        SocksNode API: balance + generate proxy khi pool thấp
+      seed.js              nạp account/target → item idempotent, plan, pairing
+      importDone.js        import lịch sử v4 (ghi DONE)
+      legacy.js            đọc read-only state.db/YelpAutoReview
     net/
-      pool.js               HTTP/2 → fallback HTTP/1.1 keep-alive, CONNECT/SOCKS5
-      fingerprint.js        Chrome TLS cipher/curve + H2 settings + header order
+      pool.js              HTTP/2 → fallback HTTP/1.1 keep-alive, CONNECT/SOCKS5
+      fingerprint.js       Chrome TLS cipher/curve + H2 settings + header order
+      proxyUrl.js          proxy ⇄ URL, authContext
+      exitGeo.js           verify exit geo khi xoay magic-link
     adapters/
-      yelp.js               wire format Yelp (resolve/profile/verify/create/login; http|browser)
-      mock.js               offline + fault injection (drift/rate/proxy/timeout)
+      yelp.js              YelpAdapter facade (auth + wire + policy)
+      yelp/browser.js      journey/form/submit qua CDP
+      yelp/gql.js          wire format GQL (batch, cookie header, parse)
+      yelp/dom.js          DOM primitives (CTA, editor length, encid, classify)
+      mock.js              offline + fault injection (chỉ dùng trong test)
     engines/
-      recon.js              producer
-      action.js             consumer
-      orchestrator.js       loop, budget nguyên tử, breaker, sweeper
+      runner.js            claim tuần tự, startup recovery, backoff, graceful shutdown
+      execute.js           runJob: auth in-place → guard → journey → submit → cleanup
+      observer.js          enrich batch + cohort verification (pool riêng)
+      daemonEngine.js      vòng lặp daemon (telemetry, maintenance, control)
     ops/
-      daemon.js             long-lived lifecycle, telemetry, maintenance, control
-      daemonEngine.js       continuous slot pool + adaptive concurrency (engines/)
-      control.js            HTTP control plane 127.0.0.1:4789 + token
-      outbox.js             async external-sync drainer
-      notify.js             webhook/Telegram alert (dedupe)
-      maintenance.js        log gzip/cap, backup prune
-      watchdog.js           kill/restart theo heartbeat
-      chrome.js             diệt Chrome mồ côi + dọn profile tạm
-      util.js               spawn/capture/kill tree/JSONL
-  test/
-    agent.test.js           41 test offline (không mạng, không Chrome)
+      hygiene.js           kill cây Chrome, prune cache/lock, ProfilePolicy
+      chrome.js            spawn/attach Chrome, dọn Chrome mồ côi
+      control.js           HTTP control plane 127.0.0.1:4789 + token
+      daemon.js            lifecycle, telemetry, maintenance, disk guard
+      maintenance.js       log gzip/cap, backup prune
+      sheetSync.js         đẩy profile snapshot lên Google Sheets (JWT RS256)
+      preview.js           xem trước dữ liệu sẽ ghi
+      notify.js            webhook/Telegram alert (dedupe)
+      util.js              spawn/capture/kill tree/JSONL
+  test/                    bridge/observer/policy-seed/circadian/execute-runner/
+                           adapter-yelp/cli-ops/profiles/proxy-formats/state-v11/
+                           os-net/antidetect/gen-review + integration (offline)
 ```
 
 ## Lệnh nhanh
 
 ```powershell
 node agent/bin/cli.js status --json
-node agent/bin/cli.js health --json
-node agent/bin/daemon.js
 node agent/bin/cli.js doctor --probe --json
-node agent/bin/soak.js --json --hours 24
-node agent/bin/cli.js seed --from-legacy --dry-run --json
-node agent/bin/cli.js import-done --from-stage stage/data --all --json
-node agent/bin/cli.js run --offline --limit 3 --dry-run --json
+
+# 1 job / batch
+node agent/bin/cli.js post --alias <A> --rating 5 --text auto --accounts inbox.txt --json
+node agent/bin/cli.js batch --accounts inbox.txt --targets maps.txt --limit 3 --json
+
+# nội dung
+node agent/bin/cli.js gen --alias <A> --count 3 --out targets.txt --json
+
+# geo pin + observer
+node agent/bin/cli.js identity --action pin --auto-pin --json
+node agent/bin/cli.js observe --enrich --alias <A> --json
+node agent/bin/cli.js observe --report --json
+
+# vận hành
+node agent/bin/cli.js profiles --sync-sheet --json
 node agent/bin/cli.js clean --auto --json
-node agent/bin/cli.js clean --vacuum --json
 node agent/bin/cli.js proxies --action status --json
-node agent/bin/cli.js proxies --action ensure --json
-node agent/bin/alert.js
-npm run test:agent
+node agent/bin/cli.js run --offline --limit 3 --dry-run --json
 ```
 
-## Daemon (khuyến nghị 24/7)
+`--dry-run` = plan-only: 0 Chrome, 0 mạng, 0 ghi DB, 0 lockfile. `--offline` dùng adapter
+giả lập. Test/kiểm chứng luôn dùng `--data <tạm>` hoặc DB `:memory:`.
+
+## Daemon (24/7)
 
 ```powershell
 node agent/bin/daemon.js
@@ -88,28 +113,29 @@ node agent/bin/cli.js pause --reason "maintenance" --json
 node agent/bin/cli.js resume --json
 ```
 
-- Control port `127.0.0.1:4789` (config `daemon.port`), health/status/pause/resume/stop/reload.
-- 1 SQLite WAL connection, continuous slot pool (2 stage), adaptive concurrency, outbox async, disk guard, telemetry 5 phút, weekly recycle.
-- `cli.js` tự dùng control port nếu daemon sống; nếu tắt thì đọc SQLite như cũ.
-- Cài service: `powershell -ExecutionPolicy Bypass -File agent/ops/install-service.ps1`.
+- Control port `127.0.0.1:4789` (`daemon.port`): health/status/pause/resume/stop/reload.
+- 1 SQLite WAL, 1 vòng tuần tự, telemetry 5 phút, disk guard (`daemon.minFreeGb`), log
+  maintenance, backup định kỳ.
 
-## Fault injection (rehearse exit codes)
+## Fault injection (test-only, `src/adapters/mock.js`)
 
 | Env | Kết quả |
 |---|---|
 | `AGENT_MOCK_DRIFT=1` | exit 3 + snapshot drift |
 | `AGENT_MOCK_RATE=1` | exit 2 |
 | `AGENT_MOCK_PROXY_DEAD=1` | exit 4 |
-| `AGENT_MOCK_SESSION_EXPIRED=1` | session hết hạn → item về `NEW` |
-| `AGENT_MOCK_NEEDS_EMAIL=1` | `QUARANTINE` code `NEEDS_EMAIL` |
+| `AGENT_MOCK_SESSION_EXPIRED=1` | session hết hạn → item retryable |
+| `AGENT_MOCK_NEEDS_EMAIL=1` | quarantine code `NEEDS_EMAIL` |
 | `AGENT_MOCK_DELAY_MS=5000` | test hard timeout |
-| `AGENT_OFFLINE=1` | ép mock adapter cho mọi lệnh |
+| `AGENT_OFFLINE=1` | ép nhánh offline cho mọi lệnh |
 
 ## Ghi chú thiết kế
 
-- `--limit` mặc định 10. Budget dùng reservation nên 2 action worker không thể vượt.
-- `--dry-run` chỉ mô phỏng Action; Recon vẫn thật (trừ `--offline`).
-- `status` không cần lock; mọi lệnh ghi đều lock.
-- `clean --dry-run` chỉ checkpoint WAL (dùng lúc shutdown).
-- `clean --auto` archive item cũ ra CSV + vacuum.
-- Không có `console.log` trong command: stdout chỉ dành cho envelope.
+- `--limit` mặc định 10; `--all` phải chỉ định rõ.
+- Mọi lệnh ghi đều đi qua lock; `status/inspect/snapshot/health` là read-only.
+- `status` không cần lock; `clean --vacuum` cần lock, `clean --dry-run` chỉ checkpoint WAL.
+- Không có `console.log` trong command: stdout chỉ dành cho envelope JSON.
+- `mutated=1` đặt ngay trước khi Post; lần chạy lại bắt buộc `listMyReviews` (guard). Tắt
+  bằng `--no-guard` / `action.guard: false` — chỉ dùng khi chấp nhận rủi ro trùng bài.
+- Nội dung sinh **trước** khi seed, nên lỗi LLM = 0 Chrome, 0 request Yelp.
+- Observer `cookies = []` là bất biến và không dùng chung gateway hostname với pool đăng bài.
