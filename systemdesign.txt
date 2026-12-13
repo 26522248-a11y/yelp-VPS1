@@ -89,7 +89,7 @@ agent/src/core/errors.js          CODES / EXIT / classifyError / hintFor
 agent/src/core/policy.js          cooldown, weekly cap, preflight, checkGraph
 agent/src/core/sample.js          mulberry32 seeded RNG (mọi random đều tất định)
 agent/src/content/timing.js       sampleTimeVisited + hoursFromText (single source of truth)
-agent/src/core/geo.js             METROS + stateName + deriveProfile + travelCheck
+agent/src/core/geo.js             METROS + stateName/stateAbbr + deriveProfile + travelCheck
 agent/src/core/genReview.js       sinh review bằng LLM (4 persona + rating empathy)
 agent/src/core/lock.js            RunLock (file lock + TTL + stale detect)
 agent/src/core/log.js             rotating JSONL logger (agent-YYYY-MM-DD.log)
@@ -735,6 +735,11 @@ Browser methods được gắn vào prototype bằng Object.assign nên chữ k�
   - `classifyPageLoad`: 403/challenge host/trang quá nhỏ => CHALLENGE_BLOCKED /
     PAGE_LOAD_INCOMPLETE. DataDome sensor **không** bị coi là challenge nếu trang
     là Yelp thật và >25KB.
+  - `_waitLoad` coi 403 và cờ `cmsg` (`#cmsg` trong HTML) là **interstitial còn
+    giải được**: không return ngay mà poll tiếp (250ms/bước) tới hết budget của
+    bước, vì Chrome thật tự giải DataDome trong ~5s rồi reload kèm `?dd_referrer=`.
+    Chỉ khi hết budget mới rơi vào CHALLENGE_BLOCKED. (Trước đây return ở 403 đầu
+    tiên làm mọi challenge giải được đều thành CHALLENGE_BLOCKED.)
   - `ctaKindOf` / `pickReviewCta`: write/draft/edit, tránh link header chung.
   - `editorLengthVerdict`: short <95%, overlong >105%.
   - `encidFromReviewShare(url,biz)`.
@@ -759,7 +764,9 @@ Browser methods được gắn vào prototype bằng Object.assign nên chữ k�
     browser thật). `adapters.actionTransport=browser` cho fingerprint chính xác.
   - `net/exitGeo.js`: GET `https://ipinfo.io/json?fields=ip,region,country,timezone`
     **qua exit đó**, cache 6h, lỗi cache 10 phút; trả {ok,state,tz}.
-  - `core/geo.js`: METROS (city/state/tz/lat/lon/aliases), `stateName()` map
+  - `core/geo.js`: METROS (city/state/tz/lat/lon/aliases), `stateName()` map (abbr ->
+    full name) + `stateAbbr()` reverse (full name -> abbr, dùng cho username provider
+    viết đủ bang, vd `st-virginia`/`state-new_york`)
     USPS->tên bang (khớp token `state-virginia` của proxy), `deriveProfile()`
     (confident=false nếu fallback), `consistency()`, `travelCheck()`.
     Đã map alias: Beaverton->Portland, Katy/Houston, Virginia Beach->Norfolk...
@@ -774,21 +781,39 @@ File: `agent/src/state/proxies.js`, `agent/src/state/proxiesApi.js`
   host:port:user:pass
   kind://host:port (socks5/http)
   user:pass@host:port
+  + metadata tuỳ chọn ở cuối (`splitMeta`): `#state=virginia&city=norfolk&session=isp1`
+    hoặc `?geo_state=va`. Fragment bị cắt **trước khi** dựng URL socket (dấu `#`
+    trong URL proxy sẽ phá auth) nhưng vẫn nuôi `parseProxyGeo` — cách duy nhất để
+    một exit Static ISP không có geo trong username chứng minh được bang.
+    Key hợp lệ (`META_KEYS`): `state/geo_state/st/region, country/cc, city,
+    session/sessid/sid`.
   key chuẩn hoá = `host:port|kind|sha1(user)[:8]`; `u` giữ session token
   (`...-country-us-state-oregon-session-xxx-lifetime-60`).
 
-14.2. Geo từ username
-  `parseProxyGeo`: token `country-us`, `state-<name>`, `city-<slug>`, `asn-N`,
-  `session-X`. Dùng để (a) chọn exit cùng bang, (b) auto-pin.
+14.2. Geo từ username hoặc metadata
+  `parseProxyGeo`: đọc meta fragment trước; nếu không có thì token trong username,
+  hỗ trợ 5 kiểu provider:
+    SocksNode   `country-us-state-virginia-session-x-lifetime-60`
+    BrightData  `-country-us-state-va-session-x`
+    Oxylabs     `-cc-us-st-virginia-sessid-x`
+    Decodo      `-region-va-sid-x`
+    Static ISP  (không geo trong username) -> `#state=virginia&session=isp1`
+  `state` luôn trả về tên bang lowercase đầy đủ ("virginia") vì `pickSameGeo()` /
+  `identity --auto-pin` so sánh theo dạng đó; mã 2 ký tự đi qua `stateName()`.
+  Trả `source: 'meta' | 'username'`. Dùng để (a) chọn exit cùng bang, (b) auto-pin.
 
 14.3. Health & chọn exit
   health file `proxies.health.json` (key -> {ok,fail,quota,dead,until,lastCode}).
   `score = ok*2 - fail*3 - quota*5`; `alive()` loại dead/cooldown.
-  - `pick({ttl,city})`: top 60% theo score, xoay vòng, thêm suffix
-    `city-sessid-<hex>-sesstime-<ttl>` nếu username không phải dạng explicit.
+  - `pick({ttl,city})`: top 60% theo score, xoay vòng. Chỉ thêm suffix
+    `city-sessid-<hex>-sesstime-<ttl>` cho dòng Oxylabs-style `user:pass` **không**
+    explicit và **không** tự pin session (`pinsOwnSession`); nối suffix vào
+    credential static ISP / username đã pin session chính là nguyên nhân 407
+    Proxy Authentication Required ở mọi provider ngoài SocksNode.
   - `pickSameGeo({state,country,excludeKey})`: chỉ exit có token state khớp.
   - `pickByCountry`: chỉ `country-us` không kèm state (caller phải verify geo).
   - `report(px, ok, code)`: ghi health (ok/fail/quota/until).
+  - `stats()`: trả thêm `country/state/city/session/geoSource` (từ parseProxyGeo).
 
 14.4. SocksNode API (proxiesApi.js)
   - `account({apiKey,baseUrl})` -> số dư GB.
@@ -965,6 +990,13 @@ File: `agent/src/ops/sheetSync.js`
 
 18.2. Auth
   JWT RS256 (service account) -> OAuth token (scope spreadsheets), TTL 1h.
+  - Chữ ký phải giữ **Buffer thô**: `createSign().update(h.c).sign(key)` rồi mới
+    `b64url()`. Nếu `.toString('base64')` trước khi encode, hàm đọc base64 như
+    UTF-8 và ký lại -> Google trả "Invalid JWT Signature" với mọi key hợp lệ.
+  - Lỗi auth là `CONFIG_ERROR` + `hint` (không crash): key unreadable/invalid PEM,
+    `invalid_grant`/`invalid jwt`/`unauthorized_client` = key bị thu hồi hoặc không
+    khớp `client_email`; 403 khi gọi Sheets = spreadsheet chưa share cho
+    `client_email` (cần quyền Editor). Gợi ý đều trỏ về `doctor --probe --json`.
 
 18.3. Ghi cột
   C=name (profile_json.name), D=class, E=reviews, F=photos, G=friends, H=state,
