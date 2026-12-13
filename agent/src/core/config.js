@@ -34,7 +34,7 @@ const DEFAULTS = {
     idleExitMs: 30000,
   },
   bridge: {},
-  recon: { proxyTtlSec: 1800, defaultTz: null, linkMaxAttempts: 10, linkRotateMs: 600000, verifyExitGeoOnRotate: true },
+  recon: { proxyTtlSec: 1800, defaultTz: null, linkMaxAttempts: 10, linkRotateMs: 30000, verifyExitGeoOnRotate: true },
   action: {
     ratePerSec: 0.8,      // deprecated alias of jobGapMs (kept valid in SCHEMA)
     jobGapMs: null,       // null -> derived from ratePerSec (1000/rate)

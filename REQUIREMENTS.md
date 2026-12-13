@@ -88,7 +88,7 @@
 - FR-4.2 Magic link = exit bẩn: `link_attempts` tăng theo account, trần
   `recon.linkMaxAttempts = 10`. Còn lượt và xoay được exit cùng vùng
   (state/`-city-`, `exitGeo.verify` khi `verifyExitGeoOnRotate = true`) → pin exit mới,
-  `LINK_ROTATE_RETRY` với backoff `linkRotateMs = 600000` (10 phút) + jitter.
+  `LINK_ROTATE_RETRY` với backoff `linkRotateMs = 30000` (30–36 giây) + jitter.
 - FR-4.3 Chạm trần hoặc không xoay được exit cùng vùng →
   `accounts.state = 'needs_email'` + item `DEAD (NEEDS_EMAIL)`. Chỉ `retry-dead` mới mở khoá.
 

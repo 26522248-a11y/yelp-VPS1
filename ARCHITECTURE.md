@@ -58,7 +58,7 @@ agent/bin/cli.js run --limit 1
   nếu `/login` → cold login **trong cùng Chrome**; nếu probe không kết luận → retryable.
 - Magic link = exit bẩn. `accounts.link_attempts` tăng theo tài khoản. Nếu còn lượt và xoay
   được exit cùng vùng (state/`-city-`, có `exitGeo.verify`) → pin exit mới, `LINK_ROTATE_RETRY`
-  backoff 10 phút (+ jitter). Chạm trần `linkMaxAttempts = 10` hoặc không xoay được →
+  backoff 30–36 giây (+ jitter). Chạm trần `linkMaxAttempts = 10` hoặc không xoay được →
   `accounts.state = 'needs_email'`, item `DEAD (NEEDS_EMAIL)`. Không tự reset budget.
 
 ## 5. Pacing & graph

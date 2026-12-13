@@ -613,7 +613,7 @@ File: `agent/src/engines/execute.js` → `runJob(item)`
 
 10.9. Error taxonomy -> hành động (catch)
   - NEEDS_EMAIL: account needs_email + DEAD
-  - LINK_ROTATE_RETRY: PENDING với next_run_at = now + (10-12 phút)
+  - LINK_ROTATE_RETRY: PENDING với next_run_at = now + (30-36 giây)
   - PINNED_PROXY_COOLDOWN / ACCOUNT_COOLDOWN / TARGET_COOLDOWN: defer (PENDING)
   - PINNED_PROXY_DEAD: DEAD (người vận hành phải repin)
   - TIMEOUT/NETWORK_TIMEOUT có submitStarted hoặc attempts>1 + guard -> reconcile
@@ -680,7 +680,7 @@ File: `agent/src/browser/loginfarm.js`
    - `_rotateLoginExit`: tìm exit **cùng state** (`pickSameGeo`), verify geo nếu
      cấu hình; nếu không có exit state -> `pickByCountry` + verify; nếu vẫn không
      -> needs_email (KHÔNG đoán)
-   - Thành công: pin exit mới, throw LINK_ROTATE_RETRY (retryAfter 10-12 phút)
+   - Thành công: pin exit mới, throw LINK_ROTATE_RETRY (retryAfter 30-36 giây)
 
 --------------------------------------------------------------------------------
 12. ADAPTER YELP — GQL và DOM
@@ -1062,7 +1062,7 @@ File: `agent/src/ops/sheetSync.js`
     accounts.state='needs_email', item DEAD. Chỉ `retry-dead` mở khoá (người vận
     hành xử lý email trước).
   LINK_ROTATE_RETRY (exit 2)
-    Đã xoay exit, item PENDING với next_run_at +10-12 phút. Không làm gì, cứ để lần
+    Đã xoay exit, item PENDING với next_run_at +30-36 giây. Không làm gì, cứ để lần
     chạy sau.
   CHALLENGE_BLOCKED / PAGE_LOAD_INCOMPLETE (exit 3)
     403 hoặc shell challenge. Không phải drift selector. Chờ/đổi exit; nếu lặp lại

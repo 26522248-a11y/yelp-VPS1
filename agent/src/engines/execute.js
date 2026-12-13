@@ -115,14 +115,15 @@ class ExecuteEngine {
   }
 
   _linkRetryDelay() {
-    const base = Math.max(60000, Number(this.cfg.recon.linkRotateMs) || 600000);
-    const spread = Math.min(300000, Math.floor(base * 0.2));
+    const base = Math.max(5000, Number(this.cfg.recon.linkRotateMs) || 30000);
+    const spread = Math.min(30000, Math.floor(base * 0.2));
     return base + Math.floor(Math.random() * spread);
   }
 
-  // Magic link = dirty exit. Move to another exit only when its geo is provable:
-  // the pool credential carries state/country, or the gateway accepts a
-  // `-city-<slug>` session suffix and the exit-IP check agrees.
+  // Magic link = dirty exit. Prefer an exit whose geo verifies, but a same-state
+  // token in the credential is enough proof in practice: never park the account
+  // as needs_email just because the geo-IP second opinion failed. Rotation keeps
+  // going until `linkMaxAttempts` is actually exhausted.
   async _rotateLoginExit(acc, current) {
     if (this.offline || !this.proxies) return null;
     const city = acc.metro || (acc.city ? (findMetro(acc.city) || {}).city : null);
@@ -133,17 +134,26 @@ class ExecuteEngine {
     const metro = /** @type {any} */ (findMetro(acc.city) || {});
     const state = stateName(metro.state);
     if (state && typeof this.proxies.pickSameGeo === 'function') {
-      const px = this.proxies.pickSameGeo({ state, country: 'us', excludeKey: current && current.key });
-      if (px) {
-        // The username already proves country/state/city. Geo-IP lookup is only
-        // a second opinion: when disabled (or rate-limited) trust the token
-        // rather than parking the account as needs_email.
-        if (this.exitGeo && (!this.cfg.recon || this.cfg.recon.verifyExitGeoOnRotate !== false)) {
-          const ok = await this.exitGeo.verify(px, { state: metro.state, tz: acc.tz });
-          this.log.info('login_link_exit_geo', { account: acc.email, exit: px.key, ok });
-          if (!ok) return null;
-        }
-        return this._pinLoginExit(acc, px);
+      const verify = !!(this.exitGeo && (!this.cfg.recon || this.cfg.recon.verifyExitGeoOnRotate !== false));
+      const tried = new Set();
+      let fallback = null;
+      // Walk the same-state exits: verified one wins, otherwise fall back to the
+      // first same-state credential we saw (username/meta already proves state).
+      while (tried.size < 20) {
+        const px = this.proxies.pickSameGeo({ state, country: 'us', excludeKey: current && current.key });
+        if (!px || !px.key || tried.has(px.key)) break;
+        tried.add(px.key);
+        if (!verify) return this._pinLoginExit(acc, px);
+        const ok = await this.exitGeo.verify(px, { state: metro.state, tz: acc.tz });
+        this.log.info('login_link_exit_geo', { account: acc.email, exit: px.key, ok });
+        if (ok) return this._pinLoginExit(acc, px);
+        if (!fallback) fallback = px;
+      }
+      if (fallback) {
+        this.log.warn('login_link_exit_geo_unverified', {
+          account: acc.email, exit: fallback.key, tried: tried.size,
+        });
+        return this._pinLoginExit(acc, fallback);
       }
     }
     if (typeof this.proxies.pick !== 'function') return null;
@@ -271,9 +281,15 @@ class ExecuteEngine {
     }
     const next = await this._rotateLoginExit(acc, proxy);
     if (!next) {
-      this.bridge.upsertAccount({ email: acc.email, state: 'needs_email', session: null });
-      this.log.warn('login_link_no_exit', { account: acc.email, seen, max, metro: acc.metro || acc.city || null });
-      throw new AppError(CODES.NEEDS_EMAIL, 'magic link; no verifiable same-metro exit is available');
+      // No exit to rotate to *this* run is not proof the account needs email:
+      // keep retrying on the normal backoff until the attempt budget is spent.
+      const retryMs = this._linkRetryDelay();
+      this.log.warn('login_link_no_exit_retry', {
+        account: acc.email, seen, max, metro: acc.metro || acc.city || null, retryMs,
+      });
+      throw new AppError(CODES.LINK_ROTATE_RETRY, `magic link; no exit available yet (${seen}/${max})`, {
+        rotated: false, retryAfterMs: retryMs,
+      });
     }
     this.log.warn('login_link_rotate', { account: acc.email, seen, max, from: proxy && proxy.key, to: next.key });
     throw new AppError(CODES.LINK_ROTATE_RETRY, `magic link on a dirty exit; rotated within metro and will retry (${seen}/${max})`, {
@@ -672,7 +688,7 @@ class ExecuteEngine {
         return { id: item.id, state: 'DEAD', code: info.code, ms: now() - t0, mutated };
       }
       if (info.code === CODES.LINK_ROTATE_RETRY) {
-        const waitMs = Math.max(60000, Number(e.meta && e.meta.retryAfterMs) || this._linkRetryDelay());
+        const waitMs = Math.max(5000, Number(e.meta && e.meta.retryAfterMs) || this._linkRetryDelay());
         try { this.bridge.retry(item.id, { code: info.code, message: info.message, nextRunAt: now() + waitMs }); } catch (x) { /* raced */ }
         this.log.warn('execute_link_retry', { id: item.id, waitMs });
         return { id: item.id, state: 'PENDING', code: info.code, retryAfterMs: waitMs, ms: now() - t0, mutated };

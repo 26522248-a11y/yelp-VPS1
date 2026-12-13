@@ -351,13 +351,14 @@ test('magic link reaches the cap of 2: link_attempts stays 2, account needs_emai
 });
 
 
-test('a magic link with no verifiable exit parks as needs_email + DEAD immediately', async () => {
+test('a magic link with no available exit retries on backoff and only parks at the cap', async () => {
   const dir = tmpDir('link-no-exit');
   pinAccount(dir, 'noexit@example.com', { city: 'Norfolk', tz: 'America/New_York', stickyProxyId: 'px0' });
   pinTarget(dir, 'biz-noexit', { city: 'Norfolk', tz: 'America/New_York' });
   const id = seedItem(dir, 'noexit@example.com', 'biz-noexit');
   const cfg = loadConfig({ dataDir: dir });
   cfg.offline = false;
+  cfg.recon.linkMaxAttempts = 2;
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   const proxies = {
     byId: id => ({ key: String(id), host: '10.0.0.1', port: 9000, kind: 'http', u: 'u', explicit: true }),
@@ -367,11 +368,44 @@ test('a magic link with no verifiable exit parks as needs_email + DEAD immediate
   const adapter = { openProfile: async () => ({ loggedIn: false, loginRequired: true, browser: fakeBrowser() }), login: async () => ({ row: { state: 'link' }, browser: null }), close() {} };
   try {
     const engine = new ExecuteEngine({ cfg, bridge, adapter, proxies, forensics: null, log: { debug() {}, info() {}, warn() {}, error() {} }, offline: false, exitGeo: { verify: async () => false } });
-    const res = await engine.runJob(bridge.claim({ id }));
-    assert.equal(res.state, 'DEAD');
-    assert.equal(res.code, 'NEEDS_EMAIL');
-    assert.equal(bridge.getAccount('noexit@example.com').state, 'needs_email');
+    const first = await engine.runJob(bridge.claim({ id }));
+    assert.equal(first.code, 'LINK_ROTATE_RETRY', 'no exit is a retry, not a needs_email verdict');
+    assert.equal(first.state, 'PENDING');
+    assert.equal(bridge.getAccount('noexit@example.com').state, 'valid');
     assert.equal(bridge.getAccount('noexit@example.com').link_attempts, 1);
+    bridge.db.prepare('UPDATE items SET next_run_at=0 WHERE id=?').run(id);
+    const second = await engine.runJob(bridge.claim({ id }));
+    assert.equal(second.state, 'DEAD');
+    assert.equal(second.code, 'NEEDS_EMAIL');
+    assert.equal(bridge.getAccount('noexit@example.com').state, 'needs_email');
+    assert.equal(bridge.getAccount('noexit@example.com').link_attempts, 2);
+  } finally { bridge.close(); }
+});
+
+
+test('a failed exit geo check still rotates to the same-state exit instead of parking', async () => {
+  const dir = tmpDir('link-geo-fallback');
+  pinAccount(dir, 'geofallback@example.com', { city: 'Norfolk', tz: 'America/New_York', stickyProxyId: 'px0' });
+  pinTarget(dir, 'biz-geofallback', { city: 'Norfolk', tz: 'America/New_York' });
+  const id = seedItem(dir, 'geofallback@example.com', 'biz-geofallback');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = false;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const next = { key: 'px1', host: '10.0.0.2', port: 9000, kind: 'http', u: 'u2', explicit: true };
+  const proxies = {
+    byId: id => ({ key: String(id), host: '10.0.0.1', port: 9000, kind: 'http', u: 'u', explicit: true }),
+    healthFor: () => ({ alive: true, dead: false, missing: false, until: 0 }),
+    report: () => {}, pickSameGeo: () => next, pickByCountry: () => null, pick: () => null,
+  };
+  const adapter = { openProfile: async () => ({ loggedIn: false, loginRequired: true, browser: fakeBrowser() }), login: async () => ({ row: { state: 'link' }, browser: null }), close() {} };
+  try {
+    const engine = new ExecuteEngine({ cfg, bridge, adapter, proxies, forensics: null, log: { debug() {}, info() {}, warn() {}, error() {} }, offline: false, exitGeo: { verify: async () => false } });
+    const res = await engine.runJob(bridge.claim({ id }));
+    assert.equal(res.code, 'LINK_ROTATE_RETRY');
+    const acc = bridge.getAccount('geofallback@example.com');
+    assert.equal(acc.state, 'valid');
+    assert.equal(acc.link_attempts, 1);
+    assert.equal(acc.sticky_proxy_id, 'px1', 'same-state exit is accepted even when geo-IP verify fails');
   } finally { bridge.close(); }
 });
 

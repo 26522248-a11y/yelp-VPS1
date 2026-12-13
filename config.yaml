@@ -29,7 +29,7 @@ agent:
     proxyTtlSec: 1800
     defaultTz: null                 # no implicit fallback; account city decides
     linkMaxAttempts: 10             # magic link = dirty exit: rotate up to 10 times, then needs_email + DEAD
-    linkRotateMs: 600000            # 10 min backoff between magic-link exit rotations; never trips breaker:recon
+    linkRotateMs: 30000             # 30s backoff between magic-link exit rotations (up to 10 attempts)
     verifyExitGeoOnRotate: true     # pool without -state- token: geo-IP check before pinning a rotated exit
   action:
     ratePerSec: 0.8
