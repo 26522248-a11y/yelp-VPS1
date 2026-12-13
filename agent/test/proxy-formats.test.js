@@ -105,6 +105,28 @@ test('summary()/stats() expose the detected state per exit', () => {
   assert.equal(rows[2].state, null, 'country-only exit has no state');
 });
 
+test('getAccessToken signs a JWT that verifies with the account public key', async () => {
+  const { getAccessToken } = require('../src/ops/sheetSync');
+  const crypto = require('crypto');
+  const dir = tmpDir('sheet-jwt');
+  const credFile = path.join(dir, 'creds.json');
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  fs.writeFileSync(credFile, JSON.stringify({
+    client_email: 'svc@project.iam.gserviceaccount.com',
+    private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+  }));
+  let assertion = null;
+  const token = await getAccessToken({ credentialsFile: credFile }, async (url, opts) => {
+    assertion = new URLSearchParams(String(opts.body)).get('assertion');
+    return { ok: true, status: 200, json: async () => ({ access_token: 'tok' }) };
+  });
+  assert.equal(token, 'tok');
+  const [h, c, s] = String(assertion).split('.');
+  assert.equal(s.length > 300, true, 'signature must be the raw RS256 bytes, base64url-encoded');
+  const ok = crypto.verify('RSA-SHA256', Buffer.from(`${h}.${c}`), publicKey, Buffer.from(s, 'base64url'));
+  assert.equal(ok, true, 'JWT signature must verify (regression: base64 string re-encoded as utf8)');
+});
+
 test('sheet OAuth 400 invalid_grant becomes a CONFIG_ERROR with the client_email and key path', async () => {
   const { getAccessToken } = require('../src/ops/sheetSync');
   const dir = tmpDir('sheet-oauth');

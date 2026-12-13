@@ -53,9 +53,13 @@ async function getAccessToken(conf, fetchImpl = fetch) {
   const tokenUri = creds.token_uri || 'https://oauth2.googleapis.com/token';
   const header = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
   const claim = b64url(JSON.stringify({ iss: creds.client_email, scope: SCOPE, aud: tokenUri, iat, exp: iat + 3600 }));
-  let sig = '';
+  // RS256 over `header.claim`. Keep the signature as raw bytes: b64url() expects
+  // a Buffer. Passing the base64 STRING here made Buffer.from(str) read it as
+  // UTF-8 and re-encode the ASCII, so every token request failed with
+  // "Invalid JWT Signature" even for a perfectly valid key.
+  let sig = null;
   try {
-    sig = /** @type {any} */ (crypto.createSign('RSA-SHA256').update(`${header}.${claim}`).sign(creds.private_key)).toString('base64');
+    sig = crypto.createSign('RSA-SHA256').update(`${header}.${claim}`).sign(creds.private_key);
   } catch (e) {
     throw new AppError(CODES.CONFIG_ERROR, `sheet private key invalid: ${String(e.message || e).slice(0, 120)}`, {
       hint: `Replace ${conf.credentialsFile} with a freshly downloaded service-account key for ${creds.client_email}.`,
