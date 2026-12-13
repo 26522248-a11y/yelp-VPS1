@@ -3,7 +3,7 @@
 > Đặc tả yêu cầu của hệ thống đăng review Yelp có kiểm soát. Nguồn đối chiếu:
 > `systemdesign.txt` (walkthrough chi tiết), `ARCHITECTURE.md`, `AGENTS.md`,
 > `config.yaml` (strict schema) và mã nguồn hiện tại.
-> Trạng thái: **bản nháp chờ duyệt** — chưa phải đặc tả đã chốt.
+> Trạng thái: **đã duyệt** — đặc tả hiện hành của hệ thống.
 
 ## 0. Phạm vi
 

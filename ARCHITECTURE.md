@@ -68,8 +68,10 @@ agent/bin/cli.js run --limit 1
   magic-link 10 lần cùng geo).
 - Account: 18–36h giữa 2 bài và tối đa 3 `DONE`/7 ngày.
 - Target: `<30` review → 24–48h; `30–150` → 12–24h; `>150` → 6–12h.
-- Đóng vòng quarantine: 5 lần lỗi infra liên tiếp (challenge/rate-limit/proxy/timeout…)
-  trên một account -> `accounts.quarantined_at` + item DEAD; `policy.checkGraph` vẫn là
+- Quarantine (observer): 2 review `created` gần nhất trên 2 target khác nhau đều rơi
+  bucket xấu (!= `recommended`) -> `accounts.state = 'quarantined'` kèm `quarantined_at`
+  (đồng thời cập nhật `hidden_rate`/`strikes`). `infraStreak >= 5` ở runner là mạch ngắt
+  mềm khác: dừng vòng hiện tại, không quarantine account. `policy.checkGraph` vẫn là
   chốt cuối trước khi mở form.
 - `policy.checkGraph(db, account, target, legacyData)` — một truy vấn SQL:
   1. quán nhỏ `<50` review: tối đa 2 target dùng chung với một peer;

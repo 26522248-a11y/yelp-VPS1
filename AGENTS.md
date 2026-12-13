@@ -1,6 +1,8 @@
 # AGENTS.md — vận hành Yelp Agent v2
 
-> Đọc file này trước mọi thao tác. Sau đó đọc `README.md`, `ARCHITECTURE.md` và chạy `node agent/bin/cli.js status --json`.
+> Đọc file này trước mọi thao tác. Sau đó đọc `REQUIREMENTS.md` (đặc tả yêu cầu),
+> `README.md`, `ARCHITECTURE.md`, `systemdesign.txt` (walkthrough chi tiết),
+> và chạy `node agent/bin/cli.js status --json`.
 > Repo: `C:\Users\Administrator\yelp-VPS1-test`. Mọi lệnh chạy từ repo root.
 
 ## 0. Cấu trúc hiện tại
