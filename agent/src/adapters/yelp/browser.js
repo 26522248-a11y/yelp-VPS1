@@ -37,10 +37,11 @@ const methods = {
         bytes: html.length,
         hasBody: !!document.body,
         bodyLen: document.body ? (document.body.innerText || '').length : 0,
+        cmsg: /#cmsg/i.test(html),
       });
     })()`).catch(() => null);
-    try { return JSON.parse(raw || 'null') || { url: '', title: '', status: 0, readyState: 'unknown', bytes: 0, hasBody: false, bodyLen: 0 }; }
-    catch (e) { return { url: '', title: '', status: 0, readyState: 'unknown', bytes: 0, hasBody: false, bodyLen: 0 }; }
+    try { return JSON.parse(raw || 'null') || { url: '', title: '', status: 0, readyState: 'unknown', bytes: 0, hasBody: false, bodyLen: 0, cmsg: false }; }
+    catch (e) { return { url: '', title: '', status: 0, readyState: 'unknown', bytes: 0, hasBody: false, bodyLen: 0, cmsg: false }; }
   },
 
   // Wait until the DOM has real rendered content. A bare readyState=complete
@@ -58,17 +59,23 @@ const methods = {
     while (now() < end) {
       // eslint-disable-next-line no-await-in-loop
       last = await this._pageState(B, lane);
-      if (last.status === 403) return last;
-      const loaded = last.readyState === 'complete'
-        || (acceptInteractive && last.readyState === 'interactive');
-      if (loaded && last.hasBody && last.bytes >= minBytes) {
-        if (!marker) return last;
-        // eslint-disable-next-line no-await-in-loop
-        const found = await withTimeout(
-          B.ev(lane, `!!document.querySelector(${JSON.stringify(marker)})`),
-          2000, CODES.TIMEOUT,
-        ).catch(() => false);
-        if (found) return last;
+      // A DataDome interstitial is served as HTTP 403 with a ~1.5KB shell, and
+      // real Chrome solves it in ~5s then reloads the same URL with
+      // `?dd_referrer=`. Returning on the first 403 turned every solvable
+      // challenge into CHALLENGE_BLOCKED, so keep polling until the challenge
+      // resolves or the step's own budget runs out.
+      if (last.status !== 403 && !last.cmsg) {
+        const loaded = last.readyState === 'complete'
+          || (acceptInteractive && last.readyState === 'interactive');
+        if (loaded && last.hasBody && last.bytes >= minBytes) {
+          if (!marker) return last;
+          // eslint-disable-next-line no-await-in-loop
+          const found = await withTimeout(
+            B.ev(lane, `!!document.querySelector(${JSON.stringify(marker)})`),
+            2000, CODES.TIMEOUT,
+          ).catch(() => false);
+          if (found) return last;
+        }
       }
       // eslint-disable-next-line no-await-in-loop
       await sleep(250);

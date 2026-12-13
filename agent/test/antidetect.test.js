@@ -24,6 +24,26 @@ test('chrome.assets defaults to true and can be opt-out', () => {
   assert.match(src, /cfg\.chrome\.assets === false \? false : true/);
 });
 
+test('_waitStable waits through a DataDome 403 challenge instead of failing on sight', async () => {
+  const { methods } = require('../src/adapters/yelp/browser');
+  const shell = { url: 'https://www.yelp.com/', title: 'yelp.com', status: 403, readyState: 'interactive', bytes: 1488, hasBody: true, bodyLen: 20, cmsg: true };
+  const solved = { url: 'https://www.yelp.com/?dd_referrer=', title: 'Restaurants, Dentists, Bars, Beauty Salons, Doctors - Yelp', status: 200, readyState: 'interactive', bytes: 524730, hasBody: true, bodyLen: 4000, cmsg: false };
+  const seq = [shell, shell, solved, solved, solved];
+  let i = 0;
+  const B = { ev: async () => JSON.stringify(seq[Math.min(i++, seq.length - 1)]) };
+  const ctxObj = { _pageState: methods._pageState };
+  const out = await methods._waitStable.call(ctxObj, B, { sid: 'x' }, { timeoutMs: 4000, minBytes: 512 });
+  assert.equal(out.status, 200, 'the solved page must win over the transient 403');
+  assert.ok(i >= 3, 'it must poll past the challenge shell, not return on the first 403');
+
+  // A challenge that never resolves still comes back as the 403 shell so the
+  // caller can classify CHALLENGE_BLOCKED.
+  const stuck = { ev: async () => JSON.stringify(shell) };
+  const bad = await methods._waitStable.call(ctxObj, stuck, { sid: 'x' }, { timeoutMs: 900, minBytes: 512 });
+  assert.equal(bad.status, 403);
+  assert.equal(bad.cmsg, true);
+});
+
 test('sheet keeps the session by default (clearing is opt-in)', () => {
   const cfg = loadConfig({ dataDir: tmpDir('sheet-default') });
   assert.equal(cfg.sheet.clearSessionAfterSync, false);
