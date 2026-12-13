@@ -307,6 +307,66 @@ test('observer report computes survival by cohort and excludes unknown', () => {
 });
 
 
+test('observer report exposes coveragePct and pagedOut alongside survivalPct', () => {
+  const dir = tmpDir('observer-coverage');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.scheduleObserverChecks('item-1', 'biz-a', 'E1', [1, 3], 'tagA');
+    bridge.scheduleObserverChecks('item-2', 'biz-b', 'E2', [1], 'tagA');
+    bridge.scheduleObserverChecks('item-3', 'biz-c', 'E3', [1], 'tagB');
+    bridge.db.prepare('UPDATE observer_checks SET due_at=0').run();
+    const rows = bridge.db.prepare('SELECT id, review_encid, cohort_day FROM observer_checks ORDER BY id').all();
+    const row = (encid, day) => rows.find(r => r.review_encid === encid && Number(r.cohort_day) === day);
+    // Nothing checked yet: every arriving cohort is outstanding -> coverage 0.
+    const empty = bridge.observerReport({ limit: 10 });
+    assert.equal(empty.coveragePct, 0);
+    assert.equal(empty.pagedOut, 0);
+    bridge.completeObserverCheck(row('E1', 1).id, { bucket: 'recommended' });
+    bridge.completeObserverCheck(row('E1', 3).id, { bucket: 'paged_out' });
+    // 2 of 4 due slots resolved -> 50%; the paged one is its own counter.
+    const half = bridge.observerReport({ limit: 10 });
+    assert.equal(half.coveragePct, 50);
+    assert.equal(half.pagedOut, 1);
+    assert.equal(half.unknown, 0, 'paged_out is not an unknown bucket');
+    assert.ok(half.alerts.includes('paged_out:1'));
+    assert.equal(half.byCohort.find(c => c.cohortDay === 3).pagedOut, 1);
+    assert.equal(half.byCohort.find(c => c.cohortDay === 3).coveragePct, 100);
+    bridge.completeObserverCheck(row('E2', 1).id, { bucket: 'recommended' });
+    bridge.completeObserverCheck(row('E3', 1).id, { bucket: 'notRecommended' });
+    const full = bridge.observerReport({ limit: 10 });
+    assert.equal(full.coveragePct, 100);
+    // Survival is per review, not per cohort: E1 ends paged_out, so only E2/E3
+    // are resolved and 1 of 2 survived.
+    assert.equal(full.overallSurvivalPct, 50);
+  } finally { bridge.close(); }
+});
+
+test('the same review failing +1d and +3d never quarantines the account', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer-same-review');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertAccount({ email: 's@x.com', pass: 'p', state: 'valid' });
+    bridge.recordReview({ account: 's@x.com', target: 'biz-one', encid: 'R-ONE', verdict: 'created', postedAt: Date.now() });
+    bridge.scheduleObserverChecks('item-1', 'biz-one', 'R-ONE', [1, 3], 'tagA');
+    const rows = bridge.db.prepare('SELECT * FROM observer_checks ORDER BY cohort_day').all();
+    const o = new Observer({ cfg: { observer: {}, timeouts: { resolveMs: 1000 } }, bridge, log: { info() {}, warn() {}, debug() {}, error() {} } });
+    for (const r of rows) {
+      bridge.completeObserverCheck(r.id, { bucket: 'removed' });
+      o._applyFeedback(r, 'removed');
+    }
+    const acc = bridge.getAccount('s@x.com');
+    assert.notEqual(acc.state, 'quarantined', 'two cohorts of one review are one signal');
+    assert.equal(acc.hidden_rate, 1);
+  } finally { bridge.close(); }
+});
+
+test('the feed page cap is the documented four pages', () => {
+  const { FEED_MAX_PAGES } = require('../src/engines/observer');
+  assert.equal(FEED_MAX_PAGES, 4);
+});
+
+
 test('Fusion hours map Mon/Sun to JS days and handle overnight spans', () => {
   const { fusionHours } = require('../src/engines/observer');
   const mapped = fusionHours([{ open: [{ start: '1100', end: '2100', day: 0 }] }, { open: [{ start: '1100', end: '2100', day: 6 }] }]);

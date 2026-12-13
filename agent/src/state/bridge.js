@@ -1394,9 +1394,13 @@ class Bridge {
     const known = new Set(['recommended', 'notRecommended', 'removed', 'not_found']);
     const safeTag = value => String(value || 'untagged')
       .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<redacted>');
+    // paged_out is its own signal: the review was neither seen nor proven gone,
+    // the feed simply ran out of pages. It is reported next to the bucket counts
+    // and kept out of `unknown`, which means "a bucket we do not understand".
+    const pagedBuckets = new Set(['paged_out']);
     const blank = day => ({
       cohortDay: day == null ? null : Number(day), total: 0, checked: 0, pending: 0, due: 0,
-      unknown: 0, buckets: {}, survivalPct: null,
+      unknown: 0, pagedOut: 0, buckets: {}, survivalPct: null, coveragePct: null,
     });
     const byCohort = new Map();
     const byTag = new Map();
@@ -1405,6 +1409,7 @@ class Bridge {
     let pending = 0;
     let due = 0;
     let unknown = 0;
+    let pagedOut = 0;
     let overdue = 0;
 
     for (const row of rows) {
@@ -1420,7 +1425,8 @@ class Bridge {
         if (isChecked) {
           group.checked++;
           group.buckets[bucket] = (group.buckets[bucket] || 0) + 1;
-          if (!known.has(bucket)) group.unknown++;
+          if (pagedBuckets.has(bucket)) group.pagedOut++;
+          else if (!known.has(bucket)) group.unknown++;
         } else if (isDue) {
           group.due++;
         } else {
@@ -1430,7 +1436,8 @@ class Bridge {
       if (isChecked) checked++;
       else if (isDue) due++;
       else pending++;
-      if (isChecked && !known.has(bucket)) unknown++;
+      if (isChecked && pagedBuckets.has(bucket)) pagedOut++;
+      else if (isChecked && !known.has(bucket)) unknown++;
       if (!isChecked && isDue && Number(row.due_at) < at - 24 * 3600e3) overdue++;
 
       const key = String(row.review_encid || `${row.item_id}:${day}`);
@@ -1468,7 +1475,17 @@ class Bridge {
     };
     const cohorts = [...byCohort.values()].sort((a, b) => a.cohortDay - b.cohortDay);
     const tags = [...byTag.values()].sort((a, b) => b.total - a.total);
-    for (const group of cohorts.concat(tags)) group.survivalPct = pct(group);
+    // coveragePct: how much of the work whose due date has already arrived was
+    // actually performed. checked/(checked+due) can never exceed 100 and needs
+    // no special case for "nothing due yet" (100% = nothing outstanding).
+    const coverage = (group) => {
+      const inScope = Number(group.checked || 0) + Number(group.due || 0);
+      return inScope ? Math.round((Number(group.checked || 0) / inScope) * 1000) / 10 : 100;
+    };
+    for (const group of cohorts.concat(tags)) {
+      group.survivalPct = pct(group);
+      group.coveragePct = coverage(group);
+    }
 
     const list = [...reviews.values()].map(r => {
       const knownCohorts = r.cohorts.filter(c => c.checkedAt);
@@ -1497,6 +1514,7 @@ class Bridge {
     const alerts = [];
     if (due > 0) alerts.push(`due_checks:${due}`);
     if (unknown > 0) alerts.push(`unknown_buckets:${unknown}`);
+    if (pagedOut > 0) alerts.push(`paged_out:${pagedOut}`);
     if (overdue > 0) alerts.push(`overdue_checks:${overdue}`);
     if (checked > 0 && overallSurvivalPct == null) alerts.push('no_resolved_buckets');
     return {
@@ -1506,7 +1524,9 @@ class Bridge {
       pending,
       due,
       unknown,
+      pagedOut,
       overdue,
+      coveragePct: coverage({ checked, due }),
       overallSurvivalPct,
       resolvedReviews: resolvedReviews.length,
       byCohort: cohorts,

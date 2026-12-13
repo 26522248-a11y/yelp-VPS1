@@ -26,7 +26,9 @@ const DOC_REVIEW_FEED = 'dc826b1825d439ff8c6e55d1362cb1dd1222b829cc07e1cf866797f
 const DOC_VERIFY = 'b63898b6758757ed72037460fdc3aa902b09c4b2099947245537c2dd0c7cf34e';
 const FEED_GUV = '2186CBB87E5EBC9F';
 const FEED_PAGE = 10;
-const FEED_MAX_PAGES = 8;
+// Four pages is the documented cap: after that a missing encid is `paged_out`,
+// never `not_found`. Reading further costs exits and still cannot prove absence.
+const FEED_MAX_PAGES = 4;
 
 // Fusion returns [{ open: [{ start:'1100', end:'2100', day:0 }, ...] }].
 // Collapse it to the target hours shape { open, close, days } used by policy.
@@ -799,4 +801,4 @@ class Observer {
   }
 }
 
-module.exports = { Observer, samePath, fusionHours };
+module.exports = { Observer, samePath, fusionHours, FEED_MAX_PAGES };

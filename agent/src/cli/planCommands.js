@@ -224,6 +224,8 @@ async function cmdObserve(ctx) {
       pending: report.pending,
       due: report.due,
       unknown: report.unknown,
+      pagedOut: report.pagedOut,
+      coveragePct: report.coveragePct,
       overallSurvivalPct: report.overallSurvivalPct,
       cohorts: report.byCohort.length,
     }, report, [

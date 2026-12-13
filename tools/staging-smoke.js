@@ -58,9 +58,22 @@ async function main() {
   });
   const steps = [];
 
+  // The observer refuses a pool that shares a gateway hostname with the posting
+  // pool unless the caller opts in. Pass the flag through when the operator
+  // asked for it, or when config.yaml already accepts the shared gateway.
+  let allowShared = f['allow-shared-gateway'] === true;
+  if (!allowShared) {
+    try {
+      const cfg = require(path.join(ROOT, 'agent', 'src', 'core', 'config')).load({});
+      allowShared = !!(cfg.observer && cfg.observer.allowSharedGateway);
+    } catch (e) { allowShared = false; }
+  }
+  const enrichArgs = ['observe', '--enrich', '--alias', String(f.alias), '--data', dataDir, '--json'];
+  if (allowShared) enrichArgs.push('--allow-shared-gateway');
+
   // 1) anonymous read through the observer pool
-  const enrich = run(['observe', '--enrich', '--alias', String(f.alias), '--data', dataDir, '--json']);
-  steps.push({ step: 'observe --enrich', code: enrich.status, ok: !!(enrich.stdout && enrich.stdout.includes('"ok":true')) });
+  const enrich = run(enrichArgs);
+  steps.push({ step: 'observe --enrich', code: enrich.status, allowSharedGateway: allowShared, ok: !!(enrich.stdout && enrich.stdout.includes('"ok":true')) });
 
   // 2) real Chrome login check + business page probe, no submit
   let browserResult = { ran: false };

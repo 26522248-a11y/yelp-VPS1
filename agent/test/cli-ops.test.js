@@ -558,6 +558,34 @@ test('atomic config reload rejects an invalid file and keeps old config', () => 
 });
 
 
+test('daemon disables the observer timer on a shared-gateway CONFIG_ERROR instead of retrying forever', async () => {
+  const dir = tmpDir('daemon-observer-guard');
+  const posting = path.join(dir, 'proxies.txt');
+  const observing = path.join(dir, 'observers.txt');
+  fs.writeFileSync(posting, 'gate.example.net:8000:user-a:pass-a\n');
+  fs.writeFileSync(observing, 'gate.example.net:8000:user-b:pass-b\n');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.proxiesFile = posting;
+  cfg.observer.proxyPoolPath = observing;
+  cfg.observer.allowSharedGateway = false;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const warnings = [];
+  try {
+    const d = new AgentDaemon({
+      cfg,
+      log: { info() {}, warn(e, p) { warnings.push({ e, p }); }, debug() {}, error() {} },
+    });
+    d.bridge = bridge;
+    await d._observerOnce();
+    assert.equal(d.observerDisabled, true, 'timer is disabled, daemon keeps running');
+    assert.equal(warnings.filter(w => w.e === 'observer_disabled').length, 1);
+    // A second tick is a no-op: the daemon does not hammer the same contradiction.
+    await d._observerOnce();
+    assert.equal(warnings.filter(w => w.e === 'observer_disabled').length, 1);
+  } finally { bridge.close(); }
+});
+
+
 test('control plane exposes only GET /health', async () => {
   const { startControl } = require('../src/ops/control');
   const dir = tmpDir('control');

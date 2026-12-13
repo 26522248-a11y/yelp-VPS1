@@ -213,7 +213,12 @@ class AgentDaemon {
       }
     } catch (e) {
       const msg = String((e && e.message) || e);
-      if (/proxyPoolPath|pool not found|proxy pool/i.test(msg)) {
+      // Any observer configuration problem is permanent for this process: a
+      // missing pool, a pool path equal to the posting pool, or a shared gateway
+      // without allowSharedGateway. Warn once and stop the timer; never crash
+      // the daemon and never retry the same contradiction every 15 minutes.
+      const isConfig = e && e.code === 'CONFIG_ERROR';
+      if (isConfig || /proxyPoolPath|pool not found|proxy pool|shares gateway|must differ/i.test(msg)) {
         this.observerDisabled = true;
         if (this.log) this.log.warn('observer_disabled', { reason: msg.slice(0, 160) });
       } else if (this.log) {

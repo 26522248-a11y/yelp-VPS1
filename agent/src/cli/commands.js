@@ -133,6 +133,8 @@ function statusData(ctx) {
       due: observerStats.due,
       byBucket: observerStats.byBucket,
       survivalPct: observerReport.overallSurvivalPct,
+      coveragePct: observerReport.coveragePct == null ? null : observerReport.coveragePct,
+      pagedOut: observerReport.pagedOut || 0,
       alerts: observerReport.alerts || [],
     },
     storage,

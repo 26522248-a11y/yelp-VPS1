@@ -70,6 +70,44 @@ test('sheet sync widens an 11-column grid before writing the home address (L)', 
   } finally { bridge.close(); }
 });
 
+test('ensureColumns matches the tab title across NFC/NFD and stray quotes', async () => {
+  const nfc = 'Tài khoản';
+  const nfd = nfc.normalize('NFD');
+  const cases = [
+    { listed: nfc, asked: nfd },
+    { listed: nfd, asked: nfc },
+    { listed: nfc, asked: `'${nfc}'` },
+    { listed: nfc, asked: `  ${nfc.normalize('NFD')}  ` },
+  ];
+  for (const c of cases) {
+    const capture = [];
+    const res = await ensureColumns({
+      token: 'tok', spreadsheetId: 'SHEET-N', tab: c.asked, minColumns: 12,
+      fetchImpl: async (url, opts = {}) => {
+        capture.push({ url, method: String(opts.method || 'GET').toUpperCase(), body: opts.body ? JSON.parse(opts.body) : null });
+        if (String(opts.method || 'GET').toUpperCase() === 'GET') {
+          return { ok: true, json: async () => ({ sheets: [{ properties: { sheetId: 9, title: c.listed, gridProperties: { columnCount: 11 } } }] }) };
+        }
+        return { ok: true, json: async () => ({ replies: [{}] }) };
+      },
+    });
+    assert.equal(res.expanded, 1, `resize for listed=${JSON.stringify(c.listed)} asked=${JSON.stringify(c.asked)}`);
+    const expand = capture.find(x => x.method === 'POST');
+    assert.ok(expand && expand.body.requests[0].appendDimension, 'appendDimension issued');
+    assert.equal(expand.body.requests[0].appendDimension.sheetId, 9);
+  }
+});
+
+test('ensureColumns reports a missing tab instead of silently skipping the resize', async () => {
+  const res = await ensureColumns({
+    token: 'tok', spreadsheetId: 'SHEET-M', tab: 'Tài khoản', minColumns: 12,
+    fetchImpl: async () => ({ ok: true, json: async () => ({ sheets: [{ properties: { sheetId: 1, title: 'Sheet1', gridProperties: { columnCount: 11 } } }] }) }),
+  });
+  assert.equal(res.expanded, 0);
+  assert.equal(res.missing, true);
+});
+
+
 test('ensureColumns is a no-op when the grid is already wide enough', async () => {
   const capture = [];
   const res = await ensureColumns({

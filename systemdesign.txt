@@ -806,7 +806,10 @@ File: `agent/src/engines/observer.js`
 15.1. Pool biệt lập (init)
   - Bắt buộc `observer.proxyPoolPath` tồn tại.
   - Refuse nếu cùng **hostname gateway** với pool đăng bài (trừ khi
-    allowSharedGateway) -> tránh "đọc bằng IP tác giả".
+    allowSharedGateway) -> tránh "đọc bằng IP tác giả". Daemon gọi observer theo
+    timer: mọi `CONFIG_ERROR` (thiếu pool / trùng path / chung gateway chưa cho
+    phép) -> log `observer_disabled` **một lần** rồi tắt timer, không crash và
+    không thử lại mỗi vòng.
   - Refuse nếu exit trùng chính xác với sticky_proxy_id của account nào.
   - Mỗi exit = 1 ctx cookie-free; adapter pool giữ keep-alive.
 
@@ -971,9 +974,12 @@ File: `agent/src/ops/sheetSync.js`
   - Email chưa có + `--append` -> append row mới.
   - **Nới grid**: `ensureColumns()` đọc gridProperties; nếu columnCount < cần thiết
     -> `spreadsheets:batchUpdate appendDimension COLUMNS` rồi mới ghi (trước đây
-    sheet 11 cột làm PUT L1 fail 400 "exceeds grid limits").
-  - **Không ghi đè bằng 0**: số <= 0 / null bị bỏ qua, nên counter không đọc được
-    không xoá số thật trên sheet.
+    sheet 11 cột làm PUT L1 fail 400 "exceeds grid limits"). Tên tab được so sau
+    `normalize('NFC').trim()` và bỏ nháy đơn bao ngoài; không tìm thấy tab ->
+    `sheet tab not found` (fail rõ ràng, không im lặng bỏ qua resize).
+  - **Số 0 là dữ liệu thật**: chỉ bỏ qua `null`/`undefined`/`''`. Giá trị 0 được ghi
+    khi tài khoản đã có `profile_synced_at` (đã sync ít nhất 1 lần); trước đó 0 bị
+    coi là "chưa biết" để không xoá counter thật trên sheet.
 
 18.4. Kích hoạt
   - Mặc định sau mỗi enrich (trong `runJob` finally, sau khi Chrome đóng).
@@ -1110,8 +1116,12 @@ File: `agent/src/ops/sheetSync.js`
     nhiều ca và ca xuyên đêm; fallback 10-17 ngày thường khi chưa rõ giờ.
   - Observer: bucket -> review_history.latest_bucket -> hidden_rate trên 5 bài created
     gần nhất; strike khi removed; quarantine khi 2 bài **khác target** cùng xấu
-    (không đếm 2 cohort của cùng 1 bài). `paged_out` khi chạm trần 4 trang; report có
-    due/checked/coveragePct/pagedOut.
+    (không đếm 2 cohort của cùng 1 bài). `paged_out` khi chạm trần 4 trang
+    (`FEED_MAX_PAGES`); bucket này đếm riêng, **không** cộng vào `unknown`.
+    report có due/checked/coveragePct/pagedOut + survivalPct:
+    `coveragePct = (checked + due) > 0 ? round(checked / (checked + due) * 1000) / 10 : 100`
+    (không thể vượt 100; 100 = không còn cohort nào tới hạn chưa chấm), tính cả
+    per-cohort và per-configTag.
   - Browser: assets mặc định true; reconcile chạy trong Chrome (fail-closed khi
     mutated=1); không bơm lại cookie khi profile đã loggedIn; editor so khớp tuyệt đối
     sau chuẩn hoá whitespace + xoá draft an toàn (EDITOR_CLEAR_FAILED); CTA edit ->

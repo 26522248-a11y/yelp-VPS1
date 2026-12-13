@@ -108,14 +108,26 @@ async function sheetRequest({ token, spreadsheetId, pathname, method = 'GET', bo
 // "exceeds grid limits" instead of growing. Widen the grid before the first
 // write so the home-address column always exists, whatever the operator left
 // behind when they built the sheet.
+//
+// The tab title is compared Unicode-normalized and without the single quotes a
+// range sometimes carries ("'Tài khoản'" vs "Tài khoản", NFC vs NFD). A raw
+// `===` here silently skipped the resize and the next PUT died with 400.
+function normalizeTabTitle(value) {
+  let s = String(value == null ? '' : value).normalize('NFC').trim();
+  // Strip one layer of surrounding single quotes used in A1 ranges.
+  if (s.length > 1 && s.startsWith("'") && s.endsWith("'")) s = s.slice(1, -1).replace(/''/g, "'");
+  return s.normalize('NFC').trim();
+}
+
 async function ensureColumns({ token, spreadsheetId, tab, minColumns, fetchImpl = fetch }) {
   const meta = await sheetRequest({
     token, spreadsheetId, fetchImpl,
     pathname: '?fields=sheets(properties(sheetId,title,gridProperties(columnCount,rowCount)))',
   });
   const sheets = (meta && meta.sheets) || [];
-  const sheet = sheets.find(s => s.properties && s.properties.title === tab);
-  if (!sheet) return { expanded: 0 };
+  const want = normalizeTabTitle(tab);
+  const sheet = sheets.find(s => s.properties && normalizeTabTitle(s.properties.title) === want);
+  if (!sheet) return { expanded: 0, missing: true, tab: want };
   const props = sheet.properties;
   const grid = props.gridProperties || {};
   const have = Number(grid.columnCount || 0);
@@ -187,6 +199,11 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, log = 
     });
   } catch (e) {
     if (log) log.warn('sheet_grid_expand_failed', { err: String(e && e.message || e).slice(0, 160) });
+  }
+  // A tab we cannot find is a configuration error, not something to paper over:
+  // without the widen every write below returns 400 "exceeds grid limits".
+  if (grid && grid.missing) {
+    throw new Error(`sheet tab not found: ${JSON.stringify(tab)} (normalized ${JSON.stringify(normalizeTabTitle(tab))})`);
   }
 
   const rowsRes = await sheetRequest({ token, spreadsheetId: conf.spreadsheetId, pathname: `/values/${encodeURIComponent(`${q}!A2:${addrLetter}`)}`, fetchImpl });
@@ -294,5 +311,5 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, log = 
 }
 
 module.exports = {
-  SCOPE, DEFAULT_TAB, loadSheetConfig, getAccessToken, columnLetter, ensureColumns, syncAccounts, buildAddress,
+  SCOPE, DEFAULT_TAB, loadSheetConfig, getAccessToken, columnLetter, ensureColumns, normalizeTabTitle, syncAccounts, buildAddress,
 };
