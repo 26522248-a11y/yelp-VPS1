@@ -1,0 +1,16 @@
+# key/proxy-observer.example.txt
+# TEMPLATE — copy sang _local/pools/observers.txt rồi thay bằng proxy thật.
+# Không dán proxy thật vào file này (file này được commit).
+#
+# BẮT BUỘC: pool observer phải KHÁC ASN/gateway hostname với pool đăng bài,
+# nếu không observer trả CONFIG_ERROR (trừ khi observer.allowSharedGateway: true).
+# Cần ít nhất 1 dòng, khuyến nghị 1-3 dòng.
+#
+# IP dưới đây là TEST-NET, không kết nối được.
+192.0.2.20:8080
+192.0.2.21:8080:USERNAME:PASSWORD
+socks5://USERNAME:PASSWORD@192.0.2.22:1080#state=oregon&city=portland
+#
+# Kiểm tra sau khi điền:
+#   node agent/bin/cli.js observe --report --json
+#   node agent/bin/cli.js doctor --probe --json

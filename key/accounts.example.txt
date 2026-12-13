@@ -1,0 +1,17 @@
+# key/accounts.example.txt
+# TEMPLATE — copy sang inbox.txt (gitignored) rồi thay bằng account thật.
+# Không dán email/password thật vào file này (file này được commit).
+#
+# Format: email:password  (dấu ':' đầu tiên tách email và phần còn lại là password)
+# Dòng '#' là comment, dòng trống bị bỏ qua.
+#
+# reviewer01@example.com:CHANGE_ME_PASSWORD
+# reviewer02@example.com:CHANGE_ME_PASSWORD
+# reviewer03@example.com:CHANGE_ME_PASSWORD
+#
+# Sau khi điền, chạy từ repo root:
+#   node agent/bin/cli.js seed --accounts inbox.txt --accounts-only --json
+#   node agent/bin/cli.js identity --action pin --auto-pin --json
+#   node agent/bin/cli.js status --json
+#
+# Account thiếu city/tz/proxy pin sẽ bị skip với code ACCOUNT_GEO_UNPINNED.

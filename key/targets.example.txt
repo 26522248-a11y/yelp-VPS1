@@ -1,0 +1,24 @@
+# key/targets.example.txt
+# TEMPLATE — copy sang maps.txt (gitignored) rồi thay bằng target thật.
+# Không dán dữ liệu vận hành thật vào file này (file này được commit).
+#
+# Format: alias|need|rating|text
+#   alias  : slug Yelp hoặc URL https://www.yelp.com/biz/<alias>
+#   need   : số review cần cho target (mặc định 1)
+#   rating : 1-5 (mặc định 5)
+#   text   : nội dung review; phần sau dấu '|' thứ 3 được nối lại nên text chứa '|' vẫn OK
+#
+# Dòng '#' là comment, dòng trống bị bỏ qua.
+#
+# --- ví dụ có text sẵn ---
+# sample-biz-alias|1|5|Great neighborhood spot with fast service and fresh food.
+# https://www.yelp.com/biz/another-sample-alias|2|4|Solid portions and friendly staff, will come back.
+#
+# --- ví dụ để trống text, dùng LLM sinh nội dung ---
+# sample-biz-alias|1|5
+#
+# Chạy thử trước khi đăng thật:
+#   node agent/bin/cli.js batch --accounts inbox.txt --targets maps.txt --limit 1 --dry-run --json
+#
+# Lưu ý: --text auto chỉ cho batch --limit <= 3; lô lớn hơn phải pre-generate:
+#   node agent/bin/cli.js gen --alias <A> --count 3 --out targets.txt --json

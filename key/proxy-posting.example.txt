@@ -1,0 +1,31 @@
+# key/proxy-posting.example.txt
+# TEMPLATE — copy sang _local/pools/proxies.txt rồi thay bằng proxy thật.
+# Không dán proxy thật vào file này (file này được commit).
+# Mỗi dòng 1 proxy. Dòng '#' là comment. Cần >= 3 proxy alive.
+#
+# --- Các dạng được hỗ trợ (đây là IP TEST-NET, không kết nối được) ---
+#
+# 1) host:port
+192.0.2.10:8080
+#
+# 2) host:port:user:pass
+192.0.2.11:8080:USERNAME:PASSWORD
+#
+# 3) user:pass@host:port
+USERNAME:PASSWORD@192.0.2.12:8080
+#
+# 4) socks5://user:pass@host:port
+socks5://USERNAME:PASSWORD@192.0.2.13:1080
+#
+# 5) kèm metadata geo (static ISP không có geo trong username)
+#    http://user:pass@host:port#state=virginia&city=norfolk&session=isp1
+http://USERNAME:PASSWORD@192.0.2.14:8080#state=virginia&city=norfolk&session=isp1
+#
+# 6) username provider có sẵn geo (ví dụ SocksNode):
+#    USER-country-us-state-virginia-session-abcd-lifetime-60:PASSWORD@192.0.2.15:8080
+#
+# Lưu ý:
+# - Metadata hợp lệ: state/geo_state/st/region, country/cc, city, session/sessid/sid.
+# - KHÔNG tự nối '-sessid-...-sesstime-...' vào credential static ISP
+#   hoặc username đã pin session (gây 407 Proxy Authentication Required).
+# - Pool này dùng để ĐĂNG BÀI. Pool observer phải khác ASN/gateway.
