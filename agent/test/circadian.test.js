@@ -37,7 +37,7 @@ test('activeHours blocks 02:00 local and allows 12:00 local (account tz)', () =>
   assert.equal(policy.activeHoursWait({ cfg, tz: TZ, nowMs: NOON_UTC }), 0);
   const night = policy.activeHoursWait({ cfg, tz: TZ, nowMs: NIGHT_UTC });
   assert.ok(night > 6 * 3600e3 && night < 7 * 3600e3, `wait=${night}`);
-  const account = { email: 'a@x.com', state: 'valid', city: 'New York', tz: TZ, sticky_proxy_id: 'p', last_action_at: 0, last_review_at: 0 };
+  const account = { email: 'a@x.com', state: 'valid', city: 'New York', tz: TZ, sticky_proxy_id: 'p', last_action_at: 0, last_review_at: 0, review_count: 10 };
   const target = { alias: 'biz-x', biz: 'B', city: 'New York', hours_json: null, review_count: 5, last_action_at: 0 };
   const blocked = policy.preflight({ cfg, account, target, alias: 'biz-x', text: TEXT, nowMs: NIGHT_UTC, bridge: null });
   assert.equal(blocked.ok, false);

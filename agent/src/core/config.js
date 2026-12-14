@@ -115,11 +115,21 @@ const DEFAULTS = {
     targetWeeklyCapSmall: 2,
     targetWeeklyCapMedium: 4,
     targetWeeklyCapLarge: 7,
+    // 30-day rolling caps by page size: a thin page cannot absorb a "normal"
+    // weekly cadence, so its monthly ceiling is stricter.
+    targetMonthlyWindowDays: 30,
+    targetMonthlyCapSmall: 1,
+    targetMonthlyCapMedium: 2,
+    targetMonthlyCapLarge: 4,
+    targetNrrSpikeThreshold: 2,
+    targetNrrSpikeWindowDays: 7,
     allowCrossMetro: true,
     // A thin page (<20 reviews) is fragile: do not let an out-of-metro account
     // rank=2 review it unless the operator explicitly opts in.
     fragileTargetMaxReviews: 20,
     allowCrossMetroOnSmall: false,
+    blockFragileTargetsForThin: true,
+    accountWeeklyCapThin: 2,
     // When true a target without a parsed city is a hard blocker (recommended
     // once Fusion is configured). Default false keeps old data runnable, but a
     // null city is never ranked as same-metro either way.
@@ -253,7 +263,10 @@ const SCHEMA = {
     targetSmallMax: D.num, targetMediumMax: D.num,
     targetSmallH: D.nums, targetMediumH: D.nums, targetLargeH: D.nums, targetDefaultH: D.nums,
     targetWeeklyCapSmall: D.num, targetWeeklyCapMedium: D.num, targetWeeklyCapLarge: D.num,
+    targetMonthlyWindowDays: D.num, targetMonthlyCapSmall: D.num, targetMonthlyCapMedium: D.num, targetMonthlyCapLarge: D.num,
+    targetNrrSpikeThreshold: D.num, targetNrrSpikeWindowDays: D.num,
     fragileTargetMaxReviews: D.num, allowCrossMetroOnSmall: D.bool,
+    blockFragileTargetsForThin: D.bool, accountWeeklyCapThin: D.num,
     allowCrossMetro: D.bool, requireTargetCity: D.bool,
   },
   policy: {

@@ -88,6 +88,136 @@ test('preflightInfraGate blocks missing pin, state mismatch, observer gateway; a
   } finally { b.close(); }
 });
 
+// ---------- v12.1 Commit 2: target 30d caps, fragile/thin, NRR spike, NR rest ----------
+
+test('targetVelocityWait applies tiered 30-day caps 1/2/4 by page size', () => {
+  const dir = tmpDir('v121-velocity');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  const cfg = loadConfig({ dataDir: dir });
+  const nowMs = Date.now();
+  const add = (target, account, daysAgo) => b.recordReview({
+    account, target, encid: `${target}-${account}`, verdict: 'created',
+    postedAt: nowMs - daysAgo * 86400e3, text: TEXT,
+  });
+  try {
+    b.upsertTarget({ alias: 'small30', biz: 'S30', reviewCount: 30 });
+    add('small30', 'a@x.com', 10);
+    const small = policy.targetVelocityWait({ cfg, bridge: b, target: b.getTarget('small30'), alias: 'small30', nowMs });
+    assert.ok(small > 19 * 86400e3 && small <= 20 * 86400e3, `small=${small}`);
+
+    b.upsertTarget({ alias: 'med80', biz: 'M80', reviewCount: 80 });
+    add('med80', 'a@x.com', 10); add('med80', 'b@x.com', 12);
+    const med = policy.targetVelocityWait({ cfg, bridge: b, target: b.getTarget('med80'), alias: 'med80', nowMs });
+    assert.ok(med > 17 * 86400e3 && med <= 18 * 86400e3, `med=${med}`);
+
+    b.upsertTarget({ alias: 'large200', biz: 'L200', reviewCount: 200 });
+    for (const [i, d] of [10, 12, 14, 16].entries()) add('large200', `l${i}@x.com`, d);
+    const large = policy.targetVelocityWait({ cfg, bridge: b, target: b.getTarget('large200'), alias: 'large200', nowMs });
+    assert.ok(large > 13 * 86400e3 && large <= 14 * 86400e3, `large=${large}`);
+  } finally { b.close(); }
+});
+
+test('thin accounts cannot open a fragile page; seasoned same-metro or --allow-small-target can', () => {
+  const { Seeder, inlineTarget } = require('../src/state/seed');
+  const dir = tmpDir('v121-fragile');
+  const cfg = loadConfig({ dataDir: dir });
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  const mk = (email, rc, city = 'Norfolk') => b.upsertAccount({ email, pass: 'p', state: 'valid', city, tz: 'America/New_York', stickyProxyId: '127.0.0.1:9000', reviewCount: rc, ageDays: 200 });
+  try {
+    mk('thin@x.com', 2); mk('thick@x.com', 10); mk('far@x.com', 10, 'Houston');
+    b.upsertTarget({ alias: 'tiny-1', biz: 'T1', city: 'Norfolk', reviewCount: 15 });
+    b.upsertTarget({ alias: 'tiny-2', biz: 'T2', city: 'Norfolk', reviewCount: 15 });
+    b.upsertTarget({ alias: 'tiny-3', biz: 'T3', city: 'Norfolk', reviewCount: 15 });
+    b.upsertTarget({ alias: 'tiny-4', biz: 'T4', city: 'Norfolk', reviewCount: 15 });
+    // Restrict the candidate pool to one account at a time via accountsOnly.
+    const run = (alias, email, opts = {}) => {
+      const f = path.join(dir, `acc-${email}.txt`);
+      fs.writeFileSync(f, `${email}:p\n`);
+      return new Seeder({ cfg, bridge: b, log: noop }).plan({
+        accountsFile: f, accountsOnly: true, fromLegacy: false, onlyTargets: true,
+        inlineTargets: [inlineTarget(alias, TEXT + ' ' + alias)], limit: 1, ...opts,
+      });
+    };
+    const thin = run('tiny-1', 'thin@x.com');
+    assert.equal(thin.items, 0);
+    assert.ok(thin.skipped.targetTooSmall >= 1);
+    const thick = run('tiny-2', 'thick@x.com');
+    assert.equal(thick.items, 1, JSON.stringify(thick.skipped));
+    const thinAllowed = run('tiny-3', 'thin@x.com', { allowSmallTarget: true });
+    assert.equal(thinAllowed.items, 1, JSON.stringify(thinAllowed.skipped));
+    const far = run('tiny-4', 'far@x.com');
+    assert.equal(far.items, 0, 'same-state but not same-metro must stay blocked');
+  } finally { b.close(); }
+});
+
+test('targetNrrSpikeCheck counts distinct encid, not D1/D3/D7 rows of one review', () => {
+  const dir = tmpDir('v121-nrr-spike');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  const cfg = loadConfig({ dataDir: dir });
+  const nowMs = Date.now();
+  try {
+    b.upsertTarget({ alias: 'spiky', biz: 'SP', reviewCount: 80 });
+    b.scheduleObserverChecks('i1', 'spiky', 'E1', [1, 3, 7], 'test');
+    for (const r of b.db.prepare("SELECT id FROM observer_checks WHERE review_encid='E1'").all()) {
+      b.completeObserverCheck(r.id, { bucket: 'notRecommended', rawStatus: 'filtered' });
+    }
+    assert.equal(policy.targetNrrSpikeCheck({ cfg, bridge: b, alias: 'spiky', nowMs }).blocked, false);
+    for (const encid of ['E2', 'E3']) {
+      b.scheduleObserverChecks('i', 'spiky', encid, [1], 'test');
+      const id = b.db.prepare('SELECT id FROM observer_checks WHERE review_encid=?').get(encid).id;
+      b.completeObserverCheck(id, { bucket: 'notRecommended', rawStatus: 'filtered' });
+    }
+    const spike = policy.targetNrrSpikeCheck({ cfg, bridge: b, alias: 'spiky', nowMs });
+    assert.equal(spike.blocked, true);
+    assert.equal(spike.count, 3);
+    assert.ok(spike.waitMs > 0);
+    assert.equal(policy.targetNrrSpikeCheck({ cfg, bridge: b, alias: 'spiky', nowMs: nowMs + 8 * 86400e3 }).blocked, false);
+  } finally { b.close(); }
+});
+
+test('accountNrRestWait gives thin accounts 14 days and seasoned accounts 5', () => {
+  const dir = tmpDir('v121-nr-rest');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  const cfg = loadConfig({ dataDir: dir });
+  const nowMs = Date.now();
+  const setup = (email, rc) => {
+    b.upsertAccount({ email, pass: 'p', state: 'valid', reviewCount: rc });
+    b.recordReview({ account: email, target: `biz-${email}`, encid: `E-${email}`, verdict: 'created', postedAt: nowMs - 86400e3, text: TEXT });
+    b.scheduleObserverChecks('i', `biz-${email}`, `E-${email}`, [1], 'test');
+    const id = b.db.prepare('SELECT id FROM observer_checks WHERE review_encid=?').get(`E-${email}`).id;
+    b.completeObserverCheck(id, { bucket: 'notRecommended', rawStatus: 'filtered' });
+    b.db.prepare('UPDATE observer_checks SET checked_at=? WHERE id=?').run(nowMs - 86400e3, id);
+    return b.getAccount(email);
+  };
+  try {
+    const thin = setup('thin-nr@x.com', 3);
+    const seasoned = setup('thick-nr@x.com', 10);
+    const thinWait = policy.accountNrRestWait({ cfg, bridge: b, account: thin, nowMs });
+    const seasonedWait = policy.accountNrRestWait({ cfg, bridge: b, account: seasoned, nowMs });
+    assert.ok(thinWait > 12.9 * 86400e3 && thinWait <= 13 * 86400e3, `thin=${thinWait}`);
+    assert.ok(seasonedWait > 3.9 * 86400e3 && seasonedWait <= 4 * 86400e3, `seasoned=${seasonedWait}`);
+  } finally { b.close(); }
+});
+
+test('thin accounts get a 2/week cap (age null does not exempt them); seasoned stay at 3', () => {
+  const dir = tmpDir('v121-weekly-thin');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  const cfg = loadConfig({ dataDir: dir });
+  const nowMs = Date.now();
+  try {
+    assert.equal(policy.accountWeeklyCapFor({ cfg, account: { review_count: 2, age_days: null } }), 2);
+    assert.equal(policy.accountWeeklyCapFor({ cfg, account: { review_count: 10, age_days: null } }), 3);
+    assert.equal(policy.accountWeeklyCapFor({ cfg, account: { review_count: 10, age_days: 100 } }), 2);
+    b.upsertAccount({ email: 'thinwk@x.com', pass: 'p', state: 'valid', reviewCount: 2 });
+    for (const t of ['w1', 'w2']) {
+      b.seedItems([{ account: 'thinwk@x.com', target: t, payload: { text: TEXT } }]);
+      b.db.prepare("UPDATE items SET state='DONE', result_json='{\"verdict\":\"created\"}', updated_at=? WHERE target=?").run(nowMs - 3600e3, t);
+    }
+    assert.ok(policy.accountWeeklyWait({ bridge: b, email: 'thinwk@x.com', nowMs, cap: 2 }) > 6 * 86400e3);
+    assert.equal(policy.accountWeeklyWait({ bridge: b, email: 'thinwk@x.com', nowMs, cap: 3 }), 0);
+  } finally { b.close(); }
+});
+
 test('identity pin locks geo until --force-geo', () => {
   const dir = tmpDir('v121-geo-lock');
   const first = runCli(['identity', '--action', 'pin', '--email', 'geo@example.com', '--city', 'Norfolk', '--proxy', '127.0.0.1:9000', '--data', dir, '--json']);

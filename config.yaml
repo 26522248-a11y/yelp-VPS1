@@ -65,9 +65,17 @@ agent:
     targetWeeklyCapSmall: 2         # rolling 7-day created reviews per target
     targetWeeklyCapMedium: 4
     targetWeeklyCapLarge: 7
+    targetMonthlyWindowDays: 30
+    targetMonthlyCapSmall: 1        # 20-49 reviews
+    targetMonthlyCapMedium: 2       # 50-149 reviews
+    targetMonthlyCapLarge: 4        # >=150 reviews
+    targetNrrSpikeThreshold: 2      # >2 distinct filtered reviews in 7d = cooldown
+    targetNrrSpikeWindowDays: 7
     allowCrossMetro: true
     fragileTargetMaxReviews: 20     # <20 reviews = thin/fragile page
     allowCrossMetroOnSmall: false   # never pair an out-of-metro account on a thin page
+    blockFragileTargetsForThin: true
+    accountWeeklyCapThin: 2
     requireTargetCity: false
   policy:
     activeHours:

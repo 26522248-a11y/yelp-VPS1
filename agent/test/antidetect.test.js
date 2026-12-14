@@ -59,8 +59,8 @@ test('magic-link cap stays 10 (operator override) and the blind country fallback
 
 test('requireTargetCity turns a missing city into a hard preflight blocker', () => {
   const cfg = loadConfig({ dataDir: tmpDir('req-city') });
-  const account = { email: 'a@x.com', state: 'valid', city: 'Norfolk', tz: 'America/New_York', sticky_proxy_id: 'p', last_action_at: 0, last_review_at: 0 };
-  const target = { alias: 'biz-x', biz: 'BIZ', city: null, hours_json: null, review_count: 5, last_action_at: 0 };
+  const account = { email: 'a@x.com', state: 'valid', city: 'Norfolk', tz: 'America/New_York', sticky_proxy_id: 'p', last_action_at: 0, last_review_at: 0, review_count: 10 };
+  const target = { alias: 'biz-x', biz: 'BIZ', city: null, hours_json: null, review_count: 25, last_action_at: 0 };
   const lenient = policy.preflight({ cfg, account, target, alias: 'biz-x', text: TEXT, nowMs: Date.now(), bridge: null });
   assert.equal(lenient.ok, true);
   assert.ok(lenient.warnings.includes('missing_city'));

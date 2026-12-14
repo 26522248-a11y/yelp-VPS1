@@ -494,6 +494,7 @@ async function planAndMaybeGenerate(ctx, f, opts = {}) {
       fromLegacy: opts.fromLegacy !== false,
       accountsOnly: !!f.accountsOnly,
       onlyTargets: !!opts.onlyTargets,
+      allowSmallTarget: !!f.allowSmallTarget,
       rating: f.rating,
       limit: opts.limit || f.limit || ctx.cfg.limits.default,
       all: !!opts.all,

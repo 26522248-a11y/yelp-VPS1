@@ -561,6 +561,7 @@ class ExecuteEngine {
 
       const verdict = policy.preflight({
         cfg: this.cfg, account: acc, target, alias, text, nowMs: now(), bridge: this.bridge,
+        allowSmallTarget: !!(payload.allowSmallTarget),
       });
       if (!verdict.ok) {
         const wait = verdict.blockers.find(b => Number(b.waitMs) > 0);

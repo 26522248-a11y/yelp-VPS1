@@ -66,7 +66,7 @@ test('seed accepts a biz-only target and flags missing hours', () => {
   const cfg = loadConfig({ dataDir: dir });
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
-    bridge.upsertAccount({ email: 'h@example.com', pass: 'x', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '1.2.3.4:1' });
+    bridge.upsertAccount({ email: 'h@example.com', pass: 'x', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '1.2.3.4:1', reviewCount: 10 });
     bridge.upsertTarget({ alias: 'biz-h', biz: 'BIZ-H', name: 'H', city: 'Norfolk', reviewCount: 10 });
     const plan = new Seeder({ cfg, bridge, log: { info() {}, warn() {}, debug() {} } }).plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-h', TEXT)], limit: 1 });
     assert.equal(plan.items, 1);
@@ -446,7 +446,7 @@ test('a fragile target rejects cross-metro accounts unless allowCrossMetroOnSmal
     const seeder = new Seeder({ cfg, bridge, log: { info() {}, warn() {}, debug() {} } });
     const thin = seeder.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-thin', TEXT)], limit: 1 });
     assert.equal(thin.items, 0, 'thin page must not accept an out-of-metro account');
-    assert.ok(thin.skipped.noAccount >= 1);
+    assert.ok(thin.skipped.targetTooSmall >= 1);
 
     bridge.upsertTarget({ alias: 'biz-ok', biz: 'BO', city: 'Beaverton', reviewCount: 25 });
     const ok = seeder.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-ok', TEXT + ' bigger page')], limit: 1 });
@@ -456,7 +456,7 @@ test('a fragile target rejects cross-metro accounts unless allowCrossMetroOnSmal
     opted.seed.allowCrossMetroOnSmall = true;
     const seeder2 = new Seeder({ cfg: opted, bridge, log: { info() {}, warn() {}, debug() {} } });
     bridge.upsertTarget({ alias: 'biz-thin-2', biz: 'BT2', city: 'Beaverton', reviewCount: 10 });
-    const allowed = seeder2.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-thin-2', TEXT + ' opt in')], limit: 1 });
+    const allowed = seeder2.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-thin-2', TEXT + ' opt in')], limit: 1, allowSmallTarget: true });
     assert.equal(allowed.items, 1, 'explicit opt-in allows the fragile pairing');
   } finally { bridge.close(); }
 });

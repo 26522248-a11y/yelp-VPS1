@@ -406,21 +406,7 @@ function accountWeeklyWait({ bridge, email, nowMs, cap, windowMs }) {
 
 // Rolling 7-day creation cap per target, so a small business never receives a
 // burst of reviews in one week (the pattern T+14/T+30 audits look for).
-function targetWeeklyWait({ cfg, bridge, target, alias, nowMs }) {
-  const t = Number(nowMs || Date.now());
-  const span = 7 * 86400e3;
-  const targetAlias = String(alias || (target && target.alias) || '');
-  if (!bridge || !bridge.db || !targetAlias) return 0;
-  const s = (cfg && cfg.seed) || {};
-  const rc = Number(target && target.review_count);
-  const tierCap = (!Number.isFinite(rc) || rc <= 0)
-    ? Number(s.targetWeeklyCapSmall == null ? 2 : s.targetWeeklyCapSmall)
-    : rc < Number(s.targetSmallMax || 30)
-      ? Number(s.targetWeeklyCapSmall == null ? 2 : s.targetWeeklyCapSmall)
-      : rc <= Number(s.targetMediumMax || 150)
-        ? Number(s.targetWeeklyCapMedium == null ? 4 : s.targetWeeklyCapMedium)
-        : Number(s.targetWeeklyCapLarge == null ? 7 : s.targetWeeklyCapLarge);
-  const limit = Math.max(1, tierCap);
+function targetCreatedPosts(bridge, targetAlias, t, span) {
   const posts = new Map();
   const keep = (account, at) => {
     if (!account || !Number.isFinite(at) || at < t - span) return;
@@ -445,41 +431,167 @@ function targetWeeklyWait({ cfg, bridge, target, alias, nowMs }) {
       keep(r.account, Number(r.updated_at));
     }
   } catch (e) { /* items may be archived */ }
+  return posts;
+}
+
+function waitForCap(posts, cap, span, t) {
+  const limit = Math.max(1, Number(cap) || 1);
   if (posts.size < limit) return 0;
   const times = [...posts.values()].sort((a, b) => a - b);
   const boundary = Number(times[times.length - limit]) || 0;
   return Math.max(0, boundary + span - t);
 }
 
+function targetTier(rc, s) {
+  if (!Number.isFinite(rc) || rc <= 0) return 'small';
+  const smallMax = Number(s.targetSmallMax || 30);
+  const mediumMax = Number(s.targetMediumMax || 150);
+  if (rc < smallMax) return 'small';
+  if (rc <= mediumMax) return 'medium';
+  return 'large';
+}
+
+function targetWeeklyWait({ cfg, bridge, target, alias, nowMs }) {
+  const t = Number(nowMs || Date.now());
+  const span = 7 * 86400e3;
+  const targetAlias = String(alias || (target && target.alias) || '');
+  if (!bridge || !bridge.db || !targetAlias) return 0;
+  const s = (cfg && cfg.seed) || {};
+  const rc = Number(target && target.review_count);
+  const tier = targetTier(rc, s);
+  const cap = tier === 'small'
+    ? Number(s.targetWeeklyCapSmall == null ? 2 : s.targetWeeklyCapSmall)
+    : tier === 'medium'
+      ? Number(s.targetWeeklyCapMedium == null ? 4 : s.targetWeeklyCapMedium)
+      : Number(s.targetWeeklyCapLarge == null ? 7 : s.targetWeeklyCapLarge);
+  return waitForCap(targetCreatedPosts(bridge, targetAlias, t, span), cap, span, t);
+}
+
+// v12.1: one target is limited by BOTH the 7-day cadence and a 30-day cap
+// tiered by page size. The longest wait wins; callers use the same function
+// in Seeder.plan and ExecuteEngine.preflight.
+function targetVelocityWait({ cfg, bridge, target, alias, nowMs }) {
+  const t = Number(nowMs || Date.now());
+  const targetAlias = String(alias || (target && target.alias) || '');
+  if (!bridge || !bridge.db || !targetAlias) return 0;
+  const s = (cfg && cfg.seed) || {};
+  const rc = Number(target && target.review_count);
+  const weekly = targetWeeklyWait({ cfg, bridge, target, alias, nowMs: t });
+  const monthSpan = Math.max(1, Number(s.targetMonthlyWindowDays == null ? 30 : s.targetMonthlyWindowDays)) * 86400e3;
+  // Monthly tiers follow the v12.1 spec: 20-49 -> 1, 50-149 -> 2, >=150 -> 4.
+  const monthlyTier = !Number.isFinite(rc) || rc < 50 ? 'small' : rc < 150 ? 'medium' : 'large';
+  const monthlyCap = monthlyTier === 'small'
+    ? Number(s.targetMonthlyCapSmall == null ? 1 : s.targetMonthlyCapSmall)
+    : monthlyTier === 'medium'
+      ? Number(s.targetMonthlyCapMedium == null ? 2 : s.targetMonthlyCapMedium)
+      : Number(s.targetMonthlyCapLarge == null ? 4 : s.targetMonthlyCapLarge);
+  const monthly = waitForCap(targetCreatedPosts(bridge, targetAlias, t, monthSpan), monthlyCap, monthSpan, t);
+  return Math.max(weekly, monthly);
+}
+
+// Distinct encid count, never cohort rows: one review checked at D1/D3/D7 is
+// still one filtered review.
+function targetNrrSpikeCheck({ cfg, bridge, alias, nowMs }) {
+  const t = Number(nowMs || Date.now());
+  const targetAlias = String(alias || '');
+  const out = { blocked: false, count: 0, waitMs: 0, reason: null };
+  if (!bridge || !bridge.db || !targetAlias) return out;
+  const s = (cfg && cfg.seed) || {};
+  const days = Math.max(1, Number(s.targetNrrSpikeWindowDays == null ? 7 : s.targetNrrSpikeWindowDays));
+  const threshold = Math.max(0, Number(s.targetNrrSpikeThreshold == null ? 2 : s.targetNrrSpikeThreshold));
+  const since = t - days * 86400e3;
+  try {
+    const row = bridge.db.prepare(`
+      SELECT COUNT(DISTINCT review_encid) AS n, MIN(checked_at) AS oldest
+      FROM observer_checks
+      WHERE business_alias=?
+        AND checked_at IS NOT NULL AND checked_at>=?
+        AND (bucket IN ('notRecommended','not_recommended')
+             OR raw_status IN ('filtered','not_recommended','notRecommended'))
+    `).get(targetAlias, since);
+    const count = Number(row && row.n || 0);
+    if (count > threshold) {
+      const oldest = Number(row && row.oldest || t);
+      return {
+        blocked: true, count, reason: 'TARGET_NRR_SPIKE',
+        waitMs: Math.max(1000, oldest + days * 86400e3 - t),
+      };
+    }
+    return { ...out, count };
+  } catch (e) { return out; }
+}
+
 // Both engines read the same clock sources: last_action_at is written when a
 // slot is consumed, last_review_at when a review lands. Taking the maximum keeps
 // a failed submit from granting an early second attempt.
+/** @param {{ cfg?: any, account?: any }} [opts] */
+function accountWeeklyCapFor({ cfg, account } = {}) {
+  const s = (cfg && cfg.seed) || {};
+  const rc = Number(account && account.review_count || 0);
+  const age = Number(account && account.age_days || 0);
+  const thin = rc < 5 || (age > 0 && age < 180);
+  const cap = thin
+    ? Number(s.accountWeeklyCapThin == null ? 2 : s.accountWeeklyCapThin)
+    : Number(s.accountWeeklyCap == null ? 3 : s.accountWeeklyCap);
+  return Math.max(1, cap);
+}
+
+// A single filtered review is not a ban, but it is a real warning: thin
+// accounts rest 14 days, seasoned ones 5. Two distinct filtered reviews are
+// handled by Observer as a hard quarantine.
+/** @param {{ cfg?: any, bridge?: any, account?: any, nowMs?: number }} [opts] */
+function accountNrRestWait({ cfg, bridge, account, nowMs } = {}) {
+  if (!bridge || !bridge.db || !account || !account.email) return 0;
+  const t = Number(nowMs || Date.now());
+  let at = 0;
+  try {
+    const row = bridge.db.prepare(`
+      SELECT MAX(oc.checked_at) AS at
+      FROM observer_checks oc
+      JOIN review_history h ON h.encid = oc.review_encid
+      WHERE h.account=?
+        AND oc.checked_at IS NOT NULL
+        AND (oc.bucket IN ('notRecommended','not_recommended')
+             OR oc.raw_status IN ('filtered','not_recommended','notRecommended'))
+    `).get(String(account.email));
+    at = Number(row && row.at || 0);
+  } catch (e) { return 0; }
+  if (!at) return 0;
+  const p = (cfg && cfg.policy) || {};
+  const thin = Number(account.review_count || 0) < 5;
+  const days = thin
+    ? Number(p.nrSingleStrikeRestDaysThin == null ? 14 : p.nrSingleStrikeRestDaysThin)
+    : Number(p.nrSingleStrikeRestDaysSeasoned == null ? 5 : p.nrSingleStrikeRestDaysSeasoned);
+  return Math.max(0, at + Math.max(1, days) * 86400e3 - t);
+}
+
 function accountCooldownWait({ cfg, account, nowMs, bridge }) {
   const email = account && account.email;
   const t = Number(nowMs || Date.now());
   const last = Math.max(Number(account && account.last_action_at || 0), Number(account && account.last_review_at || 0));
   const interval = cooldownWait(last, accountCooldownMs(cfg, email), t);
-  const seedCfg = (cfg && cfg.seed) || {};
   const weekly = accountWeeklyWait({
     bridge, email, nowMs: t,
-    cap: seedCfg.accountWeeklyCap == null ? 3 : seedCfg.accountWeeklyCap,
+    cap: accountWeeklyCapFor({ cfg, account }),
   });
-  return Math.max(interval, weekly);
+  const nrRest = accountNrRestWait({ cfg, bridge, account, nowMs: t });
+  return Math.max(interval, weekly, nrRest);
 }
 
 function targetCooldownWait({ cfg, target, alias, nowMs, bridge }) {
   const last = Number(target && target.last_action_at || 0);
   const base = cooldownWait(last, targetCooldownMs(cfg, target && target.review_count, alias), nowMs);
   if (!bridge) return base;
-  const weekly = targetWeeklyWait({ cfg, bridge, target, alias, nowMs });
-  return Math.max(base, weekly);
+  const velocity = targetVelocityWait({ cfg, bridge, target, alias, nowMs });
+  return Math.max(base, velocity);
 }
 
 // The single preflight. Returns blockers in priority order; `waitMs > 0` means
 // the item may retry later, `waitMs === 0` means a human must fix it.
 // Geo is a soft signal: a cross-metro item is allowed (warning), never blocked
 // here — the seed decides the pairing, and the account keeps its own IP/tz.
-function preflight({ cfg, account, target, alias, text, nowMs, bridge }) {
+/** @param {{ cfg?: any, account?: any, target?: any, alias?: string, text?: string, nowMs?: number, bridge?: any, allowSmallTarget?: boolean }} [opts] */
+function preflight({ cfg, account, target, alias, text, nowMs, bridge, allowSmallTarget } = {}) {
   const t = Number(nowMs || Date.now());
   const blockers = [];
   const warnings = [];
@@ -515,6 +627,25 @@ function preflight({ cfg, account, target, alias, text, nowMs, bridge }) {
     }
     if (!parseHours(tg.hours_json)) warnings.push('missing_hours');
     if (tg.city && acc.city && !sameArea(acc.city, tg.city)) warnings.push('cross_metro');
+
+    const s = (cfg && cfg.seed) || {};
+    const fragileMax = Number(s.fragileTargetMaxReviews == null ? 20 : s.fragileTargetMaxReviews);
+    const rc = Number(tg.review_count || 0);
+    if (s.blockFragileTargetsForThin !== false && rc < fragileMax) {
+      const thinAccount = Number(acc.review_count || 0) < 5;
+      const sameMetro = !!(acc.city && tg.city && sameArea(acc.city, tg.city));
+      if (thinAccount || (!sameMetro && !allowSmallTarget)) {
+        blockers.push({
+          code: 'TARGET_TOO_SMALL', waitMs: 0,
+          message: `target has ${rc} reviews; thin account or non-local pairing blocked (--allow-small-target to override)`,
+        });
+      }
+    }
+  }
+
+  const nrr = targetNrrSpikeCheck({ cfg, bridge, alias, nowMs: t });
+  if (nrr.blocked) {
+    blockers.push({ code: 'TARGET_NRR_SPIKE', waitMs: nrr.waitMs, message: `${nrr.count} distinct filtered reviews in the window` });
   }
 
   const tWait = targetCooldownWait({ cfg, target: tg, alias, nowMs: t, bridge });
@@ -677,6 +808,7 @@ module.exports = {
   BLOCKED_STATE,
   hashUnit, jitterHours, accountGapHours, targetGapHours,
   accountCooldownMs, targetCooldownMs, accountCooldownWait, accountWeeklyWait, targetCooldownWait, targetWeeklyWait,
+  targetVelocityWait, targetNrrSpikeCheck, accountNrRestWait, accountWeeklyCapFor,
   sameArea, sameState, metroState, parseHours, checkText, preflight, checkGraph,
   subnet24Of, ipCollisionWait, preflightInfraGate, sameRegion, stateAbbrOf,
 };

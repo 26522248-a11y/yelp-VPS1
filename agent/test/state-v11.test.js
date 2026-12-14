@@ -52,7 +52,7 @@ test('review_history survives archiving and drives dedupe + created-only quota',
   const b = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
     b.upsertAccount({ email: 'a@x.com', pass: 'p', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '1.2.3.4:1' });
-    b.upsertTarget({ alias: 'biz-q', biz: 'BIZQ', name: 'Q', city: 'Norfolk', reviewCount: 10, hoursJson: JSON.stringify({ open: 10, close: 18, days: [0, 1, 2, 3, 4, 5, 6] }) });
+    b.upsertTarget({ alias: 'biz-q', biz: 'BIZQ', name: 'Q', city: 'Norfolk', reviewCount: 80, hoursJson: JSON.stringify({ open: 10, close: 18, days: [0, 1, 2, 3, 4, 5, 6] }) });
     // one real delivery + one "already" (locks the pair, must NOT consume quota)
     b.recordReview({ account: 'a@x.com', target: 'biz-q', biz: 'BIZQ', encid: 'R1', rating: 5, text: 'first body long enough', verdict: 'created', postedAt: Date.now() });
     b.recordReview({ account: 'c@x.com', target: 'biz-q', biz: 'BIZQ', encid: null, rating: 5, text: 'second body long enough', verdict: 'already', postedAt: Date.now() });

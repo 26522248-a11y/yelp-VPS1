@@ -282,7 +282,7 @@ test('seed plan applies generated per-alias text from textsByAlias', () => {
   const cfg = loadConfig({ dataDir: dir });
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
-    bridge.upsertAccount({ email: 'gen@example.com', pass: 'x', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '1.2.3.4:1' });
+    bridge.upsertAccount({ email: 'gen@example.com', pass: 'x', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '1.2.3.4:1', reviewCount: 10 });
     bridge.upsertTarget({ alias: 'biz-gen', biz: 'BIZGEN', name: 'Gen', city: 'Norfolk', reviewCount: 10 });
     const plan = new Seeder({ cfg, bridge, log: { info() {}, warn() {}, debug() {} } }).plan({
       fromLegacy: false, onlyTargets: true,

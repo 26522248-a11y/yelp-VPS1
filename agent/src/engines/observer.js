@@ -753,6 +753,32 @@ class Observer {
     const prevBucket = h.latest_bucket;
     this.bridge.db.prepare('UPDATE review_history SET latest_bucket=? WHERE account=? AND target=?')
       .run(bucket, h.account, h.target);
+    let distinctNr = 0;
+    if (BAD_BUCKETS.has(String(bucket))) {
+      try {
+        const nr = this.bridge.db.prepare(`
+          SELECT COUNT(DISTINCT oc.review_encid) AS n
+          FROM observer_checks oc
+          JOIN review_history rh ON rh.encid = oc.review_encid
+          WHERE rh.account=?
+            AND oc.checked_at IS NOT NULL
+            AND (oc.bucket IN ('notRecommended','not_recommended')
+                 OR oc.raw_status IN ('filtered','not_recommended','notRecommended'))
+        `).get(String(h.account));
+        distinctNr = Number(nr && nr.n || 0);
+      } catch (e) { distinctNr = 0; }
+      if (!distinctNr) {
+        // Direct feedback calls (and imported history) may not have cohort rows
+        // yet: fall back to the permanent latest_bucket ledger, still counting
+        // distinct targets (one review is one signal).
+        try {
+          const last2 = this.bridge.db.prepare(
+            "SELECT target FROM review_history WHERE account=? AND verdict='created' AND latest_bucket IN ('notRecommended','removed') ORDER BY posted_at DESC LIMIT 2",
+          ).all(h.account);
+          if (last2.length === 2 && new Set(last2.map(x => String(x.target))).size === 2) distinctNr = 2;
+        } catch (e) { /* ignore */ }
+      }
+    }
     const recent = this.bridge.db.prepare(
       "SELECT latest_bucket FROM review_history WHERE account=? AND verdict='created' AND latest_bucket IN ('recommended','notRecommended','removed') ORDER BY posted_at DESC LIMIT 5",
     ).all(h.account);
@@ -760,14 +786,12 @@ class Observer {
     const acc = this.bridge.getAccount(h.account) || {};
     const strikes = Number(acc.strikes || 0) + (bucket === 'removed' && prevBucket !== 'removed' ? 1 : 0);
     this.bridge.upsertAccount({ email: h.account, hiddenRate: hidden, strikes });
-    // Two independent reviews in a bad bucket -> quarantine the account.
-    const last2 = this.bridge.db.prepare(
-      "SELECT target, latest_bucket FROM review_history WHERE account=? AND verdict='created' AND latest_bucket IN ('recommended','notRecommended','removed') ORDER BY posted_at DESC LIMIT 2",
-    ).all(h.account);
-    const distinct = new Set(last2.map(r => String(r.target)));
-    if (last2.length === 2 && distinct.size === 2 && last2.every(r => BAD_BUCKETS.has(String(r.latest_bucket)))) {
+    // Two independent reviews in a bad bucket -> quarantine the account. Count
+    // distinct encids, not cohort rows: one review checked at D1/D3/D7 is one.
+    const hard = Math.max(1, Number(this.cfg && this.cfg.policy && this.cfg.policy.nrHardQuarantineStrikes || 2));
+    if (distinctNr >= hard) {
       this.bridge.upsertAccount({ email: h.account, state: 'quarantined', quarantinedAt: now() });
-      this.log.warn('account_quarantined', { account: h.account, buckets: last2.map(r => r.latest_bucket) });
+      this.log.warn('account_quarantined', { account: h.account, distinctNr, buckets: BAD_BUCKETS.has(String(bucket)) ? [bucket] : [] });
     }
   }
 

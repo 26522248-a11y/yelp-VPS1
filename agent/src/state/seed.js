@@ -301,7 +301,7 @@ class Seeder {
     const skipped = {
       exists: 0, noText: 0, noAccount: 0, cooldown: 0,
       targetCooldown: 0, overlap: 0, graph: 0, lockstep: 0, notEnriched: 0, geoUnpinned: 0, cityMismatch: 0, noCity: 0,
-      ipCollision: 0,
+      ipCollision: 0, targetTooSmall: 0, nrrSpike: 0,
     };
 
     const pool = [];
@@ -366,6 +366,8 @@ class Seeder {
 
       // Same target cooldown function the action engine calls.
       if (policy.targetCooldownWait({ cfg: this.cfg, target: meta, alias: q.alias, nowMs: now(), bridge: this.bridge }) > 0) { skipped.targetCooldown += left; continue; }
+      const spike = policy.targetNrrSpikeCheck({ cfg: this.cfg, bridge: this.bridge, alias: q.alias, nowMs: now() });
+      if (spike.blocked) { skipped.nrrSpike += left; continue; }
 
       const texts = (q.texts || [])
         .map(t => (typeof t === 'string' ? { text: t, rating: q.rating } : t))
@@ -382,6 +384,8 @@ class Seeder {
       // the pages Yelp audits hardest at T+30.
       const fragile = Number(meta.review_count || 0) < Number(this.seedCfg.fragileTargetMaxReviews == null ? 20 : this.seedCfg.fragileTargetMaxReviews);
       const allowCrossSmall = this.seedCfg.allowCrossMetroOnSmall === true;
+      const blockThin = this.seedCfg.blockFragileTargetsForThin !== false && fragile;
+      const allowSmallTarget = opts.allowSmallTarget === true;
       const rankedBase = pool
         .filter(a => (
           !assignedAccounts.has(a.email)
@@ -392,7 +396,15 @@ class Seeder {
           const rank = !meta.city ? 2 : (sameArea(a.city, meta.city) ? 0 : (policy.sameState(a.city, meta.city) ? 1 : 2));
           return { a, rank };
         })
-        .filter(({ a, rank }) => rank < 2 || (allowCross && (!fragile || allowCrossSmall) && !assignedAccounts.has(a.email) && (crossDone.get(a.email) || 0) < 1))
+        .filter(({ a, rank }) => {
+          if (blockThin && !allowSmallTarget) {
+            // Thin page: only a seasoned same-metro account, unless the
+            // operator explicitly allowed a small target for this run.
+            if (Number(a.review_count || 0) < 5) return false;
+            if (rank !== 0) return false;
+          }
+          return rank < 2 || (allowCross && (!fragile || allowCrossSmall) && !assignedAccounts.has(a.email) && (crossDone.get(a.email) || 0) < 1);
+        })
         .sort((x, y) => x.rank - y.rank);
       // Stratified weighted sampling: healthy/seasoned accounts lead, but a good
       // new account still gets a share. Seeded by (alias, account) so --dry-run
@@ -417,8 +429,11 @@ class Seeder {
           .map(x => x.c);
       })();
       if (!rankedCandidates.length) {
-        if (!allowCross && pool.length) skipped.cityMismatch += 1;
-        skipped.noAccount += left;
+        if (blockThin) skipped.targetTooSmall += left;
+        else {
+          if (!allowCross && pool.length) skipped.cityMismatch += 1;
+          skipped.noAccount += left;
+        }
         continue;
       }
       touchedTargets.add(q.alias);
@@ -453,6 +468,7 @@ class Seeder {
           city: a.city,
           softWarnings,
           accountTier: Number(a.age_days || 0) >= 365 ? 3 : Number(a.age_days || 0) >= 180 ? 2 : Number(a.age_days || 0) >= 90 ? 1 : 0,
+          allowSmallTarget: !!opts.allowSmallTarget,
         };
         // A generated review carries the visit moment it was written around.
         if (Number(t.timeVisited) > 0) payload.timeVisited = Number(t.timeVisited);
