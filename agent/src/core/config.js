@@ -86,6 +86,16 @@ const DEFAULTS = {
   // Circadian policy: only work inside a human window in the account's tz.
   policy: {
     activeHours: { enabled: true, start: 8.5, end: 22 },
+    // Infrastructure collisions: never let two accounts share an exact exit IP
+    // for two weeks, or the same IPv4 /24 within 72h.
+    enforceSubnet24Guard: true,
+    exactIpCooldownDays: 14,
+    subnet24CooldownHours: 72,
+    // Tiered rest after a single not-recommended result; two distinct reviews
+    // hard-quarantine the account.
+    nrSingleStrikeRestDaysThin: 14,
+    nrSingleStrikeRestDaysSeasoned: 5,
+    nrHardQuarantineStrikes: 2,
   },
   seed: {
     // Account pacing: 18-36h between posts AND a rolling cap of 3/week.
@@ -246,7 +256,11 @@ const SCHEMA = {
     fragileTargetMaxReviews: D.num, allowCrossMetroOnSmall: D.bool,
     allowCrossMetro: D.bool, requireTargetCity: D.bool,
   },
-  policy: { activeHours: { enabled: D.bool, start: D.num, end: D.num } },
+  policy: {
+    activeHours: { enabled: D.bool, start: D.num, end: D.num },
+    enforceSubnet24Guard: D.bool, exactIpCooldownDays: D.num, subnet24CooldownHours: D.num,
+    nrSingleStrikeRestDaysThin: D.num, nrSingleStrikeRestDaysSeasoned: D.num, nrHardQuarantineStrikes: D.num,
+  },
   gen: {
     enabled: D.bool, baseUrl: D.strNull, model: D.str, apiKeyEnv: D.str,
     temperature: D.num, maxTokens: D.num, timeoutMs: D.num,

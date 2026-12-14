@@ -301,12 +301,20 @@ class Seeder {
     const skipped = {
       exists: 0, noText: 0, noAccount: 0, cooldown: 0,
       targetCooldown: 0, overlap: 0, graph: 0, lockstep: 0, notEnriched: 0, geoUnpinned: 0, cityMismatch: 0, noCity: 0,
+      ipCollision: 0,
     };
 
     const pool = [];
     for (const a of accounts.values()) {
       if (!a.email || !a.pass) continue;
       if (policy.BLOCKED_STATE.test(String(a.state || ''))) continue;
+      // Exact-IP /24 collisions are checked before the account enters the pool:
+      // a candidate that shares another account's exit cannot be paired at all.
+      const ipWait = policy.ipCollisionWait({
+        cfg: this.cfg, bridge: this.bridge, account: a,
+        exitIp: a.sticky_proxy_id ? a.last_ip : '',
+      });
+      if (ipWait.blocked) { skipped.ipCollision++; continue; }
       // Same cooldown function the action engine calls; no second threshold.
       if (policy.accountCooldownWait({ cfg: this.cfg, account: a, nowMs: now(), bridge: this.bridge }) > 0) { skipped.cooldown++; continue; }
       if (!a.city || !a.tz || !a.sticky_proxy_id) { skipped.geoUnpinned++; continue; }

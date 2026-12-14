@@ -184,6 +184,14 @@ function cmdIdentity(ctx) {
 
   if (action === 'pin') {
     if (!f.email) bad('identity --action pin requires --email');
+    const current = ctx.bridge.getAccount(f.email) || {};
+    if (f.city && !f.forceGeo && (current.metro || current.city)) {
+      const locked = findMetro(current.metro || current.city);
+      const next = findMetro(f.city);
+      if (locked && next && locked.city !== next.city) {
+        bad(`account geo is locked to ${current.metro || current.city}; pass --force-geo to override`);
+      }
+    }
     const patch = { email: f.email };
     if (f.city) {
       const p = deriveProfile({ city: f.city });

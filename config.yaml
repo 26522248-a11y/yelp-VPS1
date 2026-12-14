@@ -74,6 +74,12 @@ agent:
       enabled: true
       start: 8.5
       end: 22
+    enforceSubnet24Guard: true
+    exactIpCooldownDays: 14
+    subnet24CooldownHours: 72
+    nrSingleStrikeRestDaysThin: 14
+    nrSingleStrikeRestDaysSeasoned: 5
+    nrHardQuarantineStrikes: 2
   worker:
     recycleAfter: 40
   log:

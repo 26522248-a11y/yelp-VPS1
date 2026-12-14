@@ -577,6 +577,30 @@ class ExecuteEngine {
         return { id: item.id, state: 'DEAD', code: block.code, ms: now() - t0, mutated };
       }
 
+      // Infrastructure gate: no Chrome is spawned until the pin, geo, observer
+      // gateway and IP-collision checks all pass. This happens before any
+      // mutation and before `openProfile`. Offline/mock runs have no real exit.
+      if (!this.offline) {
+        const gate = policy.preflightInfraGate({
+          cfg: this.cfg, bridge: this.bridge, account: acc, proxy,
+          proxyPool: this.proxies, nowMs: now(),
+          exitIp: acc.sticky_proxy_id && acc.last_ip ? acc.last_ip : '',
+          log: this.log,
+        });
+        if (!gate.ok) {
+          const wait = gate.blockers.find(b => Number(b.waitMs) > 0);
+          if (wait) {
+            const next = now() + Number(wait.waitMs);
+            this.bridge.defer(item.id, { code: wait.code, message: wait.message, nextRunAt: next });
+            this.log.info('execute_infra_deferred', { id: item.id, code: wait.code, waitMs: wait.waitMs });
+            return { id: item.id, state: 'PENDING', code: wait.code, ms: now() - t0, mutated };
+          }
+          const block = gate.blockers[0];
+          this.log.warn('execute_infra_blocked', { id: item.id, code: block.code, message: block.message });
+          throw new AppError(block.code, block.message);
+        }
+      }
+
       const session = await this._openSession(acc, proxy, profileDir);
       ctx = session.ctx;
       browser = session.browser;

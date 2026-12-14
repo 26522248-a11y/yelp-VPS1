@@ -234,6 +234,7 @@ const COMMANDS = {
       tz: { type: 'string' },
       proxy: { type: 'string' },
       repin: { type: 'bool' },
+      'force-geo': { type: 'bool' },
       'auto-pin': { type: 'bool' },
       tier: { type: 'int', min: 0, max: 3 },
       verified: { type: 'bool' },

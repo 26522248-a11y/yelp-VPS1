@@ -48,6 +48,190 @@ function accountGapHours(seedCfg, email) {
   return jitterHours([s.accountCooldownMinH || 18, s.accountCooldownMaxH || 36], `acct:${email}`, 18);
 }
 
+// ---- infrastructure collision guard (v12.1) -------------------------------
+// Never let two accounts share an exact exit IP for 14 days, or the same /24
+// within 72h. The history source is the account row's last login IP/time: if we
+// cannot prove a past use, we do not invent one.
+function subnet24Of(ip) {
+  const s = String(ip || '').trim();
+  if (!s || s.includes(':')) return null; // IPv6 is out of scope for /24
+  const parts = s.split('.');
+  if (parts.length !== 4) return null;
+  for (const p of parts) {
+    if (!/^\d{1,3}$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+  }
+  return `${Number(parts[0])}.${Number(parts[1])}.${Number(parts[2])}.0/24`;
+}
+
+/** @param {{ cfg?: any, bridge?: any, account?: any, exitIp?: string, nowMs?: number }} [opts] */
+function ipCollisionWait({ cfg, bridge, account, exitIp, nowMs } = {}) {
+  const out = { blocked: false, waitMs: 0, reason: null, collisions: 0 };
+  const ip = String(exitIp || '').trim();
+  if (!ip) return out; // unknown before Chrome: do not fail closed
+  if (!bridge || !bridge.db || !account || !account.email) return out;
+  const c = (cfg && cfg.policy) || {};
+  const exactMs = Math.max(1, Number(c.exactIpCooldownDays == null ? 14 : c.exactIpCooldownDays)) * 86400e3;
+  const subnetMs = Math.max(1, Number(c.subnet24CooldownHours == null ? 72 : c.subnet24CooldownHours)) * 3600e3;
+  const enforceSubnet = c.enforceSubnet24Guard !== false;
+  const t = Number(nowMs || Date.now());
+  const subnet = subnet24Of(ip);
+  let waitMs = 0;
+  let reason = null;
+  let collisions = 0;
+  try {
+    const rows = bridge.db.prepare(
+      "SELECT email,last_ip,last_login_at,last_action_at FROM accounts WHERE email<>? AND last_ip IS NOT NULL AND last_ip<>''",
+    ).all(String(account.email));
+    for (const r of rows) {
+      const otherIp = String(r.last_ip || '').trim();
+      if (!otherIp) continue;
+      const usedAt = Math.max(Number(r.last_login_at || 0), Number(r.last_action_at || 0));
+      if (!usedAt) continue; // no timestamp = cannot prove a recent use
+      if (otherIp === ip) {
+        const remain = usedAt + exactMs - t;
+        if (remain > 0) {
+          collisions++;
+          if (remain > waitMs) waitMs = remain;
+          reason = 'EXACT_IP_COLLISION';
+          continue;
+        }
+      }
+      if (enforceSubnet && subnet && subnet24Of(otherIp) === subnet) {
+        const remain = usedAt + subnetMs - t;
+        if (remain > 0) {
+          collisions++;
+          if (remain > waitMs) waitMs = remain;
+          if (!reason) reason = 'SUBNET_24_COLLISION';
+        }
+      }
+    }
+  } catch (e) { return out; }
+  if (waitMs > 0) return { blocked: true, waitMs: Math.ceil(waitMs), reason, collisions };
+  return out;
+}
+
+const REGION_CLUSTERS = [
+  ['DC', 'MD', 'VA'], ['NY', 'NJ'], ['OR', 'WA'], ['MO', 'KS'], ['IL', 'IN'], ['PA', 'NJ'],
+];
+
+function stateAbbrOf(value) {
+  const v = String(value || '').trim();
+  if (!v) return null;
+  const { stateAbbr } = require('./geo');
+  const abbr = stateAbbr(v);
+  if (abbr) return abbr;
+  if (/^[A-Za-z]{2}$/.test(v)) return v.toUpperCase();
+  return null;
+}
+
+function sameRegion(aState, bState) {
+  const a = stateAbbrOf(aState);
+  const b = stateAbbrOf(bState);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return REGION_CLUSTERS.some(group => group.includes(a) && group.includes(b));
+}
+
+// Synchronous gate that must run BEFORE Chrome is spawned. It only reads the
+// DB/pools; any violation is returned as a blocker, never thrown.
+function loadProxyPool(file) {
+  try {
+    if (!file || !require('fs').existsSync(file)) return null;
+    const { ProxyPool } = require('../state/proxies');
+    return ProxyPool.fromFile(file);
+  } catch (e) { return null; }
+}
+
+/** @param {{ cfg?: any, bridge?: any, account?: any, proxy?: any, proxyPool?: any, observerPool?: any, exitIp?: string, nowMs?: number, log?: any }} [opts] */
+function preflightInfraGate({ cfg, bridge, account, proxy, proxyPool, observerPool, exitIp, nowMs, log } = {}) {
+  const blockers = [];
+  const warnings = [];
+  const acc = account || {};
+  if (!acc.email) {
+    blockers.push({ code: 'NO_ACCOUNT', waitMs: 0, message: 'account is missing' });
+    return { ok: false, blockers, warnings };
+  }
+  if (!acc.sticky_proxy_id) {
+    blockers.push({ code: 'ACCOUNT_GEO_UNPINNED', waitMs: 0, message: 'account has no pinned proxy' });
+  }
+  let pool = proxyPool || null;
+  if (!pool && cfg && cfg.proxiesFile) pool = loadProxyPool(cfg.proxiesFile);
+  let px = proxy || null;
+  if (!px && pool && acc.sticky_proxy_id) {
+    try { px = pool.byId(acc.sticky_proxy_id); } catch (e) { px = null; }
+  }
+  if (!px) {
+    blockers.push({ code: 'PINNED_PROXY_DEAD', waitMs: 0, message: `pinned proxy missing: ${acc.sticky_proxy_id || '(none)'}` });
+  } else if (pool && typeof pool.healthFor === 'function') {
+    try {
+      const h = pool.healthFor(px);
+      if (h.missing || h.dead) blockers.push({ code: 'PINNED_PROXY_DEAD', waitMs: 0, message: `pinned proxy is dead: ${px.key || px.host}` });
+      else if (Number(h.until) > Number(nowMs || Date.now())) {
+        blockers.push({ code: 'PINNED_PROXY_COOLDOWN', waitMs: Math.max(1000, Number(h.until) - Number(nowMs || Date.now())), message: 'pinned proxy cooling down' });
+      }
+    } catch (e) { /* health is best effort; the run path still checks it */ }
+  }
+
+  if (!acc.city && !acc.metro) {
+    blockers.push({ code: 'ACCOUNT_GEO_UNPINNED', waitMs: 0, message: 'account has no pinned city/metro' });
+  }
+  let proxyGeo = null;
+  if (px) {
+    try { proxyGeo = require('../state/proxies').parseProxyGeo(px); } catch (e) { proxyGeo = null; }
+  }
+  if (acc.city && proxyGeo) {
+    if (proxyGeo.country && String(proxyGeo.country).toLowerCase() !== 'us') {
+      blockers.push({ code: 'PROXY_GEO_MISMATCH', waitMs: 0, message: `proxy country is ${proxyGeo.country}, not us` });
+    } else {
+      const metro = findMetro(acc.city);
+      const accountState = metro ? metro.state : null;
+      let proxyState = proxyGeo.state || null;
+      if (!proxyState && proxyGeo.city) {
+        const pm = findMetro(proxyGeo.city);
+        proxyState = pm ? pm.state : null;
+      }
+      if (proxyState && accountState && !sameRegion(accountState, proxyState)) {
+        blockers.push({
+          code: 'PROXY_GEO_MISMATCH', waitMs: 0,
+          message: `proxy state ${proxyState} conflicts with account metro ${accountState} (${acc.city})`,
+        });
+      } else if (!proxyState && (!proxyGeo.city || proxyGeo.country)) {
+        // Country-only metadata is not proof of a mismatch.
+        if (acc.city && proxyGeo.country) warnings.push('proxy_country_only');
+      }
+    }
+  }
+
+  const allowShared = !!(cfg && cfg.observer && cfg.observer.allowSharedGateway);
+  if (!allowShared && px && px.host && !require('net').isIP(String(px.host))) {
+    let obsPool = observerPool || null;
+    if (!obsPool && cfg && cfg.observer) obsPool = loadProxyPool(cfg.observer.proxyPoolPath);
+    if (obsPool && typeof obsPool.all === 'function') {
+      const host = String(px.host).toLowerCase();
+      const overlap = obsPool.all().some(o => String(o.host || '').toLowerCase() === host);
+      if (overlap) {
+        blockers.push({ code: 'OBSERVER_GATEWAY_OVERLAP', waitMs: 0, message: `posting gateway ${host} is also in the observer pool` });
+      }
+    }
+  }
+
+  const knownIp = String(exitIp || (acc.sticky_proxy_id && acc.last_ip) || (px && px.ip) || '').trim();
+  const ipWait = ipCollisionWait({ cfg, bridge, account: acc, exitIp: knownIp, nowMs });
+  if (ipWait.blocked) {
+    blockers.push({ code: ipWait.reason, waitMs: ipWait.waitMs, message: `${ipWait.reason} (${knownIp})` });
+  }
+
+  if (blockers.length && log && typeof log.warn === 'function') {
+    log.warn('infra_gate_blocked', {
+      account: acc.email, city: acc.city, proxy: px && px.key,
+      blockers: blockers.map(b => b.code),
+    });
+  }
+  return { ok: blockers.length === 0, blockers, warnings, proxyGeo, exitIp: knownIp || null, proxy: px || null };
+}
+
 function accountCooldownMs(cfg, email) {
   return Math.round(accountGapHours((cfg && cfg.seed) || {}, email) * 3600e3);
 }
@@ -494,5 +678,6 @@ module.exports = {
   hashUnit, jitterHours, accountGapHours, targetGapHours,
   accountCooldownMs, targetCooldownMs, accountCooldownWait, accountWeeklyWait, targetCooldownWait, targetWeeklyWait,
   sameArea, sameState, metroState, parseHours, checkText, preflight, checkGraph,
+  subnet24Of, ipCollisionWait, preflightInfraGate, sameRegion, stateAbbrOf,
 };
 
