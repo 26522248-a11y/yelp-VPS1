@@ -112,15 +112,15 @@ const DEFAULTS = {
     targetLargeH: [6, 12],
     targetDefaultH: [24, 48],
     // Rolling 7-day creation caps per target tier (distinct accounts).
-    targetWeeklyCapSmall: 2,
-    targetWeeklyCapMedium: 4,
-    targetWeeklyCapLarge: 7,
+    targetWeeklyCapSmall: 10,
+    targetWeeklyCapMedium: 20,
+    targetWeeklyCapLarge: 35,
     // 30-day rolling caps by page size: a thin page cannot absorb a "normal"
     // weekly cadence, so its monthly ceiling is stricter.
     targetMonthlyWindowDays: 30,
-    targetMonthlyCapSmall: 1,
-    targetMonthlyCapMedium: 2,
-    targetMonthlyCapLarge: 4,
+    targetMonthlyCapSmall: 5,
+    targetMonthlyCapMedium: 10,
+    targetMonthlyCapLarge: 20,
     targetNrrSpikeThreshold: 2,
     targetNrrSpikeWindowDays: 7,
     allowCrossMetro: true,

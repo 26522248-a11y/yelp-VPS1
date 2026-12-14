@@ -417,7 +417,7 @@ test('Seeder.autoEnrich batches every missing alias into one enrichMany call (P1
 
 // ---------- v12 Commit 2: target velocity, fragile geo, morning jitter ----------
 
-test('targetWeeklyWait caps the 3rd created review on a small target for a rolling week', () => {
+test('targetWeeklyWait caps the 11th created review on a small target for a rolling week', () => {
   const policy = require('../src/core/policy');
   const dir = tmpDir('target-weekly');
   const cfg = loadConfig({ dataDir: dir });
@@ -426,9 +426,11 @@ test('targetWeeklyWait caps the 3rd created review on a small target for a rolli
   try {
     bridge.upsertTarget({ alias: 'biz-small', biz: 'BS', city: 'Norfolk', reviewCount: 12 });
     const target = bridge.getTarget('biz-small');
-    bridge.recordReview({ account: 'a@x.com', target: 'biz-small', encid: 'E1', verdict: 'created', postedAt: nowMs - 2 * 3600e3, text: TEXT });
+    bridge.recordReview({ account: 'a@x.com', target: 'biz-small', encid: 'E1', verdict: 'created', postedAt: nowMs - 3600e3, text: TEXT });
     assert.equal(policy.targetWeeklyWait({ cfg, bridge, target, alias: 'biz-small', nowMs }), 0);
-    bridge.recordReview({ account: 'b@x.com', target: 'biz-small', encid: 'E2', verdict: 'created', postedAt: nowMs - 3600e3, text: TEXT });
+    for (let i = 0; i < 9; i++) {
+      bridge.recordReview({ account: `u${i}@x.com`, target: 'biz-small', encid: `E${i + 2}`, verdict: 'created', postedAt: nowMs - 1800e3, text: `${TEXT} ${i}` });
+    }
     const wait = policy.targetWeeklyWait({ cfg, bridge, target, alias: 'biz-small', nowMs });
     assert.ok(wait > 6 * 86400e3, `wait=${wait}`);
     assert.ok(policy.targetCooldownWait({ cfg, bridge, target, alias: 'biz-small', nowMs }) >= wait);

@@ -62,13 +62,13 @@ agent:
     targetMediumH: [12, 24]
     targetLargeH: [6, 12]
     targetDefaultH: [24, 48]
-    targetWeeklyCapSmall: 2         # rolling 7-day created reviews per target
-    targetWeeklyCapMedium: 4
-    targetWeeklyCapLarge: 7
+    targetWeeklyCapSmall: 10        # rolling 7-day created reviews per target
+    targetWeeklyCapMedium: 20
+    targetWeeklyCapLarge: 35
     targetMonthlyWindowDays: 30
-    targetMonthlyCapSmall: 1        # 20-49 reviews
-    targetMonthlyCapMedium: 2       # 50-149 reviews
-    targetMonthlyCapLarge: 4        # >=150 reviews
+    targetMonthlyCapSmall: 5        # 20-49 reviews
+    targetMonthlyCapMedium: 10      # 50-149 reviews
+    targetMonthlyCapLarge: 20       # >=150 reviews
     targetNrrSpikeThreshold: 2      # >2 distinct filtered reviews in 7d = cooldown
     targetNrrSpikeWindowDays: 7
     allowCrossMetro: true

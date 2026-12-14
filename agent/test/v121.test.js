@@ -95,7 +95,7 @@ test('preflightInfraGate blocks missing pin, state mismatch, observer gateway; a
 
 // ---------- v12.1 Commit 2: target 30d caps, fragile/thin, NRR spike, NR rest ----------
 
-test('targetVelocityWait applies tiered 30-day caps 1/2/4 by page size', () => {
+test('targetVelocityWait applies tiered 30-day caps 5/10/20 by page size', () => {
   const dir = tmpDir('v121-velocity');
   const b = new Bridge(path.join(dir, 'bridge.db'), {});
   const cfg = loadConfig({ dataDir: dir });
@@ -106,19 +106,21 @@ test('targetVelocityWait applies tiered 30-day caps 1/2/4 by page size', () => {
   });
   try {
     b.upsertTarget({ alias: 'small30', biz: 'S30', reviewCount: 30 });
-    add('small30', 'a@x.com', 10);
+    for (let i = 0; i < 4; i++) add('small30', `a${i}@x.com`, 10 + i);
+    assert.equal(policy.targetVelocityWait({ cfg, bridge: b, target: b.getTarget('small30'), alias: 'small30', nowMs }), 0);
+    add('small30', 'a4@x.com', 14);
     const small = policy.targetVelocityWait({ cfg, bridge: b, target: b.getTarget('small30'), alias: 'small30', nowMs });
-    assert.ok(small > 19 * 86400e3 && small <= 20 * 86400e3, `small=${small}`);
+    assert.ok(small > 15 * 86400e3 && small <= 16 * 86400e3, `small=${small}`);
 
     b.upsertTarget({ alias: 'med80', biz: 'M80', reviewCount: 80 });
-    add('med80', 'a@x.com', 10); add('med80', 'b@x.com', 12);
+    for (let i = 0; i < 10; i++) add('med80', `m${i}@x.com`, 10 + i);
     const med = policy.targetVelocityWait({ cfg, bridge: b, target: b.getTarget('med80'), alias: 'med80', nowMs });
-    assert.ok(med > 17 * 86400e3 && med <= 18 * 86400e3, `med=${med}`);
+    assert.ok(med > 10 * 86400e3 && med <= 11 * 86400e3, `med=${med}`);
 
     b.upsertTarget({ alias: 'large200', biz: 'L200', reviewCount: 200 });
-    for (const [i, d] of [10, 12, 14, 16].entries()) add('large200', `l${i}@x.com`, d);
+    for (let i = 0; i < 20; i++) add('large200', `l${i}@x.com`, 10 + i);
     const large = policy.targetVelocityWait({ cfg, bridge: b, target: b.getTarget('large200'), alias: 'large200', nowMs });
-    assert.ok(large > 13 * 86400e3 && large <= 14 * 86400e3, `large=${large}`);
+    assert.ok(large > 0 && large <= 86400e3, `large=${large}`);
   } finally { b.close(); }
 });
 
