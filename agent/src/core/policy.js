@@ -65,8 +65,8 @@ function subnet24Of(ip) {
   return `${Number(parts[0])}.${Number(parts[1])}.${Number(parts[2])}.0/24`;
 }
 
-/** @param {{ cfg?: any, bridge?: any, account?: any, exitIp?: string, nowMs?: number }} [opts] */
-function ipCollisionWait({ cfg, bridge, account, exitIp, nowMs } = {}) {
+/** @param {{ cfg?: any, bridge?: any, account?: any, exitIp?: string, target?: string, alias?: string, nowMs?: number }} [opts] */
+function ipCollisionWait({ cfg, bridge, account, exitIp, target, alias, nowMs } = {}) {
   const out = { blocked: false, waitMs: 0, reason: null, collisions: 0 };
   const ip = String(exitIp || '').trim();
   if (!ip) return out; // unknown before Chrome: do not fail closed
@@ -77,18 +77,37 @@ function ipCollisionWait({ cfg, bridge, account, exitIp, nowMs } = {}) {
   const enforceSubnet = c.enforceSubnet24Guard !== false;
   const t = Number(nowMs || Date.now());
   const subnet = subnet24Of(ip);
+  const targetAlias = String(target || alias || '');
   let waitMs = 0;
   let reason = null;
   let collisions = 0;
   try {
-    const rows = bridge.db.prepare(
-      "SELECT email,last_ip,last_login_at,last_action_at FROM accounts WHERE email<>? AND last_ip IS NOT NULL AND last_ip<>''",
-    ).all(String(account.email));
+    // Production scope is per target: two accounts must never review the SAME
+    // business from the same IP/subnet. A /24 shared by unrelated businesses is
+    // not a coupling signal and must not throttle the whole queue.
+    let rows;
+    if (targetAlias) {
+      rows = bridge.db.prepare(`
+        SELECT a.email AS email, a.last_ip AS last_ip,
+               MAX(COALESCE(rh.posted_at, it.updated_at, 0)) AS used_at
+        FROM accounts a
+        LEFT JOIN review_history rh
+          ON rh.account=a.email AND rh.target=? AND rh.verdict='created'
+        LEFT JOIN items it
+          ON it.account=a.email AND it.target=? AND it.state='DONE'
+        WHERE a.email<>? AND a.last_ip IS NOT NULL AND a.last_ip<>''
+        GROUP BY a.email
+      `).all(targetAlias, targetAlias, String(account.email));
+    } else {
+      rows = bridge.db.prepare(
+        "SELECT email,last_ip,MAX(COALESCE(last_login_at,0),COALESCE(last_action_at,0)) AS used_at FROM accounts WHERE email<>? AND last_ip IS NOT NULL AND last_ip<>'' GROUP BY email",
+      ).all(String(account.email));
+    }
     for (const r of rows) {
       const otherIp = String(r.last_ip || '').trim();
       if (!otherIp) continue;
-      const usedAt = Math.max(Number(r.last_login_at || 0), Number(r.last_action_at || 0));
-      if (!usedAt) continue; // no timestamp = cannot prove a recent use
+      const usedAt = Number(r.used_at || 0);
+      if (!usedAt) continue; // no target history / timestamp = cannot prove a collision
       if (otherIp === ip) {
         const remain = usedAt + exactMs - t;
         if (remain > 0) {
@@ -144,8 +163,8 @@ function loadProxyPool(file) {
   } catch (e) { return null; }
 }
 
-/** @param {{ cfg?: any, bridge?: any, account?: any, proxy?: any, proxyPool?: any, observerPool?: any, exitIp?: string, nowMs?: number, log?: any }} [opts] */
-function preflightInfraGate({ cfg, bridge, account, proxy, proxyPool, observerPool, exitIp, nowMs, log } = {}) {
+/** @param {{ cfg?: any, bridge?: any, account?: any, proxy?: any, proxyPool?: any, observerPool?: any, exitIp?: string, target?: string, nowMs?: number, log?: any }} [opts] */
+function preflightInfraGate({ cfg, bridge, account, proxy, proxyPool, observerPool, exitIp, target, nowMs, log } = {}) {
   const blockers = [];
   const warnings = [];
   const acc = account || {};
@@ -218,7 +237,7 @@ function preflightInfraGate({ cfg, bridge, account, proxy, proxyPool, observerPo
   }
 
   const knownIp = String(exitIp || (acc.sticky_proxy_id && acc.last_ip) || (px && px.ip) || '').trim();
-  const ipWait = ipCollisionWait({ cfg, bridge, account: acc, exitIp: knownIp, nowMs });
+  const ipWait = ipCollisionWait({ cfg, bridge, account: acc, exitIp: knownIp, target, nowMs });
   if (ipWait.blocked) {
     blockers.push({ code: ipWait.reason, waitMs: ipWait.waitMs, message: `${ipWait.reason} (${knownIp})` });
   }

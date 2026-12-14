@@ -97,7 +97,8 @@ function ratingRules(rating) {
   const r = Number(rating) || 5;
   if (r <= 2) return 'Rating context: 1-2 stars. Sound genuinely disappointed: describe what went wrong and why it mattered. Do not praise the business.';
   if (r === 3) return 'Rating context: 3 stars. Mixed: one or two things worked, at least one did not. No gushing and no rage.';
-  return 'Rating context: 4-5 stars. Positive, in the chosen persona voice. A small honest nitpick is allowed but not required.';
+  if (r === 4) return 'Rating context: 4 stars. Positive overall, but include one small honest reservation or nitpick; do not write a flawless 5-star rave.';
+  return 'Rating context: 5 stars. Positive, in the chosen persona voice. A small honest nitpick is allowed but not required.';
 }
 
 function sysFor(styleName, rating) {

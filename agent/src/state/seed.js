@@ -56,7 +56,7 @@ function parseTargetsFile(file, defaultText, defaultRating) {
     if (!alias) continue;
     const need = Math.max(1, Number(parts[1] || 1) || 1);
     const rawRating = parts[2] != null && parts[2] !== '' ? parts[2] : (defaultRating != null ? defaultRating : 5);
-    const emptyAutoCell = parts.length >= 4 && (parts[2] == null || String(parts[2]).trim() === '');
+    const emptyAutoCell = parts.length >= 4 && defaultRating == null && (parts[2] == null || String(parts[2]).trim() === '');
     const rating = (emptyAutoCell || String(rawRating).toLowerCase() === 'auto')
       ? 'auto'
       : Math.max(1, Math.min(5, Number(rawRating) || 5));
@@ -330,13 +330,6 @@ class Seeder {
     for (const a of accounts.values()) {
       if (!a.email || !a.pass) continue;
       if (policy.BLOCKED_STATE.test(String(a.state || ''))) continue;
-      // Exact-IP /24 collisions are checked before the account enters the pool:
-      // a candidate that shares another account's exit cannot be paired at all.
-      const ipWait = policy.ipCollisionWait({
-        cfg: this.cfg, bridge: this.bridge, account: a,
-        exitIp: a.sticky_proxy_id ? a.last_ip : '',
-      });
-      if (ipWait.blocked) { skipped.ipCollision++; continue; }
       // Same cooldown function the action engine calls; no second threshold.
       if (policy.accountCooldownWait({ cfg: this.cfg, account: a, nowMs: now(), bridge: this.bridge }) > 0) { skipped.cooldown++; continue; }
       if (!a.city || !a.tz || !a.sticky_proxy_id) { skipped.geoUnpinned++; continue; }
@@ -416,9 +409,16 @@ class Seeder {
         ))
         .map(a => {
           const rank = !meta.city ? 2 : (sameArea(a.city, meta.city) ? 0 : (policy.sameState(a.city, meta.city) ? 1 : 2));
-          return { a, rank };
+          // Per-target IP scope: sharing a subnet with a review on a DIFFERENT
+          // business is not a collision. Only the alias under test matters.
+          const ipBlocked = policy.ipCollisionWait({
+            cfg: this.cfg, bridge: this.bridge, account: a,
+            exitIp: a.sticky_proxy_id ? a.last_ip : '', target: q.alias,
+          }).blocked;
+          return { a, rank, ipBlocked };
         })
-        .filter(({ a, rank }) => {
+        .filter(({ a, rank, ipBlocked }) => {
+          if (ipBlocked) return false;
           if (blockThin && !allowSmallTarget) {
             // Thin page: only a seasoned same-metro account, unless the
             // operator explicitly allowed a small target for this run.
@@ -479,7 +479,7 @@ class Seeder {
         if (rank === 2) softWarnings.push('cross_metro');
         if (!meta.city) softWarnings.push('missing_city');
         if (!parseHours(meta.hours_json)) softWarnings.push('missing_hours');
-        const autoRating = opts.autoRating === true || q.rating === 'auto' || t.rating === 'auto';
+        const autoRating = q.rating === 'auto' || t.rating === 'auto';
         const ratingValue = autoRating
           ? pickAutoRating({ cfg: this.cfg, account: a.email, alias: q.alias })
           : (Number(t.rating || q.rating || 5) || 5);

@@ -586,6 +586,7 @@ class ExecuteEngine {
           cfg: this.cfg, bridge: this.bridge, account: acc, proxy,
           proxyPool: this.proxies, nowMs: now(),
           exitIp: acc.sticky_proxy_id && acc.last_ip ? acc.last_ip : '',
+          target: alias,
           log: this.log,
         });
         if (!gate.ok) {

@@ -35,20 +35,25 @@ test('subnet24Of only accepts IPv4 and ipCollisionWait enforces exact 14d + /24 
   try {
     b.upsertAccount({ email: 'a@x.com', pass: 'p', state: 'valid', last_ip: '9.9.9.9' });
     b.upsertAccount({ email: 'b@x.com', pass: 'p', state: 'valid', lastIp: '1.2.3.4', lastLoginAt: nowMs - 86400e3 });
+    b.upsertAccount({ email: 'c@x.com', pass: 'p', state: 'valid', lastIp: '1.2.3.99', lastLoginAt: nowMs - 3600e3 });
+    b.recordReview({ account: 'b@x.com', target: 'biz-ip', encid: 'IB', verdict: 'created', postedAt: nowMs - 86400e3, text: TEXT });
+    b.recordReview({ account: 'b@x.com', target: 'biz-self', encid: 'IBS', verdict: 'created', postedAt: nowMs - 86400e3, text: TEXT + ' self' });
+    b.recordReview({ account: 'c@x.com', target: 'biz-ip', encid: 'IC', verdict: 'created', postedAt: nowMs - 3600e3, text: TEXT + ' c' });
     const a = b.getAccount('a@x.com');
-    const exact = policy.ipCollisionWait({ cfg, bridge: b, account: a, exitIp: '1.2.3.4', nowMs });
+    const exact = policy.ipCollisionWait({ cfg, bridge: b, account: a, exitIp: '1.2.3.4', target: 'biz-ip', nowMs });
     assert.equal(exact.blocked, true);
     assert.equal(exact.reason, 'EXACT_IP_COLLISION');
     assert.ok(exact.waitMs > 12 * 86400e3);
-    assert.equal(policy.ipCollisionWait({ cfg, bridge: b, account: a, exitIp: '', nowMs }).blocked, false);
-    assert.equal(policy.ipCollisionWait({ cfg, bridge: b, account: b.getAccount('b@x.com'), exitIp: '1.2.3.4', nowMs }).blocked, false);
+    assert.equal(policy.ipCollisionWait({ cfg, bridge: b, account: a, exitIp: '', target: 'biz-ip', nowMs }).blocked, false);
+    assert.equal(policy.ipCollisionWait({ cfg, bridge: b, account: b.getAccount('b@x.com'), exitIp: '1.2.3.4', target: 'biz-self', nowMs }).blocked, false);
+    // Same /24 but a DIFFERENT business is not a collision.
+    assert.equal(policy.ipCollisionWait({ cfg, bridge: b, account: a, exitIp: '1.2.3.42', target: 'biz-other', nowMs }).blocked, false);
 
-    b.upsertAccount({ email: 'c@x.com', pass: 'p', state: 'valid', lastIp: '1.2.3.99', lastLoginAt: nowMs - 3600e3 });
-    const subnet = policy.ipCollisionWait({ cfg, bridge: b, account: a, exitIp: '1.2.3.42', nowMs });
+    const subnet = policy.ipCollisionWait({ cfg, bridge: b, account: a, exitIp: '1.2.3.42', target: 'biz-ip', nowMs });
     assert.equal(subnet.blocked, true);
     assert.equal(subnet.reason, 'SUBNET_24_COLLISION');
     assert.ok(subnet.waitMs > 70 * 3600e3 && subnet.waitMs < 72 * 3600e3);
-    assert.equal(policy.ipCollisionWait({ cfg, bridge: b, account: a, exitIp: '1.2.3.42', nowMs: nowMs + 73 * 3600e3 }).blocked, false);
+    assert.equal(policy.ipCollisionWait({ cfg, bridge: b, account: a, exitIp: '1.2.3.42', target: 'biz-ip', nowMs: nowMs + 73 * 3600e3 }).blocked, false);
   } finally { b.close(); }
 });
 
@@ -301,7 +306,41 @@ test('--rating auto is a 60/40 4-5 star draw and explicit ratings stay intact', 
     const auto = mk('rate-auto', 'auto');
     assert.ok(auto.rating === 4 || auto.rating === 5);
     assert.equal(auto.autoRating, true);
+
+    // An explicit line rating wins even when the run-level flag says auto.
+    b.upsertTarget({ alias: 'rate-explicit', biz: 'BIZ-EX', city: 'Norfolk', reviewCount: 60 });
+    seeder.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('rate-explicit', TEXT + ' explicit', 5)], limit: 1, autoRating: true });
+    const explicit = JSON.parse(b.db.prepare("SELECT payload_json FROM items WHERE target='rate-explicit'").get().payload_json);
+    assert.equal(explicit.rating, 5);
+    assert.equal(explicit.autoRating, false);
+
+    const { parseTargetsFile } = require('../src/state/seed');
+    const tf = path.join(dir, 'targets-rating.txt');
+    fs.writeFileSync(tf, `biz-file|1||${TEXT}\n`);
+    assert.equal(parseTargetsFile(tf, null, 5)[0].rating, 5, 'CLI --rating 5 wins over an empty rating cell');
+    assert.equal(parseTargetsFile(tf, null, 'auto')[0].rating, 'auto');
+    assert.equal(parseTargetsFile(tf, null, null)[0].rating, 'auto');
   } finally { b.close(); }
+});
+
+test('a 4-star auto/manual rating asks the LLM for one honest nitpick', async () => {
+  const { generateOne } = require('../src/core/genReview');
+  const calls = [];
+  await generateOne({
+    cfg: {}, alias: 'biz-4', rating: 4,
+    style: { name: 'quick', minWords: 25, maxWords: 75, minSentences: 2, maxSentences: 3 },
+    fetch: async (url, init) => {
+      calls.push(init);
+      return {
+        status: 200, ok: true,
+        json: async () => ({ choices: [{ message: { content: JSON.stringify({ reviews: ['The visit was solid overall and the work held up, but the wait ran longer than promised and I would plan extra time next trip. The front desk explained the steps and the result was clean, so I would still return.'] }) } }] }),
+      };
+    },
+  });
+  const sys = JSON.parse(calls[0].body).messages[0].content;
+  assert.match(sys, /4 stars/i);
+  assert.match(sys, /nitpick|reservation/i);
+  assert.doesNotMatch(sys, /4-5 stars\. Positive/);
 });
 
 test('identity pin locks geo until --force-geo', () => {
