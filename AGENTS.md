@@ -209,7 +209,7 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
   `identity --action unquarantine --email <e>`. `clean --auto` bỏ qua recovery/kill/cache
   khi WorkerLock còn sống (`skippedActiveWorker`).
 - `--text auto` chạy 4 pha: enrich → chọn cặp → LLM (ngoài transaction) → commit atomic.
-  Trần quán: small 10 / medium 20 / large 35 bài/7 ngày, trần 30 ngày 5/10/20; quán `<20` review cấm cross-metro
+  Trần quán: small 2 / medium 4 / large 7 bài/7 ngày (burst), trần 30 ngày 5/10/20; quán `<20` review cấm cross-metro
   trừ `allowCrossMetroOnSmall: true`; jitter mở cửa 0–75 phút. Chrome đóng chờ process
   exit để flush cookie. Báo cáo `observe --report` có `byDimension` (authMode/geoRank/tier/style).
 - `policy.activeHours` (8.5-22 theo tz account) + `--ignore-active-hours`; magic-link vẫn

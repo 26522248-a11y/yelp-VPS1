@@ -129,8 +129,8 @@
   `--ignore-active-hours` bỏ qua cửa sổ (trần magic-link 10 lần cùng geo vẫn áp dụng).
 - FR-7.2 Account: cách nhau 18–36h và tối đa 3 `DONE`/7 ngày (rolling cap).
 - FR-7.3 Target cooldown theo `review_count`: `<30` → 48–96h; `30–150` → 12–24h;
-  `>150` → 6–12h. Trần tạo mới 7 ngày trượt: small 10 / medium 20 / large 35;
-  trần 30 ngày: small 5 / medium 10 / large 20 (`targetWeeklyCap*`/`targetMonthlyCap*`), khử trùng theo `(account, target)`. Quán mỏng
+  `>150` → 6–12h. Trần tạo mới 7 ngày trượt (burst): small 2 / medium 4 / large 7;
+  trần 30 ngày (sustained): small 5 / medium 10 / large 20 (`targetWeeklyCap*`/`targetMonthlyCap*`), khử trùng theo `(account, target)`. Quán mỏng
   (`< fragileTargetMaxReviews = 20`) không nhận account cross-metro trừ khi
   `allowCrossMetroOnSmall = true`. Target `review_count >= 100` bỏ qua graph check
   (`skipped: large_target`).

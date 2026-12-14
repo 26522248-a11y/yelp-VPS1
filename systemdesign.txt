@@ -1204,8 +1204,8 @@ File: `agent/src/ops/sheetSync.js`
     `acquireFileLock` đóng fd ngay để Windows xoá được `.lock`.
   - `clean --auto` khi WorkerLock còn sống: bỏ qua recovery/kill orphan/prune cache
     (`skippedActiveWorker`); orphan `profiles/<sha1>` có CDP + proxy relay được nhận diện.
-  - Tốc độ quán: `targetSmallH=[48,96]`; trần 7 ngày `small=10 / medium=20 / large=35`;
-    trần 30 ngày `5 / 10 / 20`;
+  - Tốc độ quán: `targetSmallH=[48,96]`; trần 7 ngày burst `small=2 / medium=4 / large=7`;
+    trần 30 ngày sustained `5 / 10 / 20`;
     quán `<20` review cấm account cross-metro trừ `allowCrossMetroOnSmall: true`;
     `accountWeeklyWait`/`targetWeeklyWait` chỉ đếm verdict `created`, khử trùng cặp.
   - Jitter mở cửa `activeHours` 0–75 phút theo `(account,target)`; item seed ban đêm

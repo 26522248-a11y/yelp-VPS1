@@ -112,11 +112,11 @@ const DEFAULTS = {
     targetLargeH: [6, 12],
     targetDefaultH: [24, 48],
     // Rolling 7-day creation caps per target tier (distinct accounts).
-    targetWeeklyCapSmall: 10,
-    targetWeeklyCapMedium: 20,
-    targetWeeklyCapLarge: 35,
-    // 30-day rolling caps by page size: a thin page cannot absorb a "normal"
-    // weekly cadence, so its monthly ceiling is stricter.
+    targetWeeklyCapSmall: 2,
+    targetWeeklyCapMedium: 4,
+    targetWeeklyCapLarge: 7,
+    // 30-day rolling caps by page size. These must be >= the 7-day burst caps:
+    // monthly = sustained ceiling, weekly = short-burst guard.
     targetMonthlyWindowDays: 30,
     targetMonthlyCapSmall: 5,
     targetMonthlyCapMedium: 10,
