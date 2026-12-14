@@ -78,8 +78,15 @@
 - FR-3.1 Mỗi account PHẢI có city/tz/proxy đã pin trước khi đăng; thiếu → skip có mã
   (`ACCOUNT_GEO_UNPINNED`), không tự bịa.
 - FR-3.2 `accounts.metro` là neo nhà cố định; đổi metro bị chặn. Lệnh `identity --action
-  pin/import` ghim geo/proxy; `--auto-pin` tự chọn, `--repin` ghi đè.
+  pin/import` ghim geo/proxy; `--auto-pin` tự chọn, `--repin` ghi đè. Sau khi đã pin,
+  `identity --action pin` từ chối `--city` khác metro (`account geo is locked to <old>`)
+  trừ khi truyền `--force-geo`.
 - FR-3.3 `seed.requireTargetCity = true`: target thiếu city là hard blocker.
+- FR-3.4 `preflightInfraGate` chạy đồng bộ trước khi mở Chrome: pin + proxy còn trong pool/
+  healthy, city/metro khớp state proxy (cho phép cụm DC/MD/VA, NY/NJ, OR/WA, MO/KS, IL/IN,
+  PA/NJ; metadata chỉ có `country: US` thì cho qua), gateway đăng bài không trùng observer
+  khi `allowSharedGateway=false`, và không trùng exact-IP `/24` **trên cùng target**.
+  `exitIp` chưa biết → cho qua (không fail-closed); gate không gọi mạng, không phạt health proxy.
 
 ### FR-4. Auth và magic link
 
@@ -127,24 +134,31 @@
   ngoài cửa sổ → defer `OUTSIDE_ACTIVE_HOURS` + jitter mở cửa 0–75 phút theo
   `(account, target)` để item nạp ban đêm không nổ đồng loạt lúc 08:30:00.
   `--ignore-active-hours` bỏ qua cửa sổ (trần magic-link 10 lần cùng geo vẫn áp dụng).
-- FR-7.2 Account: cách nhau 18–36h và tối đa 3 `DONE`/7 ngày (rolling cap).
+- FR-7.2 Account: cách nhau 18–36h; tối đa 3 `DONE`/7 ngày (nick dày), **2/7 ngày** cho
+  nick mỏng (`review_count <5`, hoặc `age_days 1–179`; `age_days=0/null` không được miễn).
 - FR-7.3 Target cooldown theo `review_count`: `<30` → 48–96h; `30–150` → 12–24h;
   `>150` → 6–12h. Trần tạo mới 7 ngày trượt (burst): small 2 / medium 4 / large 7;
-  trần 30 ngày (sustained): small 5 / medium 10 / large 20 (`targetWeeklyCap*`/`targetMonthlyCap*`), khử trùng theo `(account, target)`. Quán mỏng
-  (`< fragileTargetMaxReviews = 20`) không nhận account cross-metro trừ khi
-  `allowCrossMetroOnSmall = true`. Target `review_count >= 100` bỏ qua graph check
-  (`skipped: large_target`).
+  trần 30 ngày (sustained): small 5 / medium 10 / large 20 (`targetWeeklyCap*`/`targetMonthlyCap*`), khử trùng theo `(account, target)`.
+  Quán mỏng (`< fragileTargetMaxReviews = 20`) chỉ nhận nick dày (`review_count >=5`)
+  cùng metro; nick mỏng hoặc khác metro bị `TARGET_TOO_SMALL` trừ khi
+  `--allow-small-target` (lưu vào payload) hay `allowCrossMetroOnSmall = true`.
+  Target `review_count >= 100` bỏ qua graph check (`skipped: large_target`).
+- FR-7.3b `targetNrrSpikeCheck`: đếm **`COUNT(DISTINCT review_encid)`** có bucket
+  `notRecommended`/raw `filtered` trong `targetNrrSpikeWindowDays = 7`; `> threshold = 2`
+  → chặn cả seed lẫn preflight với `TARGET_NRR_SPIKE`. Một bài bị check D1/D3/D7 vẫn là 1.
 - FR-7.4 `policy.checkGraph` chặn cả ba mẫu: (a) quán nhỏ `<50` review dùng chung quá
   2 target với một peer; (b) lockstep 72h; (c) near-biclique
   `deg >= 3 && onAlias >= 3 && density > 0.5`.
 - FR-7.5 Reserve slot: `reserveTarget` + `markMutated` thực hiện trước khi Post
   (với browser qua `onPhase('submit')` đúng lúc bấm Post). Còn phải chờ →
   `TARGET_COOLDOWN`.
-- FR-7.6 Quarantine account: observer thấy 2 review `created` gần nhất trên 2 target
-  khác nhau đều rơi bucket xấu (≠ `recommended`) → `accounts.state = 'quarantined'`
-  kèm `quarantined_at`. `quarantined` là trạng thái bất biến qua `seed`; chỉ
-  `identity --action unquarantine --email <e>` mới mở khoá. `hidden_rate`/`strikes`
-  được cập nhật mỗi lần đọc bucket.
+- FR-7.6 Quarantine account: observer thấy **≥2 `encid` khác nhau** rơi bucket xấu
+  (`notRecommended`/`removed`) → `accounts.state = 'quarantined'` kèm `quarantined_at`.
+  Một review bị nhiều cohort (D1/D3/D7) chỉ tính 1. `quarantined` là trạng thái bất biến
+  qua `seed`; chỉ `identity --action unquarantine --email <e>` mới mở khoá.
+  `hidden_rate`/`strikes` cập nhật mỗi lần đọc bucket. Một bài NR đơn lẻ → nghỉ
+  `nrSingleStrikeRestDaysThin = 14` (nick mỏng) hoặc `nrSingleStrikeRestDaysSeasoned = 5`
+  (nick dày) kể từ `checked_at` gần nhất, trả `ACCOUNT_NR_COOLDOWN`.
 - FR-7.7 Runner có mạch ngắt mềm: `infraStreak >= 5` lỗi hạ tầng liên tiếp (DONE reset
   streak) → dừng vòng hiện tại với `runner_infra_stop`.
 
@@ -157,7 +171,18 @@
   standard 45% (75–160 từ), detailed 20% (160–320 từ, `requireDetail`),
   enthusiastic 10% (40–130 từ, tối đa 2 dấu `!`). Ngoài guard toàn cục 25–400 từ.
 - FR-8.3 Văn bản sinh ra PHẢI qua lint theo style + chốt chống trùng: cấm mở đầu mẫu,
-  cấm cliché, khác 6 từ đầu, Jaccard ≥ 0.40 thì loại.
+  cấm cliché, khác 6 từ đầu, Jaccard ≥ 0.40 thì loại. Cấm tuyệt đối 6 cụm sáo:
+  "Hidden gem", "Hands down", "From the moment I walked in", "Can't recommend enough",
+  "10/10 would recommend", và tên nhân viên bịa (`Ask for <Name>`) trừ khi có trong
+  `staffNames` tường minh.
+- FR-8.2b Độ dài `sampleLongTailWordTarget(seed)` lệch phải trong **50–220 từ**
+  (25% 50–70, 55% 75–125, 20% 130–220; trung vị ~85–105) và hướng dẫn 1–2 đoạn.
+  Prompt yêu cầu 1–2 `concreteAnchorsForCategory` theo ngành (quán ăn, salon, sửa chữa,
+  y tế, bán lẻ) để bài có chi tiết trải nghiệm thật thay vì khen chung.
+- FR-8.2c `--rating auto` rút tất định 60% 4★ / 40% 5★ theo
+  `hashUnit('rating:'+account+':'+alias)`, không bao giờ 3★. `--rating 4/5/3` tường minh
+  luôn thắng auto (kể cả ô rating trống trong file khi CLI đã truyền số). Prompt 4★ bắt
+  buộc một điểm góp ý nhẹ; 5★ mới là “nitpick optional”.
 - FR-8.4 `batch --text auto` chỉ cho `--limit <= 3`; lô lớn hơn PHẢI pre-generate bằng
   `gen --out` (định dạng `alias|1|rating|text`) để duyệt nội dung trước.
 - FR-8.5 Cần `LLM_API_KEY` trong env; key/model/URL không nằm trong `config.yaml`.

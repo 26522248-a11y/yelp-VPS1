@@ -56,12 +56,14 @@ node agent/bin/cli.js post --alias <A> --rating 5 --text "<B>" --accounts inbox.
 node agent/bin/cli.js batch --accounts inbox.txt --targets maps.txt --limit 3 --json
 node agent/bin/cli.js batch --accounts inbox.txt --targets maps.txt --limit 3 --dry-run --json
 
-# content: pre-generate offline (4 persona), review it, then post from the file
+# content: pre-generate offline (4 persona, length 50-220 từ), review it, then post from the file
 node agent/bin/cli.js gen --alias <A> --count 3 --out targets.txt --json
 node agent/bin/cli.js batch --accounts inbox.txt --targets targets.txt --limit 3 --json
 
 # geo: ghim city/tz/proxy cho account (--repin ghi đè, --auto-pin tự chọn)
+# đã pin rồi thì đổi metro cần --force-geo
 node agent/bin/cli.js identity --action pin --alias <A> --auto-pin --json
+node agent/bin/cli.js identity --action pin --email <e> --city Seattle --force-geo --json
 
 # quality gate
 tsc -p tsconfig.json        # = npm run typecheck, 0 errors
@@ -69,6 +71,13 @@ tsc -p tsconfig.json        # = npm run typecheck, 0 errors
 # schema 12: review_history is permanent (T+30 dimensions); clean never archives it
 node agent/bin/cli.js backup --json            # -> bridge.db.backup-<ts>.db
 node agent/bin/cli.js retry-dead --id <id> --unlock-email --force-unmutate --json
+
+# v12.1 policy: exact-IP 14d + /24 72h CHỈ trên cùng target; pre-launch infra gate
+# (pin/health, state-cluster, observer gateway) chạy trước Chrome, không gọi mạng
+# target: 7d burst 2/4/7 + 30d sustained 5/10/20 theo bậc quán
+# quán <20 review chỉ nhận nick dày cùng metro; --allow-small-target để override
+node agent/bin/cli.js seed --alias <A> --rating auto --text auto --accounts inbox.txt --json
+node agent/bin/cli.js batch --accounts inbox.txt --targets maps.txt --limit 3 --allow-small-target --json
 
 # queue thủ công
 node agent/bin/cli.js seed --accounts inbox.txt --targets maps.txt --limit 10 --json

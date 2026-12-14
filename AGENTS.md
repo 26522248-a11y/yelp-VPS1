@@ -212,6 +212,18 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
   Trần quán: small 2 / medium 4 / large 7 bài/7 ngày (burst), trần 30 ngày 5/10/20; quán `<20` review cấm cross-metro
   trừ `allowCrossMetroOnSmall: true`; jitter mở cửa 0–75 phút. Chrome đóng chờ process
   exit để flush cookie. Báo cáo `observe --report` có `byDimension` (authMode/geoRank/tier/style).
+- v12.1 infra: `ipCollisionWait` chặn exact-IP 14 ngày / `/24` 72 giờ **chỉ trên cùng
+  target**; `preflightInfraGate` kiểm pin/health, state-cluster (DC/MD/VA, NY/NJ, OR/WA,
+  MO/KS, IL/IN, PA/NJ), observer gateway và IP trước khi mở Chrome — không gọi mạng,
+  `exitIp` rỗng thì cho qua, không phạt health proxy. Đổi metro sau pin cần `--force-geo`.
+- v12.1 target: quán `<20` review chỉ nhận nick dày (`review_count >=5`) cùng metro, trừ
+  `--allow-small-target`; `targetNrrSpikeCheck` đếm `DISTINCT encid` filtered 7 ngày,
+  `>2` → `TARGET_NRR_SPIKE`; nick mỏng cap 2 bài/tuần. 1 bài NR → nghỉ 14 ngày (mỏng) /
+  5 ngày (dày); ≥2 `encid` NR → quarantine.
+- v12.1 content: `concreteAnchorsForCategory` (neo ngành), `sampleLongTailWordTarget`
+  50–220 từ (25% 50–70, 55% 75–125, 20% 130–220), chặn 6 cụm sáo + tên nhân viên bịa.
+  `--rating auto` = 60% 4★ / 40% 5★; `--rating 3/4/5` tường minh luôn thắng auto;
+  prompt 4★ buộc một nitpick.
 - `policy.activeHours` (8.5-22 theo tz account) + `--ignore-active-hours`; magic-link vẫn
   tối đa 10 lần xoay exit cùng geo. Backup mặc định `<db>.backup-<ts>.db`.
 

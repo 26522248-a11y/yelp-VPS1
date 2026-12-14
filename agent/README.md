@@ -23,8 +23,8 @@ agent/
     core/
       config.js            config.yaml → object + validate + paths (strict schema)
       errors.js            taxonomy + semantic exit + decideExit
-      policy.js            pacing, activeHours, cooldown, graph SQL, quarantine
-      genReview.js         sinh review qua LLM: 4 persona + lint chống trùng
+      policy.js            pacing, activeHours, IP/subnet guard, cooldown, graph SQL, NR rest, quarantine
+      genReview.js         sinh review qua LLM: 4 persona + anchor ngành + long-tail 50-220 + lint chống trùng
       sample.js            lấy mẫu phân bố (dùng chung cho gen/timing)
       types.js             JSDoc typedefs (chỉ phục vụ tsc --noEmit)
       geo.js               METROS, stateName/stateAbbr, deriveProfile, travelCheck

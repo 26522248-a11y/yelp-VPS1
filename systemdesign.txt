@@ -1227,5 +1227,30 @@ File: `agent/src/ops/sheetSync.js`
     proxy sai bang rõ ràng.
 
 ================================================================================
+25. NÂNG CẤP v12.1 (INFRA GATE, KỶ LUẬT TARGET, NỘI DUNG TỰ NHIÊN)
+--------------------------------------------------------------------------------
+  - Hạ tầng: `subnet24Of` + `ipCollisionWait` chặn 2 account khác nhau dùng exact-IP
+    trong 14 ngày hoặc cùng `/24` trong 72h, **chỉ khi cùng target** (join
+    `review_history`/`items` của alias; khác quán không tính). `exitIp` rỗng → cho qua.
+  - `preflightInfraGate` chạy trước `openProfile`: pin + pool health, city/metro khớp
+    state proxy (cluster DC/MD/VA, NY/NJ, OR/WA, MO/KS, IL/IN, PA/NJ; country-only US
+    cho qua), gateway đăng bài không trùng observer khi `allowSharedGateway=false`,
+    và IP collision. Gate đồng bộ, không gọi mạng, không `proxies.report`.
+  - `identity --action pin`: đổi metro sau pin bị từ chối (`account geo is locked to
+    <old>`) trừ `--force-geo`.
+  - Target: trần 7 ngày burst `2/4/7` < trần 30 ngày sustained `5/10/20` theo bậc;
+    `targetNrrSpikeCheck` đếm `COUNT(DISTINCT review_encid)` filtered trong 7 ngày,
+    `>2` → `TARGET_NRR_SPIKE`. Quán `<20` review chỉ nhận nick dày cùng metro, trừ
+    `--allow-small-target` (lưu `payload.allowSmallTarget` cho preflight).
+  - Account: nick mỏng cap `2/7 ngày` (rc<5 hoặc age 1–179; age 0/null không miễn),
+    nick dày `3/7`. Một bài NR → `ACCOUNT_NR_COOLDOWN` 14 ngày (mỏng) / 5 ngày (dày);
+    ≥2 `encid` NR khác nhau → `quarantined` (mở bằng `identity --action unquarantine`).
+  - Nội dung: `concreteAnchorsForCategory` 5 nhóm ngành; `sampleLongTailWordTarget`
+    50–220 từ (25% 50–70, 55% 75–125, 20% 130–220; trung vị ~85–105), 1–2 đoạn.
+    Chặn 6 cụm sáo + `Ask for <Name>` bịa (trừ `staffNames` tường minh). `--rating auto`
+    60% 4★ / 40% 5★; rating tường minh thắng auto kể cả ô file trống; prompt 4★ buộc
+    một điểm góp ý nhẹ.
+
+================================================================================
  HẾT
 ================================================================================

@@ -40,7 +40,9 @@ agent/bin/cli.js run --limit 1
   → src/engines/runner.js         lấy agent.lock, startup recovery, prune log/snapshot
       → src/state/bridge.js       claim() PENDING → RUNNING (attempts+1)
       → src/engines/execute.js    validate → account/proxy → policy.preflight
-                                  (activeHours, account/target cooldown, graph, quarantine)
+                                  (activeHours, account/target cooldown, IP-subnet, graph, quarantine)
+                                  → policy.preflightInfraGate (pin/health, state-cluster, observer gateway,
+                                    exact-IP//24 trên cùng target) TRƯỚC khi mở Chrome
           → src/adapters/yelp.js  openProfile (login in-place nếu cần)
                                   → reconcile guard (nếu attempts>1 hoặc mutated=1)
                                   → _browseJourney: search → /biz → form
@@ -66,12 +68,20 @@ agent/bin/cli.js run --limit 1
 - Circadian: chỉ chạy trong `policy.activeHours` (mặc định 8.5–22 theo tz account), ngoài
   cửa sổ -> defer `OUTSIDE_ACTIVE_HOURS`; `--ignore-active-hours` bỏ qua (vẫn giữ trần
   magic-link 10 lần cùng geo).
-- Account: 18–36h giữa 2 bài và tối đa 3 `DONE`/7 ngày.
-- Target: `<30` review → 24–48h; `30–150` → 12–24h; `>150` → 6–12h.
-- Quarantine (observer): 2 review `created` gần nhất trên 2 target khác nhau đều rơi
-  bucket xấu (!= `recommended`) -> `accounts.state = 'quarantined'` kèm `quarantined_at`
-  (đồng thời cập nhật `hidden_rate`/`strikes`). `infraStreak >= 5` ở runner là mạch ngắt
-  mềm khác: dừng vòng hiện tại, không quarantine account. `policy.checkGraph` vẫn là
+- Account: 18–36h giữa 2 bài; 3 `DONE`/7 ngày cho nick dày, 2/7 ngày cho nick mỏng
+  (`review_count <5` hoặc `age_days 1–179`; `age_days=0/null` không miễn).
+- Target: `<30` review → 48–96h; `30–150` → 12–24h; `>150` → 6–12h. Trần 7 ngày
+  (burst) 2/4/7 và trần 30 ngày (sustained) 5/10/20 theo bậc quán, khử trùng cặp.
+  Quán `<20` review chỉ nhận nick dày cùng metro, trừ `--allow-small-target`.
+- Infra: `ipCollisionWait` chặn 2 nick khác nhau dùng exact-IP trong 14 ngày hoặc cùng
+  `/24` trong 72h — **chỉ khi cùng target** (khác quán không tính). `exitIp` rỗng =
+  cho qua; gate không gọi mạng và không phạt health proxy.
+- Quarantine (observer): **≥2 `encid` khác nhau** rơi bucket xấu ->
+  `accounts.state = 'quarantined'` kèm `quarantined_at` (đồng thời cập nhật
+  `hidden_rate`/`strikes`). Một bài NR đơn lẻ -> nghỉ 14 ngày (nick mỏng) / 5 ngày
+  (nick dày) với `ACCOUNT_NR_COOLDOWN`. `targetNrrSpikeCheck` đếm `DISTINCT encid`
+  filtered trong 7 ngày, `>2` -> `TARGET_NRR_SPIKE`. `infraStreak >= 5` ở runner là mạch
+  ngắt mềm khác: dừng vòng hiện tại, không quarantine account. `policy.checkGraph` vẫn là
   chốt cuối trước khi mở form.
 - `policy.checkGraph(db, account, target, legacyData)` — một truy vấn SQL:
   1. quán nhỏ `<50` review: tối đa 2 target dùng chung với một peer;
@@ -118,9 +128,12 @@ Config sai kiểu/khoá lạ bị từ chối ngay khi boot (`strict schema`). E
 ## 10. Sinh nội dung (gen)
 
 `src/core/genReview.js` gọi LLM (OpenAI-compatible, `LLM_API_KEY`) và rút theo 4 persona
-weighted: quick 25% (25–75 từ) / standard 45% (75–160) / detailed 20% (160–320,
-`requireDetail`) / enthusiastic 10% (40–130, tối đa 2 `!`). Lint theo style + chống trùng
-(mở đầu cấm, cliché, 6 từ đầu, Jaccard ≥ 0.40). Nội dung sinh **trước** khi seed:
+weighted: quick 25% / standard 45% / detailed 20% / enthusiastic 10%. Độ dài lấy từ
+`sampleLongTailWordTarget`: 50–220 từ (25% 50–70, 55% 75–125, 20% 130–220; trung vị
+~85–105), 1–2 đoạn. Prompt chèn 1–2 `concreteAnchorsForCategory` theo ngành. Lint theo
+style + chống trùng (mở đầu cấm, cliché, 6 từ đầu, Jaccard ≥ 0.40), chặn 6 cụm sáo và
+tên nhân viên bịa. `--rating auto` rút 60% 4★ / 40% 5★; `--rating 4/5/3` tường minh luôn
+thắng auto; prompt 4★ bắt buộc một nitpick. Nội dung sinh **trước** khi seed:
 `gen --out` ghi `alias|1|rating|text`, `--text auto` chỉ cho batch ≤ 3.
 
 ## 11. Sheet export
