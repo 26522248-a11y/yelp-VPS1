@@ -36,3 +36,6 @@ docs/*.pdf
 /yelp-master-playbook/
 /docs/doi-sach-not-recommended-yelp.html
 observers*.txt
+
+# browser-tool artefacts (Playwright MCP console/page dumps)
+.playwright-mcp/
