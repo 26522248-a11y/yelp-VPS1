@@ -122,6 +122,8 @@ const COMMANDS = {
       'sync-sheet': { type: 'bool' },
       'clear-session': { type: 'bool' },
       append: { type: 'bool' },
+      reveal: { type: 'bool' },
+      'no-address': { type: 'bool' },
       limit: { type: 'int', min: 1, max: 10000 },
     },
     positional: 0,

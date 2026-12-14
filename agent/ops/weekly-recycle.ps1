@@ -1,7 +1,9 @@
 # Weekly graceful recycle for the agent daemon.
 # Pause first (the worker stops claiming new items and lets the in-flight job
-# finish), then restart the service and resume. Restarting first would SIGKILL
-# a Chrome session mid-submit.
+# finish), confirm the pause landed, then restart the service and resume.
+# Restarting first would SIGKILL a Chrome session mid-submit; restarting after a
+# failed pause is no better, so any pause failure aborts without touching the
+# service.
 param(
   [string]$ServiceName = "AgentDaemon",
   [string]$Node = "C:\Program Files\nodejs\node.exe",
@@ -15,18 +17,33 @@ $data = Join-Path $Repo "agent\data"
 function Invoke-Cli([string]$args) {
   # Pause/resume write kv; they need the same data dir as the service.
   & $Node $cli @($args.Split(" ")) --data $data --json 2>$null | Out-Null
+  return $LASTEXITCODE
+}
+
+function Test-Paused {
+  $raw = & $Node $cli status --json --data $data 2>$null
+  if ($LASTEXITCODE -ne 0 -or -not $raw) { return $false }
+  try {
+    $st = ($raw | Out-String) | ConvertFrom-Json
+    return [bool]$st.data.paused.active
+  } catch {
+    return $false
+  }
 }
 
 try {
-  Invoke-Cli "pause --reason weekly-recycle"
+  $code = Invoke-Cli "pause --reason weekly-recycle"
+  if ($code -ne 0) { throw "pause command failed (exit $code); leaving service untouched" }
+  if (-not (Test-Paused)) { throw "pause was not confirmed by status; leaving service untouched" }
   # Give an in-flight review enough time to finish and commit (submit budget is
   # 90s for browser transport; 2 minutes leaves headroom).
   Start-Sleep -Seconds 120
   Restart-Service -Name $ServiceName -Force
   Start-Sleep -Seconds 15
-  Invoke-Cli "resume"
+  $resumeCode = Invoke-Cli "resume"
+  if ($resumeCode -ne 0) { throw "resume command failed (exit $resumeCode)" }
 } catch {
   Write-Warning "weekly recycle failed: $($_.Exception.Message)"
-  try { Invoke-Cli "resume" } catch { }
+  try { Invoke-Cli "resume" | Out-Null } catch { }
   exit 1
 }

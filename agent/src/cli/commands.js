@@ -748,13 +748,19 @@ async function cmdProfiles(ctx) {
   const f = ctx.args.flags;
   const limit = f.limit || 50;
   if (!f.syncSheet) {
+    const reveal = !!f.reveal;
+    const maskEmail = (e) => {
+      const s = String(e || '');
+      const at = s.indexOf('@');
+      return at > 0 ? `${s.slice(0, 1)}***@${s.slice(at + 1)}` : (s ? '***' : '');
+    };
     const rows = ctx.bridge.db.prepare(
       'SELECT email,state,class,review_count,age_days,hidden_rate,home_address,profile_synced_at,profile_json FROM accounts ORDER BY email LIMIT ?',
     ).all(limit).map(r => {
       let profile = null;
       try { profile = r.profile_json ? JSON.parse(r.profile_json) : null; } catch (e) { profile = null; }
       return {
-        email: r.email,
+        email: reveal ? r.email : maskEmail(r.email),
         state: r.state,
         class: r.class,
         reviews: profile ? profile.reviews : r.review_count,
@@ -763,7 +769,7 @@ async function cmdProfiles(ctx) {
         name: profile ? profile.name : null,
         ageDays: r.age_days,
         hiddenRate: r.hidden_rate,
-        homeAddress: r.home_address || null,
+        homeAddress: reveal ? (r.home_address || null) : (r.home_address ? '[hidden]' : null),
         profileSyncedAt: r.profile_synced_at || null,
         hasSession: !!ctx.bridge.getAccount(r.email).session,
       };
@@ -779,7 +785,8 @@ async function cmdProfiles(ctx) {
   const sheetSync = require('../ops/sheetSync');
   const emails = f.email ? [String(f.email)] : null;
   const res = await sheetSync.syncAccounts({
-    cfg: ctx.cfg, bridge: ctx.bridge, emails, append: !!f.append, log: ctx.log,
+    cfg: ctx.cfg, bridge: ctx.bridge, emails, append: !!f.append,
+    includeAddress: !f.noAddress, log: ctx.log,
   });
   for (const email of res.synced || []) ctx.bridge.kvSet(`sheet:synced:${email}`, String(now()));
   let cleared = 0;

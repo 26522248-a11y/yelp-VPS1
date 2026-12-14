@@ -489,6 +489,15 @@ function validate(cfg) {
       if (!(Number(st.maxExclaim) >= 0)) errors.push(`gen.styles.${name}.maxExclaim must be >= 0`);
     }
   }
+  if (cfg.seed) {
+    const w = cfg.seed.autoRatingWeights || {};
+    for (const k of Object.keys(w)) {
+      if (!['4', '5'].includes(String(k))) errors.push(`seed.autoRatingWeights has unsupported key ${k} (only 4 and 5)`);
+      if (!(Number(w[k]) >= 0)) errors.push(`seed.autoRatingWeights.${k} must be >= 0`);
+    }
+    const total = Number(w[4] || 0) + Number(w[5] || 0);
+    if (!(total > 0.99 && total < 1.01)) errors.push(`seed.autoRatingWeights must sum to 1.0 (got ${Math.round(total * 1000) / 1000})`);
+  }
   return errors;
 }
 

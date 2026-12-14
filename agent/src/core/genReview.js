@@ -77,6 +77,10 @@ const BASE_RULES = `You write Yelp reviews that read like a real customer, never
 - Use contractions. Vary sentence length.
 - Never start with "I recently", "I had the pleasure", "Amazing", "Stopped in", "Stopped by", "Highly recommend", or the business name.
 - No emoji, no bullet lists, no headings, no markdown, no ALL CAPS.
+- Never use an em dash or en dash; use a period or a comma instead.
+- Never write "not only ... but also".
+- Never stack three adjectives in a row.
+- Include at least one very short sentence (under 7 words) when the review is 75 words or longer.
 - Do not mention that you are writing a review.
 - Stay inside the requested word range. Count the words before answering.`;
 
@@ -161,6 +165,36 @@ const CLICHE = [
   /parking lot/i, /circled (once|twice)/i, /dusty rose/i, /picked over/i,
   /no wait at all/i, /held up (great|well|through)/i,
 ];
+
+// Common review adjectives: three in a row without a comma/conjunction is the
+// "friendly clean professional" LLM tell, not how a customer writes.
+const ADJECTIVES = new Set([
+  'good', 'great', 'nice', 'clean', 'friendly', 'quick', 'fast', 'slow', 'busy', 'quiet', 'loud',
+  'fresh', 'cheap', 'expensive', 'small', 'big', 'large', 'tiny', 'huge', 'bright', 'dark', 'cozy',
+  'modern', 'old', 'new', 'polite', 'rude', 'helpful', 'honest', 'professional', 'casual',
+  'comfortable', 'crowded', 'tight', 'warm', 'cold', 'hot', 'soft', 'hard', 'smooth', 'rough',
+  'sharp', 'gentle', 'careful', 'sloppy', 'solid', 'decent', 'average', 'perfect', 'amazing',
+  'awesome', 'terrible', 'awful', 'bad', 'okay', 'fine', 'reasonable', 'fair', 'generous',
+  'thin', 'thick', 'long', 'short', 'wide', 'narrow', 'deep', 'shallow', 'dry', 'wet', 'oily',
+  'sticky', 'calm', 'relaxing', 'attentive', 'detailed', 'thorough', 'quick', 'easy',
+]);
+
+function hasAdjectiveStack(t) {
+  const toks = String(t || '').toLowerCase().replace(/[^a-z\s]+/g, ' ').split(/\s+/).filter(Boolean);
+  let run = 0;
+  let prev = '';
+  for (const w of toks) {
+    if (w === prev) continue;
+    prev = w;
+    if (ADJECTIVES.has(w)) {
+      run++;
+      if (run >= 3) return true;
+    } else {
+      run = 0;
+    }
+  }
+  return false;
+}
 
 const DETAIL = /\b(mon|tues|wednes|thurs|fri|satur|sun)day\b|\b\d{1,2}(:\d{2})?\s*(am|pm|a\.m\.|p\.m\.)\b|\b\d+\s*(min|minutes|hour|hours|days|weeks)\b|\$\d+/i;
 
@@ -467,6 +501,15 @@ function validate(text, opts = {}) {
   }
   if (hasEmoji(t)) return { ok: false, reason: 'emoji', words: wc, style: style.name };
   if (isShouty(t)) return { ok: false, reason: 'all_caps', words: wc, style: style.name };
+  if (/[—–]/.test(t)) return { ok: false, reason: 'dash', words: wc, style: style.name };
+  if (/\bnot only\b/i.test(t) && /\bbut also\b/i.test(t)) return { ok: false, reason: 'not_only', words: wc, style: style.name };
+  if (hasAdjectiveStack(t)) return { ok: false, reason: 'adjective_stack', words: wc, style: style.name };
+  if (wc >= 75 && Number(style.maxWords) >= 150) {
+    const lens = t.split(/[.!?]+/).map(s => wordCount(s)).filter(n => n > 0);
+    if (lens.length >= 2 && !lens.some(n => n < 7) && !lens.some(n => n > 35)) {
+      return { ok: false, reason: 'monotone_sentences', words: wc, style: style.name };
+    }
+  }
   const banned = BANNED_OPEN.find(re => re.test(t));
   if (banned) return { ok: false, reason: `opening:${banned}`, words: wc, style: style.name };
   if (style.requireDetail && !DETAIL.test(t)) return { ok: false, reason: 'no_detail', words: wc, style: style.name };

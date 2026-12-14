@@ -354,6 +354,16 @@ class ProxyPool {
     if (ok) {
       h.ok = (Number(h.ok) || 0) + 1;
       h.fail = 0;
+      h.linkFail = 0;
+    } else if (String(code || '') === 'LINK') {
+      // A magic link that never arrives is usually an email/provider delay, not
+      // a dead exit. Two consecutive LINK misses count as one normal strike, and
+      // a single success clears the counter.
+      h.linkFail = (Number(h.linkFail) || 0) + 1;
+      if (h.linkFail >= 2) {
+        h.linkFail = 0;
+        h.fail = (Number(h.fail) || 0) + 1;
+      }
     } else {
       h.fail = (Number(h.fail) || 0) + 1;
       if (/^40[37]$/.test(String(code))) h.until = now() + 3600e3;          // auth/quota: 1h
@@ -361,6 +371,8 @@ class ProxyPool {
       else if (h.fail >= 5) h.until = now() + 1800e3;                        // 5 strikes: 30m
       else if (h.fail >= 3) h.until = now() + 300e3;                         // 3 strikes: 5m
     }
+    if (!ok && String(code || '') === 'LINK' && h.fail >= 3) h.until = now() + 300e3;
+    if (!ok && String(code || '') === 'LINK' && h.fail >= 5) h.until = now() + 1800e3;
     if (/^407$/.test(String(code))) h.quota = (Number(h.quota) || 0) + 1;
     if ((Number(h.quota) || 0) >= 2) h.dead = true;
     // A successful probe revives a cooled-down proxy, never a quota-dead one.

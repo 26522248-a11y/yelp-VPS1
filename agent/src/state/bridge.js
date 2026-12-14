@@ -1449,6 +1449,7 @@ class Bridge {
     });
     const byCohort = new Map();
     const byTag = new Map();
+    const byTarget = new Map();
     const reviews = new Map();
     let checked = 0;
     let pending = 0;
@@ -1463,9 +1464,17 @@ class Bridge {
       const isChecked = row.checked_at != null;
       const isDue = !isChecked && Number(row.due_at) <= at;
       const tag = safeTag(row.config_tag);
+      const tKey = String(row.business_alias || 'unknown');
       if (!byCohort.has(day)) byCohort.set(day, blank(day));
       if (!byTag.has(tag)) byTag.set(tag, { ...blank(null), configTag: tag });
-      for (const group of [byCohort.get(day), byTag.get(tag)]) {
+      if (!byTarget.has(tKey)) {
+        byTarget.set(tKey, {
+          ...blank(null), alias: tKey, encids: new Set(), filteredEncids: new Set(),
+          lastBucket: null, lastAt: 0, lastDay: -1,
+        });
+      }
+      const tgt = byTarget.get(tKey);
+      for (const group of [byCohort.get(day), byTag.get(tag), tgt]) {
         group.total++;
         if (isChecked) {
           group.checked++;
@@ -1476,6 +1485,18 @@ class Bridge {
           group.due++;
         } else {
           group.pending++;
+        }
+      }
+      if (row.review_encid) tgt.encids.add(String(row.review_encid));
+      if (isChecked && row.review_encid && (bucket === 'notRecommended' || bucket === 'filtered')) {
+        tgt.filteredEncids.add(String(row.review_encid));
+      }
+      if (isChecked) {
+        const checkedAt = Number(row.checked_at) || 0;
+        if (day > tgt.lastDay || (day === tgt.lastDay && checkedAt >= Number(tgt.lastAt || 0))) {
+          tgt.lastDay = day;
+          tgt.lastAt = checkedAt;
+          tgt.lastBucket = bucket;
         }
       }
       if (isChecked) checked++;
@@ -1594,6 +1615,22 @@ class Bridge {
         }))
         .sort((a, b) => String(a.key).localeCompare(String(b.key)));
     }
+    // Per-target attribution: the spike guard counts DISTINCT encids, so the
+    // report must expose the same distinct counts an operator would audit.
+    const targets = [...byTarget.values()].map(t => ({
+      alias: t.alias,
+      total: t.total,
+      checked: t.checked,
+      pending: t.pending,
+      due: t.due,
+      unknown: t.unknown,
+      pagedOut: t.pagedOut,
+      distinctEncids: t.encids.size,
+      distinctFiltered: t.filteredEncids.size,
+      lastBucket: t.lastBucket,
+      survivalPct: pct(t),
+      coveragePct: coverage(t),
+    })).sort((a, b) => (b.distinctFiltered - a.distinctFiltered) || String(a.alias).localeCompare(String(b.alias)));
     const alerts = [];
     if (due > 0) alerts.push(`due_checks:${due}`);
     if (unknown > 0) alerts.push(`unknown_buckets:${unknown}`);
@@ -1615,6 +1652,7 @@ class Bridge {
       byCohort: cohorts,
       byConfigTag: tags,
       byDimension,
+      byTarget: targets,
       reviews: list.slice(0, limit),
       alerts,
     };

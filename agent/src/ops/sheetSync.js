@@ -198,7 +198,7 @@ function buildAddress(profile, account) {
 /**
  * @param {any} [opts]
  */
-async function syncAccounts({ cfg, bridge, emails = null, append = false, log = null, fetchImpl = fetch, tokenProvider = null } = {}) {
+async function syncAccounts({ cfg, bridge, emails = null, append = false, includeAddress = true, log = null, fetchImpl = fetch, tokenProvider = null } = {}) {
   const conf = loadSheetConfig(cfg);
   if (!conf.spreadsheetId) throw new Error('sheet spreadsheetId is not configured (agent/data/sheet.json or SPREADSHEET_ID)');
   if (!tokenProvider && (!conf.credentialsFile || !fs.existsSync(conf.credentialsFile))) {
@@ -213,20 +213,20 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, log = 
 
   // Home-address column: reuse an existing header, otherwise the first empty
   // column from L onward. Never overwrite a titled column.
-  let addrCol = header.findIndex(h => /home\s*address|địa chỉ/i.test(String(h || '')));
+  let addrCol = includeAddress ? header.findIndex(h => /home\s*address|địa chỉ/i.test(String(h || ''))) : -1;
   let headerWrite = null;
-  if (addrCol < 0) {
+  if (includeAddress && addrCol < 0) {
     addrCol = 11; // L
     while (addrCol < header.length && String(header[addrCol] || '').trim() !== '') addrCol++;
     headerWrite = { col: addrCol, value: 'Home address' };
   }
-  const addrLetter = columnLetter(addrCol);
+  const addrLetter = addrCol >= 0 ? columnLetter(addrCol) : null;
 
   // Widen the tab before writing: a fixed 11-column grid rejects `L1` outright.
   let grid = { expanded: 0 };
   try {
     grid = await ensureColumns({
-      token, spreadsheetId: conf.spreadsheetId, tab, minColumns: addrCol + 1, fetchImpl,
+      token, spreadsheetId: conf.spreadsheetId, tab, minColumns: Math.max(11, addrCol + 1), fetchImpl,
     });
   } catch (e) {
     if (log) log.warn('sheet_grid_expand_failed', { err: String(e && e.message || e).slice(0, 160) });
@@ -267,7 +267,7 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, log = 
     const friends = profile && Number.isFinite(Number(profile.friends)) ? Number(profile.friends) : null;
     const klass = acc.class ? String(acc.class) : '';
     const state = acc.state ? String(acc.state) : '';
-    const addr = buildAddress(profile, acc);
+    const addr = includeAddress ? buildAddress(profile, acc) : '';
 
     const rowIndex = rowOf.get(key);
     if (!rowIndex) {
@@ -286,7 +286,7 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, log = 
       row[8] = '';
       row[9] = acc.review_count ? String(acc.review_count) : '';
       row[10] = '';
-      row[addrCol] = addr;
+      if (addrCol >= 0) row[addrCol] = addr;
       appendRows.push(row);
       updated++;
       synced.push(email);
@@ -308,7 +308,7 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, log = 
     put('F', photos);
     put('G', friends);
     put('H', state);
-    put(addrLetter, addr);
+    if (addrLetter) put(addrLetter, addr);
     // Only a row that actually produced at least one cell counts as synced.
     if (data.length > before) {
       updated++;
