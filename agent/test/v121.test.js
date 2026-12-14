@@ -218,6 +218,92 @@ test('thin accounts get a 2/week cap (age null does not exempt them); seasoned s
   } finally { b.close(); }
 });
 
+// ---------- v12.1 Commit 3: concrete anchors, long-tail, auto rating ----------
+
+test('concreteAnchorsForCategory returns category-specific anchors and the prompt carries them', () => {
+  const { concreteAnchorsForCategory, buildPrompt } = require('../src/core/genReview');
+  const pizza = concreteAnchorsForCategory('Pizza', 'p1');
+  assert.ok(pizza.length >= 1 && pizza.length <= 2);
+  assert.ok(pizza.some(a => /table|dish|portion|parking|check/i.test(a)));
+  const nail = concreteAnchorsForCategory('Nail Salons', 'n1');
+  assert.ok(nail.some(a => /appointment|finish|space|price/i.test(a)));
+  const auto = concreteAnchorsForCategory('Auto Repair', 'a1');
+  assert.ok(auto.some(a => /estimate|diagnosis|line item|handoff|bill/i.test(a)));
+  const medical = concreteAnchorsForCategory('Dentist', 'm1');
+  assert.ok(medical.some(a => /check-in|waiting|cost|follow-up/i.test(a)));
+  const retail = concreteAnchorsForCategory('Bookstore', 'r1');
+  assert.ok(retail.some(a => /aisle|checkout|return|question/i.test(a)));
+
+  const prompt = buildPrompt({
+    alias: 'biz-p', name: 'Pizza Place', category: 'Pizza', rating: 5, count: 1,
+    style: { name: 'standard', minWords: 75, maxWords: 160, minSentences: 4, maxSentences: 7 }, rng: () => 0,
+  });
+  for (const anchor of concreteAnchorsForCategory('Pizza', 'biz-p:')) {
+    assert.ok(prompt.includes(anchor), `prompt missing anchor: ${anchor}`);
+  }
+});
+
+test('validate blocks the six cliché phrases and fabricated staff names', () => {
+  const { validate } = require('../src/core/genReview');
+  const BODY = ' The visit ran long enough to notice the details and the staff handled the basics without drama.';
+  for (const phrase of ['Hidden gem', 'Hands down', 'From the moment I walked in', "Can't recommend enough", '10/10 would recommend']) {
+    const v = validate(`${phrase}.${BODY}`, { styleName: 'standard' });
+    assert.equal(v.ok, false, phrase);
+    assert.equal(v.reason, 'cliche_phrase', phrase);
+  }
+  const staff = validate('Ask for Sarah at the front desk and she will sort it out quickly. The rest of the visit was normal and the work held up for two weeks.', { styleName: 'standard' });
+  assert.equal(staff.ok, false);
+  assert.equal(staff.reason, 'fabricated_staff_name');
+  const allowed = validate('Ask for Sarah at the front desk and she will sort it out quickly. The rest of the visit was normal and the work held up for two weeks.', { styleName: 'standard', staffNames: ['Sarah'] });
+  assert.notEqual(allowed.reason, 'fabricated_staff_name');
+});
+
+test('sampleLongTailWordTarget covers 50-220 words in three bands with a 85-105 median', () => {
+  const { sampleLongTailWordTarget } = require('../src/core/genReview');
+  const rows = Array.from({ length: 100 }, (_, i) => sampleLongTailWordTarget(`tail:${i}`));
+  assert.ok(rows.every(r => r.target >= 50 && r.target <= 220));
+  assert.ok(rows.every(r => r.min >= 50 && r.max <= 220));
+  assert.equal(rows.filter(r => r.target <= 70).length > 0, true);
+  assert.equal(rows.filter(r => r.target >= 75 && r.target <= 125).length > 0, true);
+  assert.equal(rows.filter(r => r.target >= 130).length > 0, true);
+  const sorted = rows.map(r => r.target).sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)];
+  assert.ok(median >= 85 && median <= 110, `median=${median}`);
+  assert.ok(rows.filter(r => r.target < 75).every(r => r.paragraphs === 1));
+  assert.ok(rows.filter(r => r.target >= 75).every(r => r.paragraphs === 2));
+});
+
+test('--rating auto is a 60/40 4-5 star draw and explicit ratings stay intact', () => {
+  const { parse } = require('../src/cli/args');
+  const { pickAutoRating, Seeder, inlineTarget } = require('../src/state/seed');
+  assert.equal(parse(['post', '--alias', 'x', '--rating', 'auto', '--json']).flags.rating, 'auto');
+  assert.equal(parse(['post', '--alias', 'x', '--rating', '5', '--json']).flags.rating, 5);
+
+  const cfg = loadConfig({ dataDir: tmpDir('v121-rating') });
+  const draws = Array.from({ length: 200 }, (_, i) => pickAutoRating({ cfg, account: `u${i}@x.com`, alias: `biz-${i}` }));
+  assert.ok(draws.every(r => r === 4 || r === 5), 'auto never emits 3 stars');
+  const four = draws.filter(r => r === 4).length / draws.length;
+  assert.ok(four >= 0.52 && four <= 0.68, `four-star share=${four}`);
+
+  const dir = tmpDir('v121-rating-plan');
+  const conf = loadConfig({ dataDir: dir });
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    b.upsertAccount({ email: 'r@x.com', pass: 'p', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '127.0.0.1:9000', reviewCount: 10 });
+    const seeder = new Seeder({ cfg: conf, bridge: b, log: noop });
+    const mk = (alias, rating) => {
+      b.upsertTarget({ alias, biz: `BIZ-${alias}`, city: 'Norfolk', reviewCount: 60 });
+      seeder.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget(alias, TEXT + ' ' + alias, rating)], limit: 1, allowSmallTarget: true });
+      return JSON.parse(b.db.prepare('SELECT payload_json FROM items WHERE target=?').get(alias).payload_json);
+    };
+    assert.equal(mk('rate-3', 3).rating, 3);
+    assert.equal(mk('rate-5', 5).rating, 5);
+    const auto = mk('rate-auto', 'auto');
+    assert.ok(auto.rating === 4 || auto.rating === 5);
+    assert.equal(auto.autoRating, true);
+  } finally { b.close(); }
+});
+
 test('identity pin locks geo until --force-geo', () => {
   const dir = tmpDir('v121-geo-lock');
   const first = runCli(['identity', '--action', 'pin', '--email', 'geo@example.com', '--city', 'Norfolk', '--proxy', '127.0.0.1:9000', '--data', dir, '--json']);

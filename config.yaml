@@ -76,6 +76,7 @@ agent:
     allowCrossMetroOnSmall: false   # never pair an out-of-metro account on a thin page
     blockFragileTargetsForThin: true
     accountWeeklyCapThin: 2
+    autoRatingWeights: { 4: 0.60, 5: 0.40 }
     requireTargetCity: false
   policy:
     activeHours:

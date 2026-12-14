@@ -130,6 +130,8 @@ const DEFAULTS = {
     allowCrossMetroOnSmall: false,
     blockFragileTargetsForThin: true,
     accountWeeklyCapThin: 2,
+    // Auto rating only chooses 4/5; 3 stars require an explicit operator value.
+    autoRatingWeights: { 4: 0.60, 5: 0.40 },
     // When true a target without a parsed city is a hard blocker (recommended
     // once Fusion is configured). Default false keeps old data runnable, but a
     // null city is never ranked as same-metro either way.
@@ -267,6 +269,7 @@ const SCHEMA = {
     targetNrrSpikeThreshold: D.num, targetNrrSpikeWindowDays: D.num,
     fragileTargetMaxReviews: D.num, allowCrossMetroOnSmall: D.bool,
     blockFragileTargetsForThin: D.bool, accountWeeklyCapThin: D.num,
+    autoRatingWeights: { 4: D.num, 5: D.num },
     allowCrossMetro: D.bool, requireTargetCity: D.bool,
   },
   policy: {

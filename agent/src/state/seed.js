@@ -55,7 +55,11 @@ function parseTargetsFile(file, defaultText, defaultRating) {
     const alias = aliasOf(parts[0]);
     if (!alias) continue;
     const need = Math.max(1, Number(parts[1] || 1) || 1);
-    const rating = Math.max(1, Math.min(5, Number(parts[2] || defaultRating || 5) || 5));
+    const rawRating = parts[2] != null && parts[2] !== '' ? parts[2] : (defaultRating != null ? defaultRating : 5);
+    const emptyAutoCell = parts.length >= 4 && (parts[2] == null || String(parts[2]).trim() === '');
+    const rating = (emptyAutoCell || String(rawRating).toLowerCase() === 'auto')
+      ? 'auto'
+      : Math.max(1, Math.min(5, Number(rawRating) || 5));
     const text = parts.length >= 4 ? parts.slice(3).join('|').trim() : String(defaultText || '').trim();
     out.push({
       id: `q_${alias}`,
@@ -87,10 +91,28 @@ function mergeQueue(a, b) {
 
 function hashText(t) { return sha1(String(t).trim()); }
 
+// Deterministic 60/40 draw for --rating auto. Never returns 3: an explicit 3
+// is an operator decision, not a default.
+/** @param {{ cfg?: any, account?: string, alias?: string }} [opts] */
+function pickAutoRating({ cfg, account, alias } = {}) {
+  const w = (cfg && cfg.seed && cfg.seed.autoRatingWeights) || { 4: 0.6, 5: 0.4 };
+  const entries = [4, 5].map(k => [k, Math.max(0, Number(w[k] || 0))]).filter(([, v]) => v > 0);
+  if (!entries.length) return 5;
+  const total = entries.reduce((n, [, v]) => n + v, 0);
+  const u = policy.hashUnit(`rating:${account || ''}:${alias || ''}`) * total;
+  let acc = 0;
+  for (const [rating, weight] of entries) {
+    acc += weight;
+    if (u < acc) return rating;
+  }
+  return entries[entries.length - 1][0];
+}
+
 // One-line job: `--alias A --text B` builds the same queue row a targets file
 // would, so a single review no longer needs a temporary file.
 function inlineTarget(alias, text, rating) {
-  const r = Math.max(1, Math.min(5, Number(rating) || 5));
+  const auto = String(rating).toLowerCase() === 'auto';
+  const r = auto ? 'auto' : Math.max(1, Math.min(5, Number(rating) || 5));
   return {
     id: `q_${alias}`,
     alias,
@@ -457,10 +479,15 @@ class Seeder {
         if (rank === 2) softWarnings.push('cross_metro');
         if (!meta.city) softWarnings.push('missing_city');
         if (!parseHours(meta.hours_json)) softWarnings.push('missing_hours');
+        const autoRating = opts.autoRating === true || q.rating === 'auto' || t.rating === 'auto';
+        const ratingValue = autoRating
+          ? pickAutoRating({ cfg: this.cfg, account: a.email, alias: q.alias })
+          : (Number(t.rating || q.rating || 5) || 5);
         const payload = {
           alias: q.alias,
           name: meta.name || q.name || '',
-          rating: Number(t.rating || q.rating || 5),
+          rating: Math.max(1, Math.min(5, ratingValue)),
+          autoRating,
           text: String(t.text),
           queueId: q.id,
           accountClass: a.class || null,
@@ -561,6 +588,6 @@ class Seeder {
 
 module.exports = {
   Seeder, parseAccountsFile, parseTargetsFile, mergeQueue, inlineTarget, sameArea, parseHours,
-  targetGapHours, accountGapHours, jitterHours,
+  targetGapHours, accountGapHours, jitterHours, pickAutoRating,
   MIN_TEXT, truncate,
 };

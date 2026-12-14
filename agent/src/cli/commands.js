@@ -408,7 +408,7 @@ async function generateForPairs(ctx, items, opts = {}) {
   const { rating, hint } = /** @type {{ rating?: number, hint?: string }} */ (opts);
   const policy = require('../core/policy');
   const { sampleTimeVisited, visitContext } = require('../content/timing');
-  const { generateOne, pickStyle, similarity } = require('../core/genReview');
+  const { generateOne, pickStyle, similarity, sampleLongTailWordTarget } = require('../core/genReview');
   const globalTexts = recentGlobalTexts(ctx, 20);
   const generated = [];
   for (const it of items) {
@@ -431,6 +431,13 @@ async function generateForPairs(ctx, items, opts = {}) {
     for (let attempt = 0; attempt < 3 && !out; attempt++) {
       let style = pickStyle(ctx.cfg);
       for (let i = 0; i < 4 && lastStyle && style.name === lastStyle; i++) style = pickStyle(ctx.cfg);
+      const lt = sampleLongTailWordTarget(`auto:${it.account}:${it.target}:${it.id}`);
+      style = {
+        ...style, minWords: lt.min, maxWords: lt.max,
+        minSentences: lt.paragraphs === 1 ? 2 : 4,
+        maxSentences: lt.paragraphs === 1 ? 4 : 9,
+        longTail: lt,
+      };
       const r = await generateOne({
         cfg: ctx.cfg, alias: it.target, name: target.name || it.payload.name,
         rating: Number(it.payload.rating || rating || 5),
@@ -495,6 +502,7 @@ async function planAndMaybeGenerate(ctx, f, opts = {}) {
       accountsOnly: !!f.accountsOnly,
       onlyTargets: !!opts.onlyTargets,
       allowSmallTarget: !!f.allowSmallTarget,
+      autoRating: String(f.rating).toLowerCase() === 'auto',
       rating: f.rating,
       limit: opts.limit || f.limit || ctx.cfg.limits.default,
       all: !!opts.all,

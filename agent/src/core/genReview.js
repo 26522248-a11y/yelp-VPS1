@@ -146,6 +146,14 @@ const BANNED_OPEN = [
   /^snuck\b/i, /^drove (over|in)\b/i, /^took a chance\b/i, /^wandered in\b/i,
 ];
 
+const BANNED_PHRASES = [
+  /hidden gem/i,
+  /hands down/i,
+  /from the moment i walked in/i,
+  /can'?t recommend enough/i,
+  /10\/10 would recommend/i,
+];
+
 const CLICHE = [
   /friendly staff/i, /highly recommend/i, /amazing/i, /great service/i,
   /best i'?ve (ever )?had/i, /so+ happy/i, /10\/10/i, /perfect/i,
@@ -230,6 +238,90 @@ function detailsForCategory(category) {
   const c = String(category || '');
   for (const group of DETAIL_GROUPS) if (group.re.test(c)) return group.details.slice();
   return NEUTRAL_DETAILS.slice();
+}
+
+// Concrete "real visit" anchors. These are not required facts; the prompt asks
+// the model to weave ONE or TWO in naturally, which is what separates a lived
+// review from a generic paragraph.
+const ANCHOR_GROUPS = [
+  {
+    re: /restaurant|food|cafe|coffee|bakery|bar|pizza|sushi|taco|taqueria|deli|diner|kitchen|bistro|grill|noodle|dim sum|brunch/i,
+    anchors: [
+      'the wait for a table or for the food to arrive',
+      'the specific dish or portion that stood out',
+      'parking or how loud the room was at peak time',
+      'the check total before tip',
+    ],
+  },
+  {
+    re: /nail|salon|spa|barber|hair|beauty|lash|brow|wax|massage|skin/i,
+    anchors: [
+      'whether the appointment started on time or ran late',
+      'how meticulous the finish was on the edges/details',
+      'the space, the smell of product, or the noise level',
+      'the price compared with other places nearby',
+    ],
+  },
+  {
+    re: /auto|repair|mechanic|plumb|hvac|electric|roof|clean|handyman|contractor|detail|tire|lube/i,
+    anchors: [
+      'how long the diagnosis or written estimate took',
+      'whether every line item was explained before work began',
+      'whether the handoff happened on the promised day',
+      'what the final bill looked like versus the quote',
+    ],
+  },
+  {
+    re: /dent|medical|clinic|doctor|chiro|therap|health|optom|veterin|urgent care/i,
+    anchors: [
+      'the check-in paperwork and how it was handled',
+      'the time spent in the waiting room',
+      'how clearly the cost and next steps were explained',
+      'whether the follow-up call actually happened',
+    ],
+  },
+  {
+    re: /store|shop|retail|market|boutique|gym|fitness|pet|laundry|optical|book/i,
+    anchors: [
+      'how easy it was to find the item or the right aisle',
+      'the checkout speed at the counter',
+      'the return or exchange process',
+      'whether staff answered a question on the spot',
+    ],
+  },
+];
+
+const NEUTRAL_ANCHORS = [
+  'the wait before anyone acknowledged you',
+  'the price quoted versus what you actually paid',
+  'whether the person helping explained each step',
+  'how easy parking or finding the entrance was',
+];
+
+function concreteAnchorsForCategory(category, seed) {
+  const c = String(category || '');
+  const group = ANCHOR_GROUPS.find(g => g.re.test(c));
+  const list = group ? group.anchors : NEUTRAL_ANCHORS;
+  const h = crypto.createHash('sha1').update(String(seed || category || 'anchor')).digest();
+  const count = 1 + (h[0] % 2);
+  const start = h[1] % list.length;
+  const out = [];
+  for (let i = 0; i < count && i < list.length; i++) out.push(list[(start + i) % list.length]);
+  return out;
+}
+
+// Deterministic long-tail length: 25% short, 55% medium, 20% long, always in
+// the 50-220 word band. The median of the middle band is ~100 words.
+function sampleLongTailWordTarget(seed) {
+  const h = crypto.createHash('sha1').update(String(seed == null ? 'length' : seed)).digest();
+  const u = h.readUInt32BE(0) / 0x100000000;
+  const band = u < 0.25 ? [50, 70] : u < 0.80 ? [75, 125] : [130, 220];
+  const u2 = h.readUInt32BE(4) / 0x100000000;
+  const target = band[0] + Math.floor(u2 * (band[1] - band[0] + 1));
+  return {
+    min: band[0], max: band[1], target,
+    paragraphs: target < 75 ? 1 : 2,
+  };
 }
 
 // The angle must agree with the sampled visit moment. A review that says
@@ -347,6 +439,17 @@ function validate(text, opts = {}) {
     ? normStyle(opts.style.name || opts.style.band || 'standard', opts.style)
     : normStyle(opts.styleName || 'standard', s.styles[opts.styleName || 'standard']);
   const wc = wordCount(t);
+  // Specific phrases are blocked outright, not counted like generic clichés.
+  if (BANNED_PHRASES.some(re => re.test(t))) {
+    return { ok: false, reason: 'cliche_phrase', words: wc, style: style.name };
+  }
+  const ask = t.match(/\bask for ([A-Z][a-z]{2,})\b/i);
+  if (ask) {
+    const allowed = (Array.isArray(opts.staffNames) ? opts.staffNames : []).map(x => String(x).toLowerCase());
+    if (!allowed.includes(String(ask[1]).toLowerCase())) {
+      return { ok: false, reason: 'fabricated_staff_name', words: wc, style: style.name };
+    }
+  }
   // Punctuation violations are length-independent: report them first so a
   // spammy review is never misdiagnosed as "too short".
   const ex = exclaims(t);
@@ -389,6 +492,7 @@ function buildPrompt({ style, count, name, alias, rating, hint, avoid, rng = Mat
   const st = style && style.name ? style : normStyle('standard', style);
   const angle = pick(anglesForContext({ timeContext, isCrossMetro, rating }), rng);
   const detail = pick(detailsForCategory(category), rng);
+  const anchors = concreteAnchorsForCategory(category, `${alias || name || ''}:${city || ''}`);
   return [
     `Business: ${name || alias}${alias && name ? ` (${String(alias).replace(/-/g, ' ')})` : ''}.`,
     category ? `Business category: ${category}.` : '',
@@ -398,7 +502,9 @@ function buildPrompt({ style, count, name, alias, rating, hint, avoid, rng = Mat
     persona && typeof persona === 'object' ? `Reuse this reviewer persona: ${JSON.stringify(persona).slice(0, 300)}.` : '',
     isCrossMetro ? 'You are visiting from out of town: do not claim to be a local regular who comes every week.' : '',
     `Length: each review must be between ${st.minWords} and ${st.maxWords} words, ${st.minSentences}-${st.maxSentences} sentences (${st.name} style).`,
+    st.longTail ? `Structure: ${st.longTail.paragraphs} paragraph${st.longTail.paragraphs > 1 ? 's' : ''}, around ${st.longTail.target} words.` : '',
     `Angle: ${angle}.`,
+    `Weave in 1-2 concrete visit anchors naturally (never as a checklist): ${anchors.join('; ')}.`,
     st.requireDetail ? `Each review must include a concrete detail about ${detail}.` : `If it fits naturally, mention something concrete such as ${detail}.`,
     hint ? `Notes: ${hint}.` : '',
     avoid && avoid.length
@@ -487,9 +593,20 @@ async function generateOne(opts = {}) {
     });
   }
   const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
-  const style = opts.style
+  let style = opts.style
     ? normStyle(opts.style.name || opts.style.band || 'standard', opts.style)
     : (opts.seed ? styleForSeed(opts.cfg, opts.seed) : pickStyle(opts.cfg, rng));
+  if (!opts.style) {
+    const lt = sampleLongTailWordTarget(opts.seed || `${opts.alias || 'gen'}:${opts.rating || 5}:${Date.now()}`);
+    style = {
+      ...style,
+      minWords: lt.min,
+      maxWords: lt.max,
+      minSentences: lt.paragraphs === 1 ? 2 : 4,
+      maxSentences: lt.paragraphs === 1 ? 4 : 9,
+      longTail: lt,
+    };
+  }
   const avoid = (opts.avoid || []).slice();
   const started = Date.now();
   let attempts = 0;
@@ -547,5 +664,5 @@ function toTargetsLine({ alias, rating, text }) {
 module.exports = {
   DEFAULTS, STYLES, STYLE_NAMES, SYS, generateOne, generateMany, pickStyle, pickBand, styleForSeed,
   validate, buildPrompt, settings, resolveKey, clean, wordCount, similarity, parseReviews, toTargetsLine, sysFor,
-  detailsForCategory, anglesForContext, DETAIL_GROUPS,
+  detailsForCategory, anglesForContext, DETAIL_GROUPS, concreteAnchorsForCategory, sampleLongTailWordTarget, BANNED_PHRASES,
 };

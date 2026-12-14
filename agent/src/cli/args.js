@@ -62,7 +62,7 @@ const COMMANDS = {
       'from-legacy': { type: 'bool' },
       'no-legacy': { type: 'bool' },
       text: { type: 'string' },
-      rating: { type: 'int', min: 1, max: 5 },
+      rating: { type: 'rating' },
       limit: { type: 'int', min: 1, max: 10000 },
       all: { type: 'bool' },
       'accounts-only': { type: 'bool' },
@@ -78,7 +78,7 @@ const COMMANDS = {
     summary: 'one-shot: seed one alias and post it (optionally with --dry-run)',
     flags: {
       alias: { type: 'string' },
-      rating: { type: 'int', min: 1, max: 5 },
+      rating: { type: 'rating' },
       text: { type: 'string' },
       accounts: { type: 'string' },
       'account-id': { type: 'string' },
@@ -100,7 +100,7 @@ const COMMANDS = {
       accounts: { type: 'string' },
       targets: { type: 'string' },
       text: { type: 'string' },
-      rating: { type: 'int', min: 1, max: 5 },
+      rating: { type: 'rating' },
       'no-legacy': { type: 'bool' },
       'no-auto-enrich': { type: 'bool' },
       'allow-small-target': { type: 'bool' },
@@ -291,6 +291,13 @@ function coerce(name, spec, raw) {
     if (['1', 'true', 'yes', 'on'].includes(s)) return true;
     if (['0', 'false', 'no', 'off'].includes(s)) return false;
     fail(`flag --${name} expects true/false, got "${raw}"`);
+  }
+  if (spec.type === 'rating') {
+    if (String(raw).toLowerCase() === 'auto') return 'auto';
+    if (!/^-?\d+$/.test(String(raw))) fail(`flag --${name} expects 1-5 or auto, got "${raw}"`);
+    const n = Number(raw);
+    if (n < 1 || n > 5) fail(`flag --${name} must be 1-5 or auto`);
+    return n;
   }
   if (spec.type === 'int') {
     if (!/^-?\d+$/.test(String(raw))) fail(`flag --${name} expects an integer, got "${raw}"`);
