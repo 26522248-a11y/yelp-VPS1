@@ -35,6 +35,7 @@ const FEED_MAX_PAGES = 4;
 function fusionHours(hours) {
   if (!Array.isArray(hours) || !hours.length) return null;
   const spans = [];
+  const periodMap = new Map();
   const days = new Set();
   for (const block of hours) {
     for (const e of (block && block.open) || []) {
@@ -42,20 +43,33 @@ function fusionHours(hours) {
       const end = String(e.end || '').padStart(4, '0');
       if (!/^\d{4}$/.test(start) || !/^\d{4}$/.test(end)) continue;
       const so = Number(start.slice(0, 2)) + Number(start.slice(2)) / 60;
-      let to = Number(end.slice(0, 2)) + Number(end.slice(2)) / 60;
-      if (to <= so) to = 24;
+      const rawTo = Number(end.slice(0, 2)) + Number(end.slice(2)) / 60;
+      const overnight = rawTo <= so;
+      const to = overnight ? 24 : rawTo;
       spans.push([so, to]);
       // Yelp Fusion uses 0=Monday..6=Sunday; sampleTimeVisited uses JS
       // getUTCDay() (0=Sunday..6=Saturday), so shift by one.
       const d = Number(e.day);
-      if (Number.isFinite(d)) days.add((d + 1) % 7);
+      if (Number.isFinite(d)) {
+        const jsDay = (d + 1) % 7;
+        days.add(jsDay);
+        // Keep every shift, including a lunch break (two periods per day) and
+        // an overnight close < open. Collapsing these to one open/close pair
+        // made a dinner-only sample land in the lunch gap.
+        const key = `${jsDay}:${so}:${rawTo}`;
+        if (!periodMap.has(key)) periodMap.set(key, { day: jsDay, open: so, close: rawTo });
+      }
     }
   }
   if (!spans.length) return null;
   const open = Math.max(0, Math.floor(Math.min(...spans.map(s => s[0]))));
   const close = Math.min(24, Math.ceil(Math.max(...spans.map(s => s[1]))));
   if (!(close > open)) return null;
-  return { open, close, days: [...days].filter(d => d >= 0 && d <= 6).sort((a, b) => a - b) };
+  return {
+    open, close,
+    days: [...days].filter(d => d >= 0 && d <= 6).sort((a, b) => a - b),
+    periods: [...periodMap.values()],
+  };
 }
 
 function samePath(a, b) {

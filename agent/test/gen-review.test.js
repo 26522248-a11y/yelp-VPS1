@@ -296,6 +296,110 @@ test('seed plan applies generated per-alias text from textsByAlias', () => {
   } finally { bridge.close(); }
 });
 
+// ---------- v12 Commit 3: category/time prompts, local tz, phased auto-gen ----------
+
+test('prompt details follow the category and never inject nail vocabulary elsewhere', () => {
+  const { detailsForCategory } = require('../src/core/genReview');
+  const pizza = detailsForCategory('Pizza');
+  assert.ok(pizza.length >= 5);
+  assert.ok(pizza.some(d => /table|ordered|portion|server/i.test(d)));
+  assert.ok(!pizza.some(d => /liner|drying time|shade selection|technician shaped/i.test(d)));
+  const auto = detailsForCategory('Auto Repair');
+  assert.ok(auto.some(d => /estimate|vehicle|bay|part/i.test(d)));
+  assert.ok(!auto.some(d => /liner|shade selection/i.test(d)));
+  const nail = detailsForCategory('Nail Salons');
+  assert.ok(nail.some(d => /liner|drying time|shade/i.test(d)));
+  const neutral = detailsForCategory('Bakery');
+  assert.ok(neutral.length >= 5);
+  assert.ok(!neutral.some(d => /liner|technician|shade selection/i.test(d)));
+});
+
+test('angle selection agrees with the visit moment, cross-metro and low rating', () => {
+  const { anglesForContext } = require('../src/core/genReview');
+  const morning = anglesForContext({ timeContext: 'Tuesday morning', rating: 5 });
+  assert.ok(!morning.some(a => /busy evening|lunch break/.test(a)));
+  assert.ok(morning.some(a => /weekday morning/.test(a)));
+  const evening = anglesForContext({ timeContext: 'Saturday evening', rating: 5 });
+  assert.ok(!evening.some(a => /weekday morning|lunch break/.test(a)));
+  assert.ok(evening.some(a => /busy evening/.test(a)));
+  const cross = anglesForContext({ timeContext: 'Sunday afternoon', isCrossMetro: true, rating: 5 });
+  assert.ok(!cross.some(a => /used for years|long gap/.test(a)));
+  const low = anglesForContext({ timeContext: 'Tuesday morning', rating: 2 });
+  assert.ok(low.every(a => !/first visit after seeing|prepping for a trip/.test(a)));
+  assert.ok(low.some(a => /disappointed|waiting|excuses/.test(a)));
+});
+
+test('sampleTimeVisited with a tz lands inside local opening hours (DST-aware)', () => {
+  const { sampleTimeVisited, zonedWallToUtc, zoneParts } = require('../src/content/timing');
+  assert.equal(zonedWallToUtc(2026, 7, 15, 10, 0, 'America/Los_Angeles'), Date.UTC(2026, 6, 15, 17, 0));
+  assert.equal(zonedWallToUtc(2026, 1, 15, 10, 0, 'America/Los_Angeles'), Date.UTC(2026, 0, 15, 18, 0));
+  const out = sampleTimeVisited({
+    now: Date.UTC(2026, 6, 15, 12), seed: 'tz-open', tz: 'America/Los_Angeles',
+    hours: { open: 10, close: 18, days: [1, 2, 3, 4, 5] }, minDays: 1, maxDays: 21,
+  });
+  const p = zoneParts(out.ts * 1000, 'America/Los_Angeles');
+  assert.ok(p.h >= 10 && p.h < 18, `local hour ${p.h}`);
+  const wd = new Date(Date.UTC(p.y, p.m - 1, p.d)).getUTCDay();
+  assert.ok([1, 2, 3, 4, 5].includes(wd), `local weekday ${wd}`);
+});
+
+test('fusionHours keeps split shifts and overnight periods', () => {
+  const { fusionHours } = require('../src/engines/observer');
+  const hours = fusionHours([
+    { open: [{ day: 0, start: '1100', end: '1400' }, { day: 0, start: '1700', end: '2100' }] },
+    { open: [{ day: 5, start: '1800', end: '0200' }] },
+  ]);
+  assert.equal(hours.periods.length, 3);
+  assert.ok(hours.periods.some(p => p.day === 1 && p.open === 11 && p.close === 14));
+  assert.ok(hours.periods.some(p => p.day === 1 && p.open === 17 && p.close === 21));
+  const overnight = hours.periods.find(p => p.day === 6);
+  assert.ok(overnight && overnight.close < overnight.open, JSON.stringify(overnight));
+});
+
+test('auto-gen enriches and selects pairs before the LLM, and commits only after generation', async () => {
+  const { planAndMaybeGenerate } = require('../src/cli/commands');
+  const dir = tmpDir('phased-auto');
+  const cfg = loadConfig({ dataDir: dir });
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const noop = { info() {}, warn() {}, debug() {}, error() {} };
+  const observer = {
+    enrichMany: async aliases => aliases.map(alias => {
+      bridge.upsertTarget({ alias, biz: 'BIZ-' + alias, name: 'Phased ' + alias, city: 'Norfolk', reviewCount: 30, hoursJson: '{"open":10,"close":18,"days":[1,2,3,4,5]}' });
+      return { alias, complete: true, city: 'Norfolk', source: 'stub' };
+    }),
+    close() {},
+  };
+  const ctx = { cfg, bridge, log: noop, args: { flags: {} } };
+  const saved = {};
+  for (const k of ['LLM_API_KEY', 'OPENCODE_API_KEY', 'VENICE_API_KEY']) { saved[k] = process.env[k]; delete process.env[k]; }
+  try {
+    bridge.upsertAccount({ email: 'phase@example.com', pass: 'p', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '127.0.0.1:9000', reviewCount: 3, ageDays: 120 });
+    await assert.rejects(
+      planAndMaybeGenerate(ctx, { alias: 'biz-phase', text: 'auto', rating: 5, limit: 1 }, { observer, onlyTargets: true, limit: 1 }),
+      (e) => e instanceof AppError && e.code === CODES.CONFIG_ERROR && /LLM key/i.test(e.message),
+    );
+    assert.ok(bridge.getTarget('biz-phase'), 'phase 1 enriched the target before the LLM was called');
+    assert.equal(bridge.db.prepare('SELECT COUNT(*) n FROM items').get().n, 0, 'a failed LLM call must commit nothing');
+  } finally {
+    for (const [k, v] of Object.entries(saved)) if (v !== undefined) process.env[k] = v; else delete process.env[k];
+  }
+  // Phase 4 commits the exact generated text for the selected account.
+  const generated = async (gctx, items) => items.map(it => {
+    it.payload.text = `${TEXT} generated for ${it.account}`;
+    it.payload.style = 'quick';
+    it.payload.timeVisited = Math.floor(Date.now() / 1000) - 86400;
+    return { id: it.id, account: it.account, target: it.target, words: 40, style: 'quick', attempts: 1, visit: 'Monday morning' };
+  });
+  const out = await planAndMaybeGenerate(ctx, { alias: 'biz-phase-2', text: 'auto', rating: 5, limit: 1 }, { observer, onlyTargets: true, limit: 1, generateForPairs: generated });
+  assert.equal(out.plan.items, 1, JSON.stringify(out.plan.skipped));
+  const row = bridge.db.prepare("SELECT account, payload_json FROM items WHERE target='biz-phase-2'").get();
+  const payload = JSON.parse(row.payload_json);
+  assert.equal(payload.text, `${TEXT} generated for ${row.account}`);
+  assert.equal(payload.style, 'quick');
+  assert.ok(payload.timeVisited > 0);
+  try { bridge.close(); } catch (e) { /* ignore */ }
+});
+
 test('legacy pickBand still maps onto a style name', () => {
   const band = pickBand({}, () => 0);
   assert.equal(band.band, 'quick');

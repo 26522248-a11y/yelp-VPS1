@@ -370,10 +370,13 @@ test('the feed page cap is the documented four pages', () => {
 test('Fusion hours map Mon/Sun to JS days and handle overnight spans', () => {
   const { fusionHours } = require('../src/engines/observer');
   const mapped = fusionHours([{ open: [{ start: '1100', end: '2100', day: 0 }] }, { open: [{ start: '1100', end: '2100', day: 6 }] }]);
-  assert.deepEqual(mapped, { open: 11, close: 21, days: [0, 1] });
+  assert.deepEqual({ open: mapped.open, close: mapped.close, days: mapped.days }, { open: 11, close: 21, days: [0, 1] });
+  assert.equal(mapped.periods.length, 2);
+  assert.ok(mapped.periods.every(p => p.open === 11 && p.close === 21));
   const overnight = fusionHours([{ open: [{ start: '1700', end: '0200', day: 5 }] }]);
   assert.equal(overnight.close, 24);
   assert.deepEqual(overnight.days, [6]);
+  assert.deepEqual(overnight.periods, [{ day: 6, open: 17, close: 2 }], 'overnight close < open is preserved');
 });
 
 // ---------- Config / single engine wiring ----------

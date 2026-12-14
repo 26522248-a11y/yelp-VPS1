@@ -231,8 +231,10 @@ test('hours are backfilled from the journey and timeVisited stays inside them', 
   };
   const { res, row } = await runJobWith(dir, adapter);
   assert.equal(res.state, 'DONE');
-  const hour = new Date(Number(row.result.timeVisited) * 1000).getUTCHours();
-  assert.ok(hour >= 10 && hour <= 13, `hour=${hour}`);
+  const at = new Date(Number(row.result.timeVisited) * 1000);
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hour12: false, hourCycle: 'h23', hour: '2-digit' }).formatToParts(at);
+  const hour = Number((parts.find(p => p.type === 'hour') || {}).value) % 24;
+  assert.ok(hour >= 10 && hour <= 13, `local hour=${hour}`);
   const b = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
     const h = JSON.parse(b.getTarget('biz-1').hours_json);
@@ -297,8 +299,10 @@ test('timeVisited falls back to 11:00-20:00 and schedules four observer cohorts'
   pinAccount(dir); pinTarget(dir, 'biz-1', { hoursJson: null }); seedItem(dir);
   const { res, row } = await runJobWith(dir, profileAdapter());
   assert.equal(res.state, 'DONE');
-  const hour = new Date(Number(row.result.timeVisited) * 1000).getUTCHours();
-  assert.ok(hour >= 11 && hour <= 19);
+  const at = new Date(Number(row.result.timeVisited) * 1000);
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hour12: false, hourCycle: 'h23', hour: '2-digit' }).formatToParts(at);
+  const hour = Number((parts.find(p => p.type === 'hour') || {}).value) % 24;
+  assert.ok(hour >= 11 && hour <= 19, `local hour=${hour}`);
   const b = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
     const checks = b.db.prepare('SELECT cohort_day, config_tag FROM observer_checks ORDER BY cohort_day').all();

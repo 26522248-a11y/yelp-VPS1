@@ -201,6 +201,18 @@ class Seeder {
         if (t && t.text) q.texts = [{ text: String(t.text), rating: Number(t.rating) || q.rating, owner: true }];
       }
     }
+    // Pair-selection phase of `--text auto`: no LLM has run yet, but the seeder
+    // still has to exercise every cooldown/geo/graph gate. A distinct long-enough
+    // placeholder per needed slot keeps that selection honest without writing.
+    if (opts.placeholderText) {
+      const ph = String(opts.placeholderText);
+      for (const q of fileTargets) {
+        const n = Math.max(1, Number(q.need || 1));
+        q.texts = Array.from({ length: n }, (_, i) => ({
+          text: `${ph} [${q.alias}:${i}]`, rating: q.rating, owner: true,
+        }));
+      }
+    }
 
     // Accounts are merged from three sources with different column names: the
     // SQLite table uses snake_case, legacy/file rows may use camelCase. Normalize
@@ -477,7 +489,13 @@ class Seeder {
 
     if (opts.dryRun) {
       try { this.bridge.db.exec('ROLLBACK'); } catch (e) { /* tx already closed */ }
-      return result;
+      return opts.selectOnly ? { ...result, selected: items } : result;
+    }
+
+    if (opts.selectOnly) {
+      // Phase 2 stops here: the CLI generates text for exactly these pairs and
+      // commits them atomically, so no SQLite write transaction spans the LLM.
+      return { ...result, selected: items };
     }
 
     const seeded = this.bridge.seedItems(items);
@@ -489,6 +507,21 @@ class Seeder {
       accounts: pool.length, legacy: legacy.source,
     });
     return result;
+  }
+
+  // Phase 4: write the pairs after their text exists. Idempotency must be
+  // recomputed from the final text (the selection phase used placeholders).
+  commit(items) {
+    const prepared = (Array.isArray(items) ? items : []).map(it => {
+      const p = it.payload || {};
+      return {
+        ...it,
+        idemKey: idemOf(it.account, it.target, p.biz, p.queueId, p.text),
+      };
+    });
+    const seeded = this.bridge.seedItems(prepared);
+    this.log.info('seed_commit', { added: seeded.added, skipped: seeded.skipped });
+    return seeded;
   }
 
   importAccountsFile(file) {

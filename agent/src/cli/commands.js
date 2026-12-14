@@ -283,6 +283,7 @@ function genContext(ctx, alias, rating) {
   const hours = policy.parseHours(target && target.hours_json) || hoursFromText(target && target.hours_json) || null;
   const visit = sampleTimeVisited({
     now: Date.now(), seed: 'ctx:' + alias, hours: hours || undefined, minDays: 1, maxDays: 21,
+    tz: (target && target.tz) || (account && account.tz) || undefined,
   });
   let persona = null;
   if (account && account.persona_json) {
@@ -344,6 +345,187 @@ async function resolveTexts(ctx, { alias, targetsFile, text, rating, limit }) {
   return { auto: true, text: null, textsByAlias, deferred: false, generated };
 }
 
+// ---------- Phase 3: per-pair LLM generation (outside every DB transaction) ----------
+
+function firstSix(t) {
+  return String(t || '').trim().toLowerCase().split(/\s+/).slice(0, 6).join(' ');
+}
+
+function recentPairTexts(ctx, alias, email) {
+  const out = [];
+  try {
+    const rows = ctx.bridge.db.prepare(
+      "SELECT payload_json FROM items WHERE (target=? OR account=?) AND payload_json IS NOT NULL ORDER BY updated_at DESC LIMIT 20",
+    ).all(String(alias), String(email || ''));
+    for (const row of rows) {
+      try { const p = JSON.parse(row.payload_json); if (p && p.text) out.push(String(p.text)); } catch (e) { /* ignore */ }
+    }
+  } catch (e) { /* ignore */ }
+  return out;
+}
+
+function recentGlobalTexts(ctx, limit = 20) {
+  const out = [];
+  try {
+    const rows = ctx.bridge.db.prepare(
+      "SELECT payload_json FROM items WHERE payload_json IS NOT NULL ORDER BY updated_at DESC LIMIT ?",
+    ).all(Math.max(1, Number(limit) || 20));
+    for (const row of rows) {
+      try { const p = JSON.parse(row.payload_json); if (p && p.text) out.push(String(p.text)); } catch (e) { /* ignore */ }
+    }
+  } catch (e) { /* ignore */ }
+  return out;
+}
+
+function lastStyleOnTarget(ctx, alias) {
+  try {
+    const row = ctx.bridge.db.prepare(
+      "SELECT payload_json FROM items WHERE target=? AND payload_json IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
+    ).get(String(alias));
+    if (!row) return null;
+    const p = JSON.parse(row.payload_json);
+    return p && p.style ? String(p.style) : null;
+  } catch (e) { return null; }
+}
+
+// Generate one review per already-selected (account, target) pair. The visit
+// moment comes from the target's own hours and timezone; city/category/persona
+// are read from the pair that actually passed the gates.
+/** @param {{ rating?: number, hint?: string }} [opts] */
+async function generateForPairs(ctx, items, opts = {}) {
+  const { rating, hint } = /** @type {{ rating?: number, hint?: string }} */ (opts);
+  const policy = require('../core/policy');
+  const { sampleTimeVisited, visitContext } = require('../content/timing');
+  const { generateOne, pickStyle, similarity } = require('../core/genReview');
+  const globalTexts = recentGlobalTexts(ctx, 20);
+  const generated = [];
+  for (const it of items) {
+    const account = ctx.bridge.getAccount(it.account) || {};
+    const target = ctx.bridge.getTarget(it.target) || {};
+    const hours = policy.parseHours(target.hours_json);
+    const tz = target.tz || account.tz || undefined;
+    const visit = sampleTimeVisited({
+      now: Date.now(), seed: `auto:${it.account}:${it.target}:${it.id}`,
+      hours: hours || undefined, minDays: 1, maxDays: 21, tz,
+    });
+    const timeContext = visitContext(visit.ts, tz);
+    let persona = null;
+    try { persona = account.persona_json ? JSON.parse(account.persona_json) : null; } catch (e) { persona = null; }
+    const isCrossMetro = !!(account.city && target.city && !policy.sameArea(account.city, target.city));
+    const avoidPair = recentPairTexts(ctx, it.target, it.account);
+    const lastStyle = lastStyleOnTarget(ctx, it.target);
+
+    let out = null;
+    for (let attempt = 0; attempt < 3 && !out; attempt++) {
+      let style = pickStyle(ctx.cfg);
+      for (let i = 0; i < 4 && lastStyle && style.name === lastStyle; i++) style = pickStyle(ctx.cfg);
+      const r = await generateOne({
+        cfg: ctx.cfg, alias: it.target, name: target.name || it.payload.name,
+        rating: Number(it.payload.rating || rating || 5),
+        category: target.category, city: target.city, timeContext,
+        persona, isCrossMetro, avoid: avoidPair.slice(), style, hint: hint || '',
+        log: ctx.log,
+      });
+      const collides = globalTexts.some(x => firstSix(x) === firstSix(r.text) || similarity(x, r.text) >= 0.48);
+      if (!collides) { out = r; break; }
+      // One collision is not fatal: retry with the global set in `avoid` so the
+      // next attempt is pushed away from the near-duplicate opening.
+      globalTexts.push(r.text);
+    }
+    if (!out) {
+      throw new AppError(CODES.NO_TEXT, `llm produced no globally distinct review for ${it.account}/${it.target}`, {
+        hint: 'Pre-generate with `gen --out` and review the file, or loosen the style contract.',
+      });
+    }
+    it.payload.text = out.text;
+    it.payload.style = out.style;
+    it.payload.timeVisited = visit.ts;
+    generated.push({
+      id: it.id, account: it.account, target: it.target,
+      words: out.words, style: out.style, attempts: out.attempts, visit: timeContext,
+    });
+    globalTexts.push(out.text);
+  }
+  return generated;
+}
+
+// Enrich -> select pairs -> generate -> commit. No SQLite write transaction is
+// held while the LLM is running, and a dry-run never reaches the network.
+async function planAndMaybeGenerate(ctx, f, opts = {}) {
+  const dryRun = !!f.dryRun;
+  const auto = isAutoText(f.text);
+  const autoEnrich = !f.noAutoEnrich && !dryRun && !ctx.cfg.offline;
+  const inlineTargets = f.alias ? [inlineTarget(f.alias, auto ? (dryRun ? AUTO_PLACEHOLDER : null) : f.text, f.rating)] : [];
+  const aliasSet = new Set(inlineTargets.map(t => t.alias));
+  try {
+    for (const q of parseTargetsFile(f.targets, auto ? null : f.text, f.rating)) aliasSet.add(q.alias);
+  } catch (e) { /* parseTargetsFile throws the same config error in plan() */ }
+  let observer = null;
+  if (opts.observer !== undefined) observer = opts.observer;
+  else if (autoEnrich) {
+    const { Observer } = require('../engines/observer');
+    observer = new Observer({
+      cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log,
+      allowSharedGateway: !!f.allowSharedGateway,
+    });
+  }
+  const seeder = new Seeder({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log, observer });
+  try {
+    // Phase 1: enrich first, so the LLM sees the real biz/city/category/hours.
+    const enrich = await seeder.autoEnrich({
+      aliases: [...aliasSet], targets: inlineTargets, offline: !!ctx.cfg.offline, autoEnrich,
+    });
+    const common = {
+      accountsFile: f.accounts,
+      targetsFile: f.targets,
+      inlineTargets,
+      fromLegacy: opts.fromLegacy !== false,
+      accountsOnly: !!f.accountsOnly,
+      onlyTargets: !!opts.onlyTargets,
+      rating: f.rating,
+      limit: opts.limit || f.limit || ctx.cfg.limits.default,
+      all: !!opts.all,
+    };
+    const failedEnrich = enrich.rows.filter(r => !r.complete);
+
+    if (auto && !dryRun) {
+      // Phase 2: real pair selection. Placeholders satisfy the text gate but are
+      // never written to `items`.
+      const plan = seeder.plan({
+        ...common, text: null, textsByAlias: null, dryRun: false,
+        selectOnly: true, placeholderText: AUTO_PLACEHOLDER,
+      });
+      let generated = [];
+      if (plan.selected && plan.selected.length) {
+        // Phase 3: LLM, exactly one review per selected pair, no write tx open.
+        const genPairs = opts.generateForPairs || generateForPairs;
+        generated = await genPairs(ctx, plan.selected, { rating: f.rating, hint: f.hint });
+        // Phase 4: atomic commit (<10ms) with final text + style + timeVisited.
+        const seeded = seeder.commit(plan.selected);
+        plan.items = seeded.added;
+        plan.seeded = seeded;
+        plan.skipped.exists += seeded.skipped;
+        plan.sample = plan.selected.slice(0, 12).map(it => ({
+          id: it.id, account: it.account, target: it.target,
+          rating: it.payload.rating, style: it.payload.style, textChars: it.payload.text.length,
+        }));
+      }
+      delete plan.selected;
+      plan.gen = generated;
+      return { plan, enrich, auto: { auto: true, deferred: false, generated }, failedEnrich };
+    }
+
+    // Non-auto, or a dry-run (0 LLM, 0 writes): plan as before.
+    const plan = seeder.plan({
+      ...common, text: auto ? AUTO_PLACEHOLDER : f.text, textsByAlias: null, dryRun,
+    });
+    plan.gen = auto ? { deferred: true } : null;
+    return { plan, enrich, auto: { auto, deferred: auto && dryRun, generated: [] }, failedEnrich };
+  } finally {
+    if (observer && typeof observer.close === 'function') { try { observer.close(); } catch (e) { /* ignore */ } }
+  }
+}
+
 async function cmdGen(ctx) {
   const f = ctx.args.flags;
   if (!f.alias && !f.name) throw new AppError(CODES.USAGE_ERROR, 'gen requires --alias (or --name)');
@@ -400,75 +582,38 @@ async function cmdGen(ctx) {
 async function cmdSeed(ctx) {
   const f = ctx.args.flags;
   const fromLegacy = f.noLegacy ? false : (f.fromLegacy !== false);
-  const autoEnrich = !f.noAutoEnrich && !f.dryRun && !ctx.cfg.offline;
-  const auto = await resolveTexts(ctx, { alias: f.alias, targetsFile: f.targets, text: f.text, rating: f.rating, limit: f.limit });
-  const seedText = auto.auto
-    ? (f.alias && auto.textsByAlias ? ((auto.textsByAlias.get(String(f.alias)) || {}).text || null) : auto.text)
-    : f.text;
-  const inlineTargets = f.alias ? [inlineTarget(f.alias, seedText, f.rating)] : [];
-  const aliasSet = new Set(inlineTargets.map(t => t.alias));
-  try {
-    for (const q of parseTargetsFile(f.targets, auto.auto ? null : f.text, f.rating)) aliasSet.add(q.alias);
-  } catch (e) { /* parseTargetsFile throws the same config error below */ }
-  let observer = null;
-  if (autoEnrich) {
-    const { Observer } = require('../engines/observer');
-    observer = new Observer({
-      cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log,
-      allowSharedGateway: !!f.allowSharedGateway,
-    });
-  }
-  const seeder = new Seeder({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log, observer });
-  try {
-    const enrich = await seeder.autoEnrich({
-      aliases: [...aliasSet], targets: inlineTargets, offline: !!ctx.cfg.offline,
-      autoEnrich: autoEnrich,
-    });
-    const plan = seeder.plan({
-      accountsFile: f.accounts,
-      targetsFile: f.targets,
-      inlineTargets,
-      fromLegacy,
-      accountsOnly: !!f.accountsOnly,
-      onlyTargets: !!f.targetsOnly,
-      text: auto.auto ? null : f.text,
-      textsByAlias: auto.textsByAlias,
-      rating: f.rating,
-      limit: f.limit || ctx.cfg.limits.default,
-      all: !!f.all,
-      dryRun: !!f.dryRun,
-    });
-    plan.enrich = enrich;
-    plan.gen = auto.auto ? (auto.deferred ? { deferred: true } : auto.generated) : null;
-    const failedEnrich = enrich.rows.filter(r => !r.complete);
-    const ok = plan.items > 0 || plan.dryRun;
-    return {
-      ok,
-      code: CODES.OK,
-      exit: EXIT.OK,
-      summary: {
-        mode: plan.dryRun ? 'dry-run' : 'applied',
-        added: plan.items,
-        skippedExists: plan.skipped.exists,
-        skippedNoText: plan.skipped.noText,
-        skippedNoAccount: plan.skipped.noAccount,
-        notEnriched: plan.skipped.notEnriched,
-        enriched: enrich.enriched,
-        enrichFailed: failedEnrich.length,
-        generated: auto.auto ? (auto.deferred ? 'deferred' : auto.generated.length) : 0,
-        source: plan.source,
-        limitHit: plan.limitHit ? 'yes' : 'no',
-      },
-      data: plan,
-      next: plan.items > 0
-        ? ['node agent/bin/cli.js run --limit 1 --json', 'node agent/bin/cli.js status --json']
-        : (failedEnrich.length
-          ? ['node agent/bin/cli.js observe --enrich --alias ' + failedEnrich[0].alias + ' --json']
-          : ['node agent/bin/cli.js status --json']),
-    };
-  } finally {
-    if (observer) { try { observer.close(); } catch (e) { /* ignore */ } }
-  }
+  const { plan, enrich, auto, failedEnrich } = await planAndMaybeGenerate(ctx, f, {
+    fromLegacy,
+    onlyTargets: !!f.targetsOnly,
+    limit: f.limit || ctx.cfg.limits.default,
+    all: !!f.all,
+  });
+  plan.enrich = enrich;
+  const ok = plan.items > 0 || plan.dryRun;
+  return {
+    ok,
+    code: CODES.OK,
+    exit: EXIT.OK,
+    summary: {
+      mode: plan.dryRun ? 'dry-run' : 'applied',
+      added: plan.items,
+      skippedExists: plan.skipped.exists,
+      skippedNoText: plan.skipped.noText,
+      skippedNoAccount: plan.skipped.noAccount,
+      notEnriched: plan.skipped.notEnriched,
+      enriched: enrich.enriched,
+      enrichFailed: failedEnrich.length,
+      generated: auto.auto ? (auto.deferred ? 'deferred' : auto.generated.length) : 0,
+      source: plan.source,
+      limitHit: plan.limitHit ? 'yes' : 'no',
+    },
+    data: plan,
+    next: plan.items > 0
+      ? ['node agent/bin/cli.js run --limit 1 --json', 'node agent/bin/cli.js status --json']
+      : (failedEnrich.length
+        ? ['node agent/bin/cli.js observe --enrich --alias ' + failedEnrich[0].alias + ' --json']
+        : ['node agent/bin/cli.js status --json']),
+  };
 }
 
 function buildAdapterFactory(ctx) {
@@ -479,50 +624,14 @@ function buildAdapterFactory(ctx) {
 }
 
 async function seedOneShot(ctx, f) {
-  const autoEnrich = !f.noAutoEnrich && !f.dryRun && !ctx.cfg.offline;
-  const auto = await resolveTexts(ctx, { alias: f.alias, targetsFile: f.targets, text: f.text, rating: f.rating, limit: f.limit });
-  const seedText = auto.auto
-    ? (f.alias && auto.textsByAlias ? ((auto.textsByAlias.get(String(f.alias)) || {}).text || null) : auto.text)
-    : f.text;
-  const inlineTargets = f.alias ? [inlineTarget(f.alias, seedText, f.rating)] : [];
-  const aliasSet = new Set(inlineTargets.map(t => t.alias));
-  try {
-    for (const q of parseTargetsFile(f.targets, auto.auto ? null : f.text, f.rating)) aliasSet.add(q.alias);
-  } catch (e) { /* parseTargetsFile throws the same config error below */ }
-  let observer = null;
-  if (autoEnrich) {
-    const { Observer } = require('../engines/observer');
-    observer = new Observer({
-      cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log,
-      allowSharedGateway: !!ctx.args.flags.allowSharedGateway,
-    });
-  }
-  const seeder = new Seeder({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log, observer });
-  try {
-    const enrich = await seeder.autoEnrich({
-      aliases: [...aliasSet], targets: inlineTargets, offline: !!ctx.cfg.offline, autoEnrich,
-    });
-    const plan = seeder.plan({
-      accountsFile: f.accounts,
-      targetsFile: f.targets,
-      inlineTargets,
-      fromLegacy: !f.noLegacy,
-      // An explicit --alias/--targets one-shot must never mix the legacy queue
-      // into the plan: `post` would run a stale, unrelated target.
-      onlyTargets: !!(f.alias || f.targets),
-      text: auto.auto ? null : f.text,
-      textsByAlias: auto.textsByAlias,
-      rating: f.rating,
-      limit: f.limit || ctx.cfg.limits.default,
-      all: !!f.all,
-      dryRun: !!f.dryRun,
-    });
-    plan.enrich = enrich;
-    plan.gen = auto.auto ? (auto.deferred ? { deferred: true } : auto.generated) : null;
-    return { plan, enrich, auto, failedEnrich: enrich.rows.filter(r => !r.complete) };
-  } finally {
-    if (observer) { try { observer.close(); } catch (e) { /* ignore */ } }
-  }
+  // An explicit --alias/--targets one-shot must never mix the legacy queue into
+  // the plan: `post` would run a stale, unrelated target.
+  return planAndMaybeGenerate(ctx, f, {
+    fromLegacy: !f.noLegacy,
+    onlyTargets: !!(f.alias || f.targets),
+    limit: f.limit || ctx.cfg.limits.default,
+    all: !!f.all,
+  });
 }
 
 async function runExecution(ctx, opts = {}) {
@@ -1453,5 +1562,6 @@ module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
   cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
   cmdIdentity, cmdObserve, cmdProfiles, cmdGen, genContext,
+  planAndMaybeGenerate, generateForPairs, firstSix,
   selectResourceCode,
 };

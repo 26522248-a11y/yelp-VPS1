@@ -168,11 +168,92 @@ const ANGLES = [
   'coming back after a long gap',
 ];
 
-const DETAILS = [
-  'the exact wait time', 'the price before tip', 'how the technician shaped or prepped',
-  'clean tools or a fresh liner', 'parking and getting inside', 'how the booking or phone call went',
-  'drying time and aftercare', 'color matching or shade selection',
+const NEGATIVE_ANGLES = [
+  'went in with normal expectations and left disappointed by the basics',
+  'had to ask twice for something that should have been routine',
+  'a first visit that never got past the waiting and the excuses',
+  'tried it once on a busy day and would not go back on that evidence',
 ];
+
+// Detail vocabulary must follow the business category, not a hardcoded nail
+// salon. A pizza place that talks about "fresh liner" or "drying time" is a
+// template fingerprint that Yelp's stylometry picks up at T+30.
+const DETAIL_GROUPS = [
+  {
+    re: /restaurant|food|cafe|coffee|bakery|bar|pizza|sushi|taco|taqueria|deli|diner|kitchen|bistro|grill|noodle|dim sum|brunch/i,
+    details: [
+      'the exact wait for a table', 'what was ordered and how it came out', 'the price before tip',
+      'portion size versus the menu description', 'how loud or cramped the room felt',
+      'parking and the walk to the door', 'how attentive the server was after the food landed',
+    ],
+  },
+  {
+    re: /nail|salon|spa|barber|hair|beauty|lash|brow|wax|massage|skin/i,
+    details: [
+      'the exact wait time', 'the price before tip', 'how the technician shaped or prepped',
+      'clean tools or a fresh liner', 'parking and getting inside', 'how the booking or phone call went',
+      'drying time and aftercare', 'color matching or shade selection',
+    ],
+  },
+  {
+    re: /auto|repair|mechanic|plumb|hvac|electric|roof|clean|handyman|contractor|detail|tire|lube/i,
+    details: [
+      'the written estimate versus the final bill', 'how long the vehicle or unit was in the bay',
+      'whether the problem came back afterwards', 'the part or material they actually used',
+      'how the drop-off and pickup were handled', 'parking while waiting for the work',
+    ],
+  },
+  {
+    re: /dent|medical|clinic|doctor|chiro|therap|health|optom|veterin|urgent care/i,
+    details: [
+      'the wait in the lobby', 'how the intake paperwork was handled', 'whether the provider explained the next step',
+      'the cost after insurance', 'how the follow-up call went', 'parking and finding the suite',
+    ],
+  },
+  {
+    re: /store|shop|retail|market|boutique|gym|fitness|pet|laundry|optical|book/i,
+    details: [
+      'whether the item or size was actually in stock', 'the price compared with the shelf tag',
+      'how long checkout took', 'whether staff checked the back room', 'the return or exchange process',
+      'parking and store layout',
+    ],
+  },
+];
+
+const NEUTRAL_DETAILS = [
+  'the wait before being helped', 'the price quoted versus the final charge',
+  'whether the staff explained what they were doing', 'how the place looked and felt',
+  'parking and getting to the entrance', 'how the follow-up or receipt was handled',
+];
+
+function detailsForCategory(category) {
+  const c = String(category || '');
+  for (const group of DETAIL_GROUPS) if (group.re.test(c)) return group.details.slice();
+  return NEUTRAL_DETAILS.slice();
+}
+
+// The angle must agree with the sampled visit moment. A review that says
+// "busy evening" for a Tuesday-morning visit is internally inconsistent even
+// when the prose is good.
+/** @param {{ timeContext?: string|null, isCrossMetro?: boolean, rating?: number }} [ctx] */
+function anglesForContext({ timeContext, isCrossMetro, rating } = {}) {
+  const t = String(timeContext || '').toLowerCase();
+  const evening = /evening|night/.test(t);
+  const morning = /morning/.test(t);
+  const lunch = /lunch|noon|midday/.test(t);
+  const weekend = /saturday|sunday/.test(t);
+  let list = ANGLES.filter(a => {
+    if (/busy evening/.test(a) && !evening) return false;
+    if (/lunch break/.test(a) && !lunch) return false;
+    if (/weekday morning/.test(a) && (!morning || weekend)) return false;
+    if (isCrossMetro && /place you used for years|coming back after a long gap/.test(a)) return false;
+    return true;
+  });
+  if (Number(rating) <= 2) list = NEGATIVE_ANGLES.slice();
+  return list.length ? list : (Number(rating) <= 2 ? NEGATIVE_ANGLES.slice() : ANGLES.slice());
+}
+
+const DETAILS = DETAIL_GROUPS[1].details;
 
 function clean(s) {
   let t = String(s || '').replace(/\s+/g, ' ').trim();
@@ -306,8 +387,8 @@ function resolveKey(s) {
 
 function buildPrompt({ style, count, name, alias, rating, hint, avoid, rng = Math.random, category, city, timeContext, persona, isCrossMetro }) {
   const st = style && style.name ? style : normStyle('standard', style);
-  const angle = pick(ANGLES, rng);
-  const detail = pick(DETAILS, rng);
+  const angle = pick(anglesForContext({ timeContext, isCrossMetro, rating }), rng);
+  const detail = pick(detailsForCategory(category), rng);
   return [
     `Business: ${name || alias}${alias && name ? ` (${String(alias).replace(/-/g, ' ')})` : ''}.`,
     category ? `Business category: ${category}.` : '',
@@ -466,4 +547,5 @@ function toTargetsLine({ alias, rating, text }) {
 module.exports = {
   DEFAULTS, STYLES, STYLE_NAMES, SYS, generateOne, generateMany, pickStyle, pickBand, styleForSeed,
   validate, buildPrompt, settings, resolveKey, clean, wordCount, similarity, parseReviews, toTargetsLine, sysFor,
+  detailsForCategory, anglesForContext, DETAIL_GROUPS,
 };

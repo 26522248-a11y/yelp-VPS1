@@ -565,6 +565,7 @@ class ExecuteEngine {
         || sampleTimeVisited({
           now: Date.now(), seed: `execute:${item.id}:${item.attempts || 1}`,
           hours: hours || DEFAULT_HOURS, minDays: 1, maxDays: 21,
+          tz: acc.tz || target.tz || undefined,
         }).ts;
       visitTs = visitTsValue;
       const resolveVisit = hoursText => {
@@ -575,6 +576,7 @@ class ExecuteEngine {
         const ts = sampleTimeVisited({
           now: Date.now(), seed: `execute:${item.id}:${item.attempts || 1}`,
           hours: parsed, minDays: 1, maxDays: 21,
+          tz: acc.tz || target.tz || undefined,
         }).ts;
         visitTs = ts;
         visitTsValue = ts;
