@@ -400,6 +400,25 @@ test('auto-gen enriches and selects pairs before the LLM, and commits only after
   try { bridge.close(); } catch (e) { /* ignore */ }
 });
 
+test('avoid set keeps target and account history independently (no 20-row starvation)', () => {
+  const { recentPairTexts } = require('../src/cli/commands');
+  const dir = tmpDir('avoid-split');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const ACCOUNT_TEXT = 'Account history body that must stay in the avoid set for this reviewer.';
+    b.upsertAccount({ email: 'acct@x.com', pass: 'p', state: 'valid' });
+    b.seedItems([{ account: 'acct@x.com', target: 'biz-account', payload: { text: ACCOUNT_TEXT } }]);
+    b.db.prepare("UPDATE items SET updated_at=1 WHERE account='acct@x.com'").run();
+    for (let i = 0; i < 20; i++) {
+      b.seedItems([{ account: `u${i}@x.com`, target: 'biz-crowd', payload: { text: `${TEXT} crowd ${i}` } }]);
+    }
+    b.db.prepare("UPDATE items SET updated_at=? WHERE target='biz-crowd'").run(Date.now());
+    const avoid = recentPairTexts({ bridge: b }, 'biz-crowd', 'acct@x.com');
+    assert.ok(avoid.includes(ACCOUNT_TEXT), 'account history survives a crowded target history');
+    assert.equal(avoid.filter(t => t.includes('crowd')).length, 20);
+  } finally { b.close(); }
+});
+
 test('legacy pickBand still maps onto a style name', () => {
   const band = pickBand({}, () => 0);
   assert.equal(band.band, 'quick');

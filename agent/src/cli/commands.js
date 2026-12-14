@@ -352,14 +352,26 @@ function firstSix(t) {
 }
 
 function recentPairTexts(ctx, alias, email) {
+  // Two independent reads: a target with 20 recent reviews must not crowd the
+  // account's own history out of the avoid set (and vice versa). Dedupe by text.
   const out = [];
+  const seen = new Set();
+  const add = (row) => {
+    try {
+      const p = JSON.parse(row.payload_json);
+      const t = p && p.text ? String(p.text) : '';
+      if (!t || seen.has(t)) return;
+      seen.add(t);
+      out.push(t);
+    } catch (e) { /* ignore malformed payload */ }
+  };
   try {
-    const rows = ctx.bridge.db.prepare(
-      "SELECT payload_json FROM items WHERE (target=? OR account=?) AND payload_json IS NOT NULL ORDER BY updated_at DESC LIMIT 20",
-    ).all(String(alias), String(email || ''));
-    for (const row of rows) {
-      try { const p = JSON.parse(row.payload_json); if (p && p.text) out.push(String(p.text)); } catch (e) { /* ignore */ }
-    }
+    for (const row of ctx.bridge.db.prepare(
+      "SELECT payload_json FROM items WHERE target=? AND payload_json IS NOT NULL ORDER BY updated_at DESC LIMIT 20",
+    ).all(String(alias))) add(row);
+    for (const row of ctx.bridge.db.prepare(
+      "SELECT payload_json FROM items WHERE account=? AND payload_json IS NOT NULL ORDER BY updated_at DESC LIMIT 20",
+    ).all(String(email || ''))) add(row);
   } catch (e) { /* ignore */ }
   return out;
 }
@@ -1562,6 +1574,6 @@ module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
   cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
   cmdIdentity, cmdObserve, cmdProfiles, cmdGen, genContext,
-  planAndMaybeGenerate, generateForPairs, firstSix,
+  planAndMaybeGenerate, generateForPairs, firstSix, recentPairTexts,
   selectResourceCode,
 };
