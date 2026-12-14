@@ -458,15 +458,20 @@ class YelpAdapter {  constructor(opts = {}) {
   // Open the account's persistent profile and decide logged-in vs login-required
   // from /profile. The browser is returned to the caller so a login can happen in
   // the SAME window (no second Chrome).
-  async openProfile({ proxy, tz, locale, profileDir, ip, timeoutMs, readStats }) {
+  async openProfile({ proxy, tz, locale, profileDir, ip, timeoutMs, readStats, email }) {
     let loginFarmMod;
     try { loginFarmMod = require('../browser/loginfarm'); }
     catch (e) {
       throw new AppError(CODES.CONFIG_ERROR, `browser profile unavailable: ${e.message}`);
     }
     if (profileDir) hygiene.cleanStaleProfileLocks(profileDir, { log: this.log });
+    // Serialize the launch with every other worker and keep the window-size seed
+    // a string. Passing the proxy object made windowSizeFor hash "[object
+    // Object]", so every account looked identical to the fingerprint.
+    await launchStagger({ cfg: this.cfg, log: this.log });
     const B = await loginFarmMod.openBrowser({
       proxy, cacheDir: require('path').join(this.cfg.cacheDir, 'farm'), profileDir, assets: true, log: this.log,
+      seed: email || profileDir || (proxy && proxy.key),
     });
     // Hard budget for the status probe itself: never let a slow proxy turn this
     // into a multi-minute hang. The caller wraps browser launch separately.
@@ -486,7 +491,9 @@ class YelpAdapter {  constructor(opts = {}) {
     }
     const rows = [];
     const started = now();
-    await launchStagger({ cfg: this.cfg, log: this.log });
+    // A login that reuses an already-open browser must not stagger: that would
+    // add seconds between the profile probe and the actual submit for no gain.
+    if (!browser) await launchStagger({ cfg: this.cfg, log: this.log });
     const res = await loginFarm({
       accounts: [{ email, pass }],
       browser: browser || null,
@@ -501,6 +508,7 @@ class YelpAdapter {  constructor(opts = {}) {
       profileDir: profileDir || undefined,
       assets: true,
       keepBrowser: !!keepBrowser,
+      seed: email || profileDir || (proxy && proxy.key),
       onRow: row => rows.push(row),
     });
     const row = rows[0] || { state: 'unknowable', body: 'login farm produced no row' };

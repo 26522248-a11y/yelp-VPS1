@@ -232,9 +232,10 @@ class Seeder {
           pass: a.pass,
           // Seeding is job loading, not an unlock: a blocked account keeps its
           // block until an explicit retry-dead/identity action clears it.
-          state: /dead|banned|closed|removed/i.test(state) ? state
-            : /needs_email/i.test(state) ? state
-              : (state === 'new' ? 'new' : 'valid'),
+          // `quarantined` is sticky here: a seed run must never launder a
+          // filtered account back to `valid` (only unquarantine does that).
+          state: /dead|banned|closed|removed|needs_email|quarantined/i.test(state) ? state
+            : (state === 'new' ? 'new' : 'valid'),
           class: a.class !== undefined ? a.class : undefined,
           // DB rows keep their session_json; only a genuinely new session from
           // the legacy source is forwarded (undefined => bridge keeps current).

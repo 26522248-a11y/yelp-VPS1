@@ -129,14 +129,13 @@ async function openBrowser(o = {}) {
     if (typeof o.log === 'function') o.log('browser_launched', launch);
     else if (o.log && typeof o.log.info === 'function') o.log.info('browser_launched', launch);
   } catch (e) { /* logging must never break a launch */ }
-  // Tự chết theo parent: orchestrator bị SIGKILL/Task Manager thì Chrome không được sống mồ côi.
-  const wd = setInterval(() => {
-    try { process.kill(process.ppid, 0); } catch (e) {
-      hygiene.killProcessTree(chrome.pid);
-      process.exit(137);
-    }
-  }, 5000);
-  wd.unref && wd.unref();
+  // The process that owns this Chrome must never leave it orphaned. A signal
+  // or a normal exit kills the tree; the old ppid poll is gone because it could
+  // fire while the parent was merely reparented and it kept a timer alive.
+  const onExit = () => {
+    try { if (chrome && chrome.exitCode === null) hygiene.killProcessTree(chrome.pid); } catch (e) { /* already gone */ }
+  };
+  process.once('exit', onExit);
   // Chrome writes the chosen port to <udd>/DevToolsActivePort (line 1). A stale
   // file from a previous session is deleted by prepareProfileLaunch above.
   const portFile = path.join(udd, 'DevToolsActivePort');
@@ -223,30 +222,41 @@ async function openBrowser(o = {}) {
   if (!first) { try { chrome.kill(); } catch (e) {} try { rl.close(); } catch (e) {} throw new Error('no page target'); }
 
   function close() {
-    clearInterval(wd);
-    // Graceful close: ask Chrome to exit over CDP, then drop the ws and relay.
-    // The caller (hygiene.closeBrowser) waits up to 3s and only then kills the
-    // process tree, so a normal exit is never SIGKILLed at t=0.
+    // Graceful close: ask Chrome to exit over CDP, then WAIT for the real
+    // process to exit before tearing down the websocket and relay. Dropping the
+    // socket at t=1ms discarded cookies that Chrome had not flushed to the
+    // persistent profile yet, forcing a cold login on the next run.
+    try { process.removeListener('exit', onExit); } catch (e) { /* ignore */ }
     try {
       if (ws && ws.readyState === 1) ws.send(JSON.stringify({ id: ++id, method: 'Browser.close' }));
     } catch (e) { /* ws already closed */ }
-    try { ws.close(); } catch (e) {}
-    try { rl.close(); } catch (e) {}
-    // Fallback for callers that never go through hygiene.closeBrowser: give
-    // Chrome a few seconds to exit on its own, then use the single kill path.
-    const t = setTimeout(() => {
-      try { if (pidAlive(chrome.pid)) hygiene.killProcessTree(chrome.pid); } catch (e) { /* gone */ }
-    }, 3000);
-    if (t.unref) t.unref();
-    // Persistent profiles (profileDir) belong to the account: closing the
-    // browser must never delete the user-data-dir. Only throwaway farm profiles
-    // are removed.
-    if (!o.profileDir) {
-      const r = setTimeout(() => {
-        hygiene.cleanupProfileAfterClose(udd, { persistent: false }).catch(() => {});
-      }, 300);
-      if (r.unref) r.unref();
-    }
+    return new Promise(resolve => {
+      let done = false;
+      let timer = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        try { ws.close(); } catch (e) { /* already closed */ }
+        try { rl.close(); } catch (e) { /* already closed */ }
+        // Persistent profiles (profileDir) belong to the account: closing the
+        // browser must never delete the user-data-dir. Only throwaway farm
+        // profiles are removed.
+        if (!o.profileDir) {
+          const r = setTimeout(() => {
+            hygiene.cleanupProfileAfterClose(udd, { persistent: false }).catch(() => {});
+          }, 300);
+          if (r.unref) r.unref();
+        }
+        resolve(undefined);
+      };
+      if (!chrome || chrome.exitCode !== null) { setImmediate(finish); return; }
+      chrome.once('exit', finish);
+      // Never hang the worker if Chrome ignores Browser.close: the caller
+      // (hygiene.closeBrowser) kills the tree after its own 3s grace anyway.
+      timer = setTimeout(finish, 2800);
+      if (timer.unref) timer.unref();
+    });
   }
   return { chrome, ws, send, sendS, ev, on, live, ref, close, first, LP, CP };
 }
@@ -672,7 +682,7 @@ async function loginFarm(o = {}) {
   const log = typeof o.log === 'function' ? o.log : () => {};
   const t0 = Date.now();
   const ownsBrowser = !o.browser;
-  const B = o.browser || await openBrowser({ proxy: o.proxy, cacheDir: o.cacheDir, profileDir: o.profileDir, assets: o.assets !== false });
+  const B = o.browser || await openBrowser({ proxy: o.proxy, cacheDir: o.cacheDir, profileDir: o.profileDir, assets: o.assets !== false, seed: o.seed });
   const rows = [];
   const waiters = [];
   let posted = 0, success = 0, link = 0, bad = 0, tokfail = 0, aborted = null;

@@ -177,6 +177,18 @@ function cmdIdentity(ctx) {
     );
   }
 
+  if (action === 'unquarantine') {
+    if (!f.email) bad('identity --action unquarantine requires --email');
+    const account = ctx.bridge.getAccount(f.email);
+    if (!account) return { ...ok({ found: 0, email: f.email }, { email: f.email, found: false }), ok: false, code: CODES.NO_ACCOUNT };
+    const acc = ctx.bridge.upsertAccount({ email: f.email, state: 'valid', quarantinedAt: null });
+    return ok(
+      { email: f.email, state: acc.state },
+      { account: { email: acc.email, state: acc.state, quarantinedAt: acc.quarantined_at || null } },
+      ['node agent/bin/cli.js identity --action show --email ' + f.email + ' --json'],
+    );
+  }
+
   if (action === 'import') {
     const file = f.email;
     if (!file) bad('identity --action import requires --email <file.csv>');

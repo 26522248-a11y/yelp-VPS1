@@ -44,6 +44,7 @@ class DaemonEngine {
 
   _close() {
     try { if (this.engine) this.engine.abort(); } catch (e) { /* ignore */ }
+    try { if (this.engine) this.engine.close(); } catch (e) { /* ignore */ }
     try { if (this.adapter) this.adapter.close(); } catch (e) { /* ignore */ }
     this.engine = null;
     this.adapter = null;

@@ -58,10 +58,14 @@ function isAgentChrome(proc, roots) {
   const udd = userDataDirOf(proc.cmd);
   if (!udd) return false;
   const base = path.basename(udd);
-  if (!PROFILE_RE.test(base)) return false;
+  const throwaway = PROFILE_RE.test(base);
+  // A persistent account profile is ours only under <data>/profiles/<sha1>.
+  const underProfiles = (roots.profiles || []).some(root => isInside(root, udd));
+  const accountProfile = underProfiles && /^[a-f0-9]{40}$/i.test(base);
+  if (!throwaway && !accountProfile) return false;
   const owned = (roots.own || []).some(root => isInside(root, udd));
   const legacy = (roots.legacy || []).some(root => isInside(root, udd));
-  if (!owned && !legacy) return false;
+  if (throwaway && !owned && !legacy) return false;
   if (!/--proxy-server=http:\/\/127\.0\.0\.1:\d+/i.test(proc.cmd)) return false;
   if (!/--remote-debugging-port=\d+/.test(proc.cmd)) return false;
   return true;
@@ -71,6 +75,7 @@ function killOrphanChromes(opts = {}) {
   const roots = {
     own: (opts.ownRoots || [opts.ownRoot]).filter(Boolean),
     legacy: (opts.legacyRoots || [os.tmpdir()]).filter(Boolean),
+    profiles: (opts.profileRoots || [opts.profileRoot]).filter(Boolean),
   };
   const killed = [];
   const seen = new Set();
@@ -115,7 +120,11 @@ async function acquireFileLock(file, ttlMs) {
   for (;;) {
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.openSync(file, 'wx');
+      // Close the descriptor immediately: Windows NTFS refuses to unlink a file
+      // while any handle (even our own, already-written) is still open, which
+      // left chrome-launch.json.lock behind and stalled the next launch 15s.
+      const fd = fs.openSync(file, 'wx');
+      try { /* lock file is just a marker */ } finally { fs.closeSync(fd); }
       return () => { try { fs.unlinkSync(file); } catch (e) {} };
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
@@ -213,6 +222,6 @@ async function closeBrowserAndProfile(browser, opts = {}) {
 
 module.exports = {
   killOrphanChromes, pruneProfiles, listProcesses, isAgentChrome, userDataDirOf,
-  launchStagger, profileDirOfChild, removeProfileDir, closeBrowserAndProfile,
+  acquireFileLock, launchStagger, profileDirOfChild, removeProfileDir, closeBrowserAndProfile,
   killBrowserTree, isCdpDisconnectError,
 };

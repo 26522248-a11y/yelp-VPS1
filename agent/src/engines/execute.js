@@ -65,6 +65,13 @@ class ExecuteEngine {
     if (h) this._closeBrowser(h).catch(() => {});
   }
 
+  // Release engine-scoped resources (geo verifier timers/sockets). Called by
+  // Runner's finally and by DaemonEngine._close so a recycled engine never
+  // leaves the process alive.
+  close() {
+    try { if (this.exitGeo && typeof this.exitGeo.close === 'function') this.exitGeo.close(); } catch (e) { /* already closed */ }
+  }
+
   _profileDir(acc) {
     if (acc.profile_dir) return acc.profile_dir;
     const dir = path.join(this.cfg.profiles.dir, sha1(acc.email));
@@ -189,6 +196,11 @@ class ExecuteEngine {
     }
     if (/needs_email/i.test(String(acc.state || ''))) {
       throw new AppError(CODES.NEEDS_EMAIL, 'account requires email confirmation');
+    }
+    // A quarantined account is never reopened implicitly: seeding must preserve
+    // the state and only `identity --action unquarantine` clears it.
+    if (/quarantined/i.test(String(acc.state || ''))) {
+      throw new AppError(CODES.ACCOUNT_BANNED, 'account is quarantined');
     }
     if (!acc.pass) throw new AppError(CODES.CONFIG_ERROR, 'account has no password');
     const metro = acc.city ? findMetro(acc.city) : null;
@@ -316,7 +328,7 @@ class ExecuteEngine {
     if (typeof this.adapter.openProfile === 'function') {
       const checkMs = Math.max(5000, Number(this.cfg.timeouts.profileCheckMs || 45000));
       const opening = this.adapter.openProfile({
-        proxy, tz: acc.tz, locale: acc.locale, profileDir, ip: proxy && proxy.key,
+        proxy, tz: acc.tz, locale: acc.locale, profileDir, ip: proxy && proxy.key, email: acc.email,
         timeoutMs: Math.max(5000, checkMs - 20000),
         readStats,
       });
@@ -409,6 +421,14 @@ class ExecuteEngine {
       this.log.warn('account_sheet_sync_failed', { email, err: truncate(e && e.message, 160) });
       return null;
     }
+  }
+
+  _cdpAlive() {
+    const h = this.active;
+    if (!h) return false;
+    // Test doubles do not expose a websocket; a real browser does.
+    if (h.ws === undefined) return true;
+    try { return !!h.ws && h.ws.readyState === 1; } catch (e) { return false; }
   }
 
   async _existingReview(ctx, item, browser = null) {
@@ -706,9 +726,16 @@ class ExecuteEngine {
 
       // A timeout may happen after the submit click. Reconcile before any retry
       // so a landed review becomes DONE/already instead of a second submission.
-      if (this.guard && [CODES.NETWORK_TIMEOUT, CODES.TIMEOUT].includes(info.code) && ctx && (submitStarted || attempts > 1)) {
-        const existing = await this._existingReview(ctx, item, this.active);
-        if (existing) return this._completeAlready(item, existing, 'timeout-reconcile', mutated, visitTs);
+      // If abort already tore the CDP socket down, a read would throw from
+      // inside the catch and turn a clean retry into an execute_crash loop: skip
+      // it and let the normal attempt budget decide.
+      if (this.guard && [CODES.NETWORK_TIMEOUT, CODES.TIMEOUT].includes(info.code) && ctx && (submitStarted || attempts > 1) && this._cdpAlive()) {
+        try {
+          const existing = await this._existingReview(ctx, item, this.active);
+          if (existing) return this._completeAlready(item, existing, 'timeout-reconcile', mutated, visitTs);
+        } catch (e3) {
+          this.log.warn('execute_timeout_reconcile_failed', { id: item.id, err: truncate(e3 && e3.message, 160) });
+        }
       }
 
       let drift = null;

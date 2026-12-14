@@ -998,10 +998,17 @@ function cmdClean(ctx) {
     backup: null,
     optimized: false,
     integrity: null,
+    skippedActiveWorker: false,
   };
-  if (!dryRun) plan.recovered = ctx.bridge.recoverRunning();
-  const lock = readLock(ctx.cfg.lockFile);
-  if (!dryRun && lock && isStale(lock) && ctx.lock && !ctx.lock.held) {
+  // A live worker owns the profile/cache tree and the RUNNING rows. Recovery at
+  // this moment would turn its in-flight item back into PENDING and orphan-kill
+  // would terminate the Chrome it is driving.
+  const curLock = readLock(ctx.cfg.lockFile);
+  const workerLive = !!(curLock && !isStale(curLock));
+  if (!dryRun && !workerLive) plan.recovered = ctx.bridge.recoverRunning();
+  else if (!dryRun && workerLive) plan.skippedActiveWorker = true;
+  const lock = curLock;
+  if (!dryRun && !workerLive && lock && isStale(lock) && ctx.lock && !ctx.lock.held) {
     try { fs.unlinkSync(ctx.cfg.lockFile); plan.staleLock = true; } catch (e) {}
   }
   // JSONL retention is a file-level policy (log.retainDays, applied by
@@ -1023,12 +1030,13 @@ function cmdClean(ctx) {
       auto ? Math.min(keep, 20) : keep,
       auto ? ctx.cfg.retention.snapshotsDays * 86400e3 : 0,
     );
-    plan.cache = pruneCache(path.join(ctx.cfg.cacheDir, 'farm'), ctx.cfg.retention.chromeCacheHours);
-    if (auto) {
+    if (!workerLive) plan.cache = pruneCache(path.join(ctx.cfg.cacheDir, 'farm'), ctx.cfg.retention.chromeCacheHours);
+    if (auto && !workerLive) {
       // Reap only Chrome processes whose --user-data-dir is ours (agent tmp),
       // then drop stale profiles. Personal Chrome never matches.
       const killed = killOrphanChromes({
         ownRoots: [ctx.cfg.tmpDir],
+        profileRoots: [ctx.cfg.profiles.dir],
         legacyRoots: [],
         log: ctx.log,
       });
@@ -1119,6 +1127,7 @@ function cmdClean(ctx) {
       dbBefore: formatBytes(before),
       dbAfter: formatBytes(after),
       vacuum: plan.vacuum ? 'yes' : plan.vacuumState,
+      skippedActiveWorker: plan.skippedActiveWorker ? 'yes' : 'no',
     },
     data: { ...plan, before, after },
     next: ['node agent/bin/cli.js status --json'],

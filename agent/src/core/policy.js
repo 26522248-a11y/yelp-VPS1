@@ -14,7 +14,7 @@ const { findMetro } = require('./geo');
 const { now } = require('./util');
 
 const MIN_TEXT = 20;
-const BLOCKED_STATE = /dead|banned|closed|removed|sai pass|needs_email/i;
+const BLOCKED_STATE = /dead|banned|closed|removed|sai pass|needs_email|quarantined/i;
 
 function hashUnit(str) {
   let h = 2166136261 >>> 0;

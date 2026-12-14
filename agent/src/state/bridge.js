@@ -616,12 +616,13 @@ class Bridge {
   }
 
   accountCounts() {
-    const out = { total: 0, valid: 0, withSession: 0, dead: 0, new: 0 };
+    const out = { total: 0, valid: 0, withSession: 0, dead: 0, new: 0, quarantined: 0 };
     for (const r of this.db.prepare("SELECT state, COUNT(*) n, SUM(CASE WHEN session_json IS NOT NULL AND session_json <> 'null' THEN 1 ELSE 0 END) s FROM accounts GROUP BY state").all()) {
       out.total += Number(r.n);
       if (['valid', 'new', 'unconfirmed', ''].includes(String(r.state || ''))) out.valid += Number(r.n);
       if (['dead', 'banned', 'closed', 'removed'].includes(String(r.state || ''))) out.dead += Number(r.n);
       if (String(r.state || '') === 'new') out.new += Number(r.n);
+      if (/quarantined/i.test(String(r.state || ''))) out.quarantined += Number(r.n);
       out.withSession += Number(r.s || 0);
     }
     return out;

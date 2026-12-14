@@ -222,7 +222,7 @@ const COMMANDS = {
   identity: {
     summary: 'identity ledger: trust tier, home geo, ATO signals',
     flags: {
-      action: { type: 'string', choices: ['summary', 'list', 'show', 'pin', 'import'] },
+      action: { type: 'string', choices: ['summary', 'list', 'show', 'pin', 'import', 'unquarantine'] },
       email: { type: 'string' },
       city: { type: 'string' },
       ip: { type: 'string' },

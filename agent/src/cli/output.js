@@ -13,7 +13,10 @@ let pending = Promise.resolve();
 
 function writeStdoutAsync(text) {
   return new Promise((/** @type {(v?: any) => void} */ resolve) => {
-    const done = () => resolve();
+    // write(cb) and the drain event can both fire; resolving twice is harmless
+    // for a Promise but it hides which signal actually completed the write.
+    let settled = false;
+    const done = () => { if (settled) return; settled = true; resolve(); };
     const out = process.stdout;
     if (!out || out.destroyed || typeof out.write !== 'function') {
       try { fs.writeSync(1, Buffer.from(text, 'utf8')); } catch (e) { /* nothing left to try */ }

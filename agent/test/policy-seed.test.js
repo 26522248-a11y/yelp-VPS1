@@ -415,7 +415,97 @@ test('Seeder.autoEnrich batches every missing alias into one enrichMany call (P1
   } finally { bridge.close(); }
 });
 
-// ---------- P1 regression: Runner honours action.ratePerSec by default ----------
+// ---------- v12 Commit 1: quarantine lock, clean guard, launch lock ----------
+
+test('quarantined is sticky through seed, blocked at preflight/execute, and only unquarantine clears it', () => {
+  const { Seeder, inlineTarget } = require('../src/state/seed');
+  const policy = require('../src/core/policy');
+  const dir = tmpDir('quarantine-lock');
+  const cfg = loadConfig({ dataDir: dir });
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertAccount({ email: 'q@example.com', pass: 'p', state: 'quarantined', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '127.0.0.1:9000', quarantinedAt: Date.now() });
+    bridge.upsertTarget({ alias: 'biz-q', biz: 'BIZQ', name: 'Q', city: 'Norfolk', hoursJson: HOURS, reviewCount: 10 });
+    const counts = bridge.accountCounts();
+    assert.equal(counts.quarantined, 1);
+    assert.equal(counts.valid, 0);
+
+    const accounts = path.join(dir, 'accounts.txt');
+    fs.writeFileSync(accounts, 'q@example.com:p\n');
+    new Seeder({ cfg, bridge, log: { info() {}, warn() {}, debug() {} } }).plan({
+      accountsFile: accounts, fromLegacy: false, onlyTargets: true,
+      inlineTargets: [inlineTarget('biz-q', TEXT)], limit: 1,
+    });
+    assert.equal(bridge.getAccount('q@example.com').state, 'quarantined', 'seed must never launder quarantined -> valid');
+
+    const pf = policy.preflight({ cfg, account: bridge.getAccount('q@example.com'), target: bridge.getTarget('biz-q'), alias: 'biz-q', text: TEXT, bridge });
+    assert.ok(pf.blockers.some(b => b.code === 'ACCOUNT_BLOCKED'));
+    const engine = new ExecuteEngine({ cfg, bridge, adapter: { close() {} }, proxies: null, forensics: null, log: { debug() {}, info() {}, warn() {}, error() {} }, offline: true });
+    assert.throws(() => engine._loadAccount({ account: 'q@example.com' }), e => e.code === 'ACCOUNT_BANNED' && /quarantined/i.test(e.message));
+  } finally { bridge.close(); }
+
+  const res = runCli(['identity', '--action', 'unquarantine', '--email', 'q@example.com', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const check = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const acc = check.getAccount('q@example.com');
+    assert.equal(acc.state, 'valid');
+    assert.equal(acc.quarantined_at, null);
+  } finally { check.close(); }
+});
+
+test('clean --auto skips recovery and cache pruning while another worker holds the lock', () => {
+  const dir = tmpDir('clean-live-lock');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    b.upsertAccount({ email: 'c@example.com', pass: 'p', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '127.0.0.1:9000' });
+    b.seedItems([{ account: 'c@example.com', target: 'biz-c', payload: { alias: 'biz-c', rating: 5, text: TEXT } }]);
+    const id = b.db.prepare('SELECT id FROM items').get().id;
+    b.claim({ id });
+    b.db.prepare("UPDATE items SET state='RUNNING' WHERE id=?").run(id);
+  } finally { b.close(); }
+  const cfg = loadConfig({ dataDir: dir });
+  const lock = new RunLock(cfg.lockFile, { cmd: 'daemon', owner: 'pid:test', ttlMs: 60000 }).acquire();
+  try {
+    const res = runCli(['clean', '--auto', '--data', dir, '--json']);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.equal(res.json.summary.skippedActiveWorker, 'yes');
+    const check = new Bridge(path.join(dir, 'bridge.db'), {});
+    try {
+      const row = check.db.prepare("SELECT state FROM items WHERE target='biz-c'").get();
+      assert.equal(row.state, 'RUNNING', 'a live worker\'s row must not be recovered mid-flight');
+    } finally { check.close(); }
+  } finally { lock.release(); }
+});
+
+test('acquireFileLock closes its descriptor so release can unlink on Windows', async () => {
+  const { acquireFileLock } = require('../src/ops/chrome');
+  const dir = tmpDir('launch-lock');
+  const file = path.join(dir, 'chrome-launch.json.lock');
+  const release = await acquireFileLock(file, 60000);
+  assert.equal(fs.existsSync(file), true);
+  release();
+  assert.equal(fs.existsSync(file), false, 'lock file must be deletable after release');
+});
+
+test('isAgentChrome recognises a persistent profiles/<sha1> orphan with CDP + relay flags', () => {
+  const profiles = path.join('C:', 'data', 'profiles');
+  const udd = path.join(profiles, 'a'.repeat(40));
+  const cmd = `chrome.exe --user-data-dir=${udd} --proxy-server=http://127.0.0.1:5555 --remote-debugging-port=9222`;
+  assert.equal(isAgentChrome({ pid: 1, cmd }, { profiles: [profiles] }), true);
+  assert.equal(isAgentChrome({ pid: 1, cmd: `chrome.exe --user-data-dir=${udd}` }, { profiles: [profiles] }), false);
+});
+
+test('closeBrowser waits for the graceful close promise before reporting closed', async () => {
+  const { closeBrowser } = require('../src/ops/hygiene');
+  let settled = false;
+  const handle = { close: () => new Promise(r => setTimeout(() => { settled = true; r(); }, 30)) };
+  const out = await closeBrowser(handle, {});
+  assert.equal(settled, true);
+  assert.equal(out.closed, true);
+  assert.equal(out.killed, false);
+});
+
 
 
 test('seed refuses un-enriched targets and unpinned accounts', () => {

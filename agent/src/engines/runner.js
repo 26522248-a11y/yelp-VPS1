@@ -39,6 +39,7 @@ class Runner {
     this.timedOut = false;
     this.infraStreak = 0;
     this._signalHandler = null;
+    this._abortHandler = null;
     this.guard = undefined;
     this.counters = this._blankCounters();
   }
@@ -99,13 +100,25 @@ class Runner {
     };
     process.once('SIGINT', this._signalHandler);
     process.once('SIGTERM', this._signalHandler);
+    // Windows Ctrl+Break arrives as SIGBREAK, not SIGINT.
+    try { process.once('SIGBREAK', this._signalHandler); } catch (e) { /* unsupported */ }
+    if (this.signal && typeof this.signal.addEventListener === 'function') {
+      this._abortHandler = () => { try { if (this.engine) this.engine.abort(); } catch (e) { /* ignore */ } };
+      try { this.signal.addEventListener('abort', this._abortHandler); } catch (e) { /* not an AbortSignal */ }
+    }
   }
 
   _removeSignals() {
-    if (!this._signalHandler) return;
-    try { process.removeListener('SIGINT', this._signalHandler); } catch (e) { /* ignore */ }
-    try { process.removeListener('SIGTERM', this._signalHandler); } catch (e) { /* ignore */ }
-    this._signalHandler = null;
+    if (this._signalHandler) {
+      try { process.removeListener('SIGINT', this._signalHandler); } catch (e) { /* ignore */ }
+      try { process.removeListener('SIGTERM', this._signalHandler); } catch (e) { /* ignore */ }
+      try { process.removeListener('SIGBREAK', this._signalHandler); } catch (e) { /* ignore */ }
+      this._signalHandler = null;
+    }
+    if (this._abortHandler && this.signal && typeof this.signal.removeEventListener === 'function') {
+      try { this.signal.removeEventListener('abort', this._abortHandler); } catch (e) { /* ignore */ }
+    }
+    this._abortHandler = null;
   }
 
   async run(opts = {}) {
@@ -149,7 +162,7 @@ class Runner {
         this.lock = new RunLock(this.cfg.lockFile, {
           cmd: opts.cmd || 'run',
           owner: `pid:${process.pid}`,
-          ttlMs: Math.max(60000, budgetMs + 120000),
+          ttlMs: 5 * 60 * 1000,
           force: !!opts.forceLock,
           allowConcurrent: !!opts.allowConcurrent,
         }).acquire();
@@ -196,6 +209,7 @@ class Runner {
         if (processed >= limit && stopped === 'no_work') stopped = 'budget';
       } finally {
         this.engine = null;
+        try { engine.close(); } catch (e) { /* exitGeo best effort */ }
         try { adapter.close(); } catch (e) { /* ignore */ }
       }
 

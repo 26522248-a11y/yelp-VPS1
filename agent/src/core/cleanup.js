@@ -64,10 +64,11 @@ class Cleanup {
 
   // Last-resort exit: dispose everything, flush stdout, then exit. Used for
   // hard command timeouts where an in-flight login farm may still be running.
-  forceExit(code) {
+  async forceExit(code) {
     this.dispose();
-    try { process.stdout.write(''); } catch (e) {}
-    setTimeout(() => process.exit(Number(code) || 0), 20);
+    const { flushStdout } = require('../cli/output');
+    try { await flushStdout(1000); } catch (e) { /* nothing left */ }
+    process.exit(Number(code) || 0);
   }
 }
 

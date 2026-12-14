@@ -142,9 +142,12 @@ class AgentDaemon {
     if (this.stopping || !this.lock) return true;
     try {
       const cur = readLock(this.cfg.lockFile);
-      if (!cur || cur.owner !== this.lock.owner) {
+      const sameInstance = !!(cur && (cur.instanceToken
+        ? cur.instanceToken === this.lock.instanceToken
+        : cur.owner === this.lock.owner));
+      if (!sameInstance) {
         this.lock = new RunLock(this.cfg.lockFile, {
-          cmd: 'daemon', owner: this.lock.owner, ttlMs: 86400000, force: false,
+          cmd: 'daemon', owner: this.lock.owner, ttlMs: 5 * 60 * 1000, force: false,
         }).acquire();
         this.log.warn('daemon_lock_reacquired', { owner: this.lock.owner });
       } else {
