@@ -188,33 +188,55 @@ class YelpAdapter {  constructor(opts = {}) {
   }
 
   async verify(alias, encids, ctx) {
-    const r = await this._gql(ctx, 'NotRecommendedReviewsPageData', this._docVerify(), {
-      businessEncidOrAlias: alias, nrrFirst: 100, nrrAfter: null, removedFirst: 100, removedAfter: null,
-    }, 'query', this.cfg.timeouts.precheckMs);
-    const node = r.json && r.json[0] && r.json[0].data && r.json[0].data.businessByEncidOrAlias;
-    if (!node) {
-      throw new DriftError(`verify: no business node for ${alias}`, {
-        stage: 'action', status: r.res.status, body: r.res.text,
-        missing: ['0.data.businessByEncidOrAlias', 'notRecommendedReviews.edges', 'adminRemovedReviews.edges'],
-      });
-    }
-    if (!node.notRecommendedReviews && !node.adminRemovedReviews) {
-      throw new DriftError(`verify: review buckets missing for ${alias}`, {
-        stage: 'action', status: r.res.status, body: r.res.text,
-        missing: ['notRecommendedReviews', 'adminRemovedReviews', 'recommendedReviews'],
-      });
-    }
+    // A filtered review can sit beyond the first 100 not-recommended edges on a
+    // busy page. Four pages is the documented cap; if the connection still has
+    // more, the caller must report `paged_out`, never a false `not_found`.
+    const docId = (ctx && ctx.docVerify) || this._docVerify();
     const info = new Map();
-    for (const [state, edges] of [
-      ['filtered', (node.notRecommendedReviews && node.notRecommendedReviews.edges) || []],
-      ['removed', (node.adminRemovedReviews && node.adminRemovedReviews.edges) || []],
-    ]) {
-      for (const e of edges) {
-        const n = (e && e.node) || {};
-        if (n.encid) info.set(n.encid, { encid: n.encid, state });
+    let after = null;
+    let pages = 0;
+    let filteredTruncated = false;
+    let lastHasNext = false;
+    for (let page = 0; page < 4; page++) {
+      const r = await this._gql(ctx, 'NotRecommendedReviewsPageData', docId, {
+        businessEncidOrAlias: alias, nrrFirst: 100, nrrAfter: after, removedFirst: 100, removedAfter: null,
+      }, 'query', this.cfg.timeouts.precheckMs);
+      const node = r.json && r.json[0] && r.json[0].data && r.json[0].data.businessByEncidOrAlias;
+      if (!node) {
+        throw new DriftError(`verify: no business node for ${alias}`, {
+          stage: 'action', status: r.res.status, body: r.res.text,
+          missing: ['0.data.businessByEncidOrAlias', 'notRecommendedReviews.edges', 'adminRemovedReviews.edges'],
+        });
       }
+      if (!node.notRecommendedReviews && !node.adminRemovedReviews) {
+        throw new DriftError(`verify: review buckets missing for ${alias}`, {
+          stage: 'action', status: r.res.status, body: r.res.text,
+          missing: ['notRecommendedReviews', 'adminRemovedReviews', 'recommendedReviews'],
+        });
+      }
+      for (const [state, edges] of [
+        ['filtered', (node.notRecommendedReviews && node.notRecommendedReviews.edges) || []],
+        ['removed', page === 0 ? ((node.adminRemovedReviews && node.adminRemovedReviews.edges) || []) : []],
+      ]) {
+        for (const e of edges) {
+          const n = (e && e.node) || {};
+          if (n.encid) info.set(n.encid, { encid: n.encid, state });
+        }
+      }
+      pages = page + 1;
+      const conn = node.notRecommendedReviews;
+      lastHasNext = !!(conn && conn.pageInfo && conn.pageInfo.hasNextPage);
+      const wanted = Array.isArray(encids) ? encids : [];
+      if (wanted.length && wanted.every(e => info.has(e))) break;
+      if (!conn || !conn.pageInfo || !conn.pageInfo.hasNextPage || !conn.pageInfo.endCursor) break;
+      after = conn.pageInfo.endCursor;
+      if (page === 3 && lastHasNext) filteredTruncated = true;
     }
-    return (encids || []).map(encid => info.get(encid) || { encid, state: 'recommended' });
+    const out = /** @type {any[] & { filteredTruncated?: boolean }} */ ((encids || []).map(encid => info.get(encid) || { encid, state: 'recommended' }));
+    // Array property keeps the old return shape while carrying the truncation
+    // signal to Observer.verifyEncids.
+    out.filteredTruncated = filteredTruncated;
+    return out;
   }
 
   _createInput(job) {

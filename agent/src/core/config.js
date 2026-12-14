@@ -259,7 +259,7 @@ const SCHEMA = {
   adapters: {
     yelpHost: D.str, protocol: D.str, fingerprint: D.str, actionTransport: D.str,
     maxBodyBytes: D.num, reviewOrigin: D.str,
-    docIds: { verify: D.strNull },
+    docIds: { verify: D.strNull, feed: D.strNull },
   },
   socksnode: { baseUrl: D.str, cooldownSec: D.num },
   daemon: { host: D.str, port: D.num, minFreeGb: D.num },

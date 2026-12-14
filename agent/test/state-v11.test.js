@@ -14,7 +14,7 @@ const { Seeder } = require('../src/state/seed');
 test('fresh bridge is schema v11 with a permanent review_history table', () => {
   const b = new Bridge(':memory:', {});
   try {
-    assert.equal(b.schemaVersion(), 11);
+    assert.equal(b.schemaVersion(), 12);
     const tables = b.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name);
     assert.ok(tables.includes('review_history'));
     const cols = b.db.prepare('PRAGMA table_info(review_history)').all().map(r => r.name);
@@ -149,7 +149,7 @@ test('daemon observer timer is mutexed and skips paused/stopping states', async 
   // no throw is the assertion: a disabled/missing pool must never crash the daemon
 });
 
-test('migrate v9 -> v11 creates exactly one backup and backfills 3 history rows', () => {
+test('migrate v9 -> v12 creates exactly one backup and backfills 3 history rows', () => {
   const dir = tmpDir('migrate-v11');
   const file = path.join(dir, 'bridge.db');
   const raw = new DatabaseSync(file);
@@ -184,7 +184,7 @@ test('migrate v9 -> v11 creates exactly one backup and backfills 3 history rows'
 
   const b = new Bridge(file, {});
   try {
-    assert.equal(b.schemaVersion(), 11);
+    assert.equal(b.schemaVersion(), 12);
     assert.equal(Number(b.db.prepare('SELECT COUNT(*) n FROM review_history').get().n), 3);
     const verdicts = b.db.prepare('SELECT account,verdict FROM review_history ORDER BY account').all();
     assert.deepEqual(verdicts.map(r => r.verdict), ['created', 'already', 'created']);

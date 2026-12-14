@@ -159,7 +159,7 @@ test('migrateV4 adds profile columns, backs up, and keeps v8 data', () => {
 
   const b2 = new Bridge(file, {});
   try {
-    assert.equal(b2.schemaVersion(), 11);
+    assert.equal(b2.schemaVersion(), 12);
     const cols = b2.db.prepare('PRAGMA table_info(accounts)').all().map(c => c.name);
     for (const c of ['profile_json', 'home_address', 'profile_synced_at']) assert.ok(cols.includes(c), c);
     const acc = b2.getAccount('p@example.com');

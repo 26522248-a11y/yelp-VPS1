@@ -47,7 +47,7 @@ const TRANSITIONS = {
 
 // Schema version this build writes. Migrations are orchestrated by _migrate()
 // so a bridge upgrade takes exactly ONE backup, whatever the gap.
-const TARGET_VERSION = 11;
+const TARGET_VERSION = 12;
 
 const JSON_COLS = ['payload_json', 'result_json', 'drift_json'];
 const PATCH_COLS = new Set([
@@ -97,7 +97,7 @@ class Bridge {
       // written to disk: the database itself is ephemeral.
       if (isMemory) {
         this.init();
-        this.db.exec('PRAGMA user_version=11');
+        this.db.exec(`PRAGMA user_version=${TARGET_VERSION}`);
       }
       return;
     }
@@ -338,6 +338,7 @@ class Bridge {
     this.migrateV4();
     this.migrateV5();
     this.migrateV6();
+    this.migrateV7();
   }
 
   // v6: permanent review history + persona/quarantine/category columns.
@@ -392,27 +393,48 @@ class Bridge {
     this.db.exec('PRAGMA user_version=11');
   }
 
+  // v7 (schema v12): non-PII attribution dimensions for T+30 survival. Stored
+  // on the permanent history row so `observe --report` can answer "cold login
+  // vs reused session" or "geoRank=2" without keeping any account identity in
+  // the cohort tables.
+  migrateV7() {
+    if (this.schemaVersion() >= 12) return;
+    this._addColumn('review_history', 'style', 'TEXT');
+    this._addColumn('review_history', 'account_tier', 'INTEGER');
+    this._addColumn('review_history', 'geo_rank', 'INTEGER');
+    this._addColumn('review_history', 'auth_mode', 'TEXT');
+    this.db.exec('PRAGMA user_version=12');
+  }
+
   // Write (or refresh) the permanent history row for a completed pair.
   /**
-   * @param {{ account?: string, target?: string, biz?: string|null, encid?: string|null, rating?: number|null, text?: string|null, verdict?: string, postedAt?: number }} [row]
+   * @param {{ account?: string, target?: string, biz?: string|null, encid?: string|null, rating?: number|null, text?: string|null, verdict?: string, postedAt?: number, style?: string|null, accountTier?: number|null, geoRank?: number|null, authMode?: string|null }} [row]
    */
-  recordReview({ account, target, biz, encid, rating, text, verdict, postedAt } = {}) {
+  recordReview({ account, target, biz, encid, rating, text, verdict, postedAt, style, accountTier, geoRank, authMode } = {}) {
     if (!account || !target) return false;
     const at = Number(postedAt) || now();
     try {
       this.db.prepare(`INSERT INTO review_history
-        (account,target,biz,encid,rating,text_hash,verdict,posted_at)
-        VALUES (?,?,?,?,?,?,?,?)
+        (account,target,biz,encid,rating,text_hash,verdict,posted_at,style,account_tier,geo_rank,auth_mode)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(account,target) DO UPDATE SET
           biz=COALESCE(excluded.biz, review_history.biz),
           encid=COALESCE(excluded.encid, review_history.encid),
           rating=COALESCE(excluded.rating, review_history.rating),
           text_hash=COALESCE(excluded.text_hash, review_history.text_hash),
           verdict=CASE WHEN review_history.verdict='created' THEN 'created' ELSE excluded.verdict END,
-          posted_at=MAX(review_history.posted_at, excluded.posted_at)`)
+          posted_at=MAX(review_history.posted_at, excluded.posted_at),
+          style=COALESCE(excluded.style, review_history.style),
+          account_tier=COALESCE(excluded.account_tier, review_history.account_tier),
+          geo_rank=COALESCE(excluded.geo_rank, review_history.geo_rank),
+          auth_mode=COALESCE(excluded.auth_mode, review_history.auth_mode)`)
         .run(String(account), String(target), biz || null, encid || null,
           Number(rating) || null, text ? cryptoHash(text) : null,
-          verdict === 'already' ? 'already' : 'created', at);
+          verdict === 'already' ? 'already' : 'created', at,
+          style == null ? null : String(style).slice(0, 20),
+          Number.isFinite(Number(accountTier)) ? Number(accountTier) : null,
+          Number.isFinite(Number(geoRank)) ? Number(geoRank) : null,
+          authMode == null ? null : String(authMode).slice(0, 20));
       return true;
     } catch (e) { return false; }
   }
@@ -810,6 +832,20 @@ class Bridge {
         );
         if (r.changes) added++;
         else skipped++;
+        // Import history is permanent too: an archived item must leave its
+        // review_history row (and its T+30 dimensions) behind.
+        const payload = it.payload || {};
+        const result = it.result || {};
+        this.recordReview({
+          account: it.account, target: it.target, biz: payload.biz || null,
+          encid: result.encid || null, rating: payload.rating,
+          text: payload.text, verdict: result.verdict || 'created',
+          postedAt: Number(it.updatedAt) || t,
+          style: result.style || payload.style || 'manual',
+          accountTier: result.accountTier != null ? result.accountTier : payload.accountTier,
+          geoRank: result.geoRank,
+          authMode: result.authMode,
+        });
       }
     });
     this.event(null, 'import', 'IMPORT_DONE', null, { added, skipped });
@@ -832,6 +868,10 @@ class Bridge {
         account: cur.account, target: cur.target, biz: (cur.payload || {}).biz || null,
         encid: opts.result && opts.result.encid, rating: (cur.payload || {}).rating,
         text: (cur.payload || {}).text, verdict: (opts.result && opts.result.verdict) || 'created', postedAt: now(),
+        style: (opts.result && opts.result.style) || (cur.payload || {}).style || 'manual',
+        accountTier: (opts.result && opts.result.accountTier != null) ? opts.result.accountTier : (cur.payload || {}).accountTier,
+        geoRank: opts.result && opts.result.geoRank,
+        authMode: opts.result && opts.result.authMode,
       });
       this.event(id, 'import', 'IMPORT_UPGRADE', null, { from: cur.state, encid: opts.result && opts.result.encid });
       return { changed: true };
@@ -932,6 +972,10 @@ class Bridge {
           account: cur.account, target: cur.target, biz: payload.biz || null,
           encid: result && result.encid, rating: payload.rating, text: payload.text,
           verdict: result && result.verdict, postedAt: now(),
+          style: (result && result.style) || payload.style || 'manual',
+          accountTier: result && result.accountTier != null ? result.accountTier : payload.accountTier,
+          geoRank: result && result.geoRank,
+          authMode: result && result.authMode,
         });
       }
       return r;
@@ -1512,6 +1556,44 @@ class Bridge {
     const overallSurvivalPct = resolvedReviews.length
       ? Math.round((survivedReviews / resolvedReviews.length) * 1000) / 10
       : null;
+    // T+30 attribution: join each checked cohort back to its permanent history
+    // row by encid. Unknown dimensions are their own bucket, never dropped.
+    const historyByEncid = new Map();
+    try {
+      for (const h of this.db.prepare('SELECT encid,style,account_tier,geo_rank,auth_mode FROM review_history WHERE encid IS NOT NULL').all()) {
+        historyByEncid.set(String(h.encid), h);
+      }
+    } catch (e) { /* pre-v12 */ }
+    const dims = { authMode: new Map(), geoRank: new Map(), accountTier: new Map(), style: new Map() };
+    const addDim = (name, key, bucket) => {
+      const k = key == null || key === '' ? 'unknown' : String(key);
+      const group = dims[name];
+      if (!group.has(k)) group.set(k, { key: k, checked: 0, recommended: 0, resolved: 0 });
+      const g = group.get(k);
+      g.checked++;
+      if (known.has(bucket)) {
+        g.resolved++;
+        if (bucket === 'recommended') g.recommended++;
+      }
+    };
+    for (const row of rows) {
+      if (row.checked_at == null) continue;
+      const bucket = String(row.bucket || 'unknown');
+      const h = historyByEncid.get(String(row.review_encid)) || {};
+      addDim('authMode', h.auth_mode, bucket);
+      addDim('geoRank', h.geo_rank, bucket);
+      addDim('accountTier', h.account_tier, bucket);
+      addDim('style', h.style, bucket);
+    }
+    const byDimension = {};
+    for (const [name, group] of Object.entries(dims)) {
+      byDimension[name] = [...group.values()]
+        .map(g => ({
+          key: g.key, checked: g.checked, recommended: g.recommended,
+          survivalPct: g.resolved ? Math.round((g.recommended / g.resolved) * 1000) / 10 : null,
+        }))
+        .sort((a, b) => String(a.key).localeCompare(String(b.key)));
+    }
     const alerts = [];
     if (due > 0) alerts.push(`due_checks:${due}`);
     if (unknown > 0) alerts.push(`unknown_buckets:${unknown}`);
@@ -1532,6 +1614,7 @@ class Bridge {
       resolvedReviews: resolvedReviews.length,
       byCohort: cohorts,
       byConfigTag: tags,
+      byDimension,
       reviews: list.slice(0, limit),
       alerts,
     };

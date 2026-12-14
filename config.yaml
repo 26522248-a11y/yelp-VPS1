@@ -131,6 +131,9 @@ agent:
     actionTransport: browser        # browser is the only supported mutation transport
     maxBodyBytes: 4194304
     reviewOrigin: biz-details-war-button
+    docIds:
+      verify: null                  # hot override: kv yelp:doc_verify > this > env
+      feed: null                    # hot override: kv yelp:doc_review_feed > this > env
 
   socksnode:
     baseUrl: https://socksnode.com/api/v1

@@ -194,6 +194,8 @@ class Observer {
       cookies: [],
       tz: '',
       ip: '',
+      docVerify: this._docVerify(),
+      docFeed: this._docFeed(),
       absorb() {},
       proxy() { return px || null; },
     };
@@ -311,7 +313,7 @@ class Observer {
     const biz = basic && basic.biz;
     if (!biz) return null;
     const r = await this.adapter._gql(
-      ctx, 'GetBusinessReviewFeed', DOC_REVIEW_FEED,
+      ctx, 'GetBusinessReviewFeed', this._docFeed(),
       this._feedVariables(biz, null, 'DATE_DESC'), 'query', this.cfg.timeouts.resolveMs,
     );
     const node = r.json && r.json[0] && r.json[0].data && r.json[0].data.business;
@@ -364,15 +366,24 @@ class Observer {
   }
 
   _docVerify() {
+    let hot = null;
+    try { hot = this.bridge && typeof this.bridge.kvGet === 'function' ? this.bridge.kvGet('yelp:doc_verify') : null; } catch (e) { hot = null; }
     const fromCfg = this.cfg && this.cfg.adapters && this.cfg.adapters.docIds && this.cfg.adapters.docIds.verify;
-    return String(fromCfg || process.env.AGENT_DOC_VERIFY || DOC_VERIFY);
+    return String(hot || fromCfg || process.env.AGENT_DOC_VERIFY || DOC_VERIFY);
+  }
+
+  _docFeed() {
+    let hot = null;
+    try { hot = this.bridge && typeof this.bridge.kvGet === 'function' ? this.bridge.kvGet('yelp:doc_review_feed') : null; } catch (e) { hot = null; }
+    const fromCfg = this.cfg && this.cfg.adapters && this.cfg.adapters.docIds && this.cfg.adapters.docIds.feed;
+    return String(hot || fromCfg || process.env.AGENT_DOC_REVIEW_FEED || DOC_REVIEW_FEED);
   }
 
   _feedOp(biz) {
     return {
       operationName: 'GetBusinessReviewFeed',
       variables: { ...this._feedVariables(biz, null, 'DATE_DESC'), reviewsPerPage: 1 },
-      extensions: { operationType: 'query', documentId: DOC_REVIEW_FEED },
+      extensions: { operationType: 'query', documentId: this._docFeed() },
     };
   }
 
@@ -620,7 +631,7 @@ class Observer {
       reason: 'not_started',
       found: new Set(),
       pages: 0,
-      docId: DOC_REVIEW_FEED,
+      docId: this._docFeed(),
       status: null,
     };
     const fail = (reason, extra = {}) => {
@@ -629,7 +640,7 @@ class Observer {
       Object.assign(result, extra);
       this.log.warn('observer_feed_drift', {
         biz,
-        docId: DOC_REVIEW_FEED,
+        docId: this._docFeed(),
         status: result.status,
         reason,
         error: extra.error || null,
@@ -641,7 +652,7 @@ class Observer {
     for (let page = 0; page < FEED_MAX_PAGES; page++) {
       let res;
       try {
-        res = await this.adapter._gql(ctx, 'GetBusinessReviewFeed', DOC_REVIEW_FEED, this._feedVariables(biz, after, 'DATE_DESC'), 'query', this.cfg.timeouts.resolveMs);
+        res = await this.adapter._gql(ctx, 'GetBusinessReviewFeed', this._docFeed(), this._feedVariables(biz, after, 'DATE_DESC'), 'query', this.cfg.timeouts.resolveMs);
       } catch (e) {
         result.status = e && (e.status || (e.meta && e.meta.status)) || null;
         return fail(e && e.code ? `gql_${e.code}` : 'request_failed', {
@@ -701,8 +712,10 @@ class Observer {
 
     let filtered = [];
     let filteredOk = true;
+    let filteredTruncated = false;
     try {
       filtered = await this.adapter.verify(alias, list, ctx);
+      filteredTruncated = !!(filtered && /** @type {any} */ (filtered).filteredTruncated);
     } catch (e) {
       filteredOk = false;
       this.log.warn('observer_verify_failed', { alias, error: String(e.message || e).slice(0, 160) });
@@ -725,6 +738,7 @@ class Observer {
       if (out.has(encid)) return { encid, state: out.get(encid) };
       if (!canConcludeAbsent) return { encid, state: 'unknown' };
       // Large page: absence after the maximum number of feed pages is not proof.
+      if (filteredTruncated) return { encid, state: 'paged_out' };
       if (feed.ok && Number(feed.pages || 0) >= FEED_MAX_PAGES) return { encid, state: 'paged_out' };
       return { encid, state: 'not_found' };
     });

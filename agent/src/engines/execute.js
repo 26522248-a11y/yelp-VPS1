@@ -127,17 +127,25 @@ class ExecuteEngine {
     return base + Math.floor(Math.random() * spread);
   }
 
+  // No exit was available at all: do not burn the magic-link budget in 30s
+  // loops, and do not report the pinned proxy as unhealthy (it may be fine).
+  _linkNoExitDelay() {
+    return 60_000 + Math.floor(Math.random() * 60_001);
+  }
+
   // Magic link = dirty exit. Prefer an exit whose geo verifies, but a same-state
   // token in the credential is enough proof in practice: never park the account
   // as needs_email just because the geo-IP second opinion failed. Rotation keeps
   // going until `linkMaxAttempts` is actually exhausted.
+  _reportLinkRotation(current) {
+    if (!current || !this.proxies || typeof this.proxies.report !== 'function') return;
+    try { this.proxies.report(current, false, 'LINK'); } catch (e) { /* health is best effort */ }
+  }
+
   async _rotateLoginExit(acc, current) {
     if (this.offline || !this.proxies) return null;
     const city = acc.metro || (acc.city ? (findMetro(acc.city) || {}).city : null);
     if (!city) return null;
-    if (current && typeof this.proxies.report === 'function') {
-      try { this.proxies.report(current, false, 'LINK'); } catch (e) { /* health is best effort */ }
-    }
     const metro = /** @type {any} */ (findMetro(acc.city) || {});
     const state = stateName(metro.state);
     if (state && typeof this.proxies.pickSameGeo === 'function') {
@@ -150,17 +158,25 @@ class ExecuteEngine {
         const px = this.proxies.pickSameGeo({ state, country: 'us', excludeKey: current && current.key });
         if (!px || !px.key || tried.has(px.key)) break;
         tried.add(px.key);
-        if (!verify) return this._pinLoginExit(acc, px);
+        if (!verify) {
+          const pinned = this._pinLoginExit(acc, px);
+          if (pinned) { this._reportLinkRotation(current); return pinned; }
+          continue;
+        }
         const ok = await this.exitGeo.verify(px, { state: metro.state, tz: acc.tz });
         this.log.info('login_link_exit_geo', { account: acc.email, exit: px.key, ok });
-        if (ok) return this._pinLoginExit(acc, px);
+        if (ok) {
+          const pinned = this._pinLoginExit(acc, px);
+          if (pinned) { this._reportLinkRotation(current); return pinned; }
+        }
         if (!fallback) fallback = px;
       }
       if (fallback) {
         this.log.warn('login_link_exit_geo_unverified', {
           account: acc.email, exit: fallback.key, tried: tried.size,
         });
-        return this._pinLoginExit(acc, fallback);
+        const pinned = this._pinLoginExit(acc, fallback);
+        if (pinned) { this._reportLinkRotation(current); return pinned; }
       }
     }
     if (typeof this.proxies.pick !== 'function') return null;
@@ -173,7 +189,9 @@ class ExecuteEngine {
     let px = null;
     try { px = this.proxies.pick({ ttl: this.cfg.recon.proxyTtlSec, city }); } catch (e) { return null; }
     if (!px || !String(px.u || '').includes(cityToken)) return null;
-    return this._pinLoginExit(acc, px);
+    const pinned = this._pinLoginExit(acc, px);
+    if (pinned) { this._reportLinkRotation(current); return pinned; }
+    return null;
   }
 
   _pinLoginExit(acc, px) {
@@ -295,7 +313,7 @@ class ExecuteEngine {
     if (!next) {
       // No exit to rotate to *this* run is not proof the account needs email:
       // keep retrying on the normal backoff until the attempt budget is spent.
-      const retryMs = this._linkRetryDelay();
+      const retryMs = this._linkNoExitDelay();
       this.log.warn('login_link_no_exit_retry', {
         account: acc.email, seen, max, metro: acc.metro || acc.city || null, retryMs,
       });
@@ -484,12 +502,27 @@ class ExecuteEngine {
     } catch (e) { /* never fail an action for stats */ }
   }
 
-  _completeAlready(item, hit, via, mutated, timeVisited) {
+  _dimensions(acc, target, session, item) {
+    const payload = (item && item.payload) || {};
+    const aCity = acc && acc.city;
+    const tCity = target && target.city;
+    const geoRank = (!aCity || !tCity) ? null
+      : (policy.sameArea(aCity, tCity) ? 0 : (policy.sameState(aCity, tCity) ? 1 : 2));
+    return {
+      style: payload.style || 'manual',
+      accountTier: payload.accountTier == null ? null : Number(payload.accountTier),
+      geoRank,
+      authMode: this.offline ? 'offline' : (session && session.reused ? 'reused' : 'cold'),
+    };
+  }
+
+  _completeAlready(item, hit, via, mutated, timeVisited, dims = {}) {
     const encid = hit && hit.encid ? String(hit.encid) : null;
     const result = {
       verdict: 'already', encid, reviewId: encid, status: 200,
       code: encid ? null : 'CANNOT_CREATE_REVIEW_UPDATE', via,
       timeVisited: Number(timeVisited) || null, shape: { kind: 'reconcile' },
+      ...dims,
     };
     this.bridge.complete(item.id, result);
     this.bridge.touchAccountAction(item.account);
@@ -503,6 +536,7 @@ class ExecuteEngine {
     let browser = null;
     let ctx = null;
     let mutated = !!item.mutated;
+    let dims = {};
     let submitStarted = false;
     let visitTs = null;
     let profileDir = null;
@@ -547,6 +581,7 @@ class ExecuteEngine {
       ctx = session.ctx;
       browser = session.browser;
       this.active = browser;
+      dims = this._dimensions(acc, target, session, item);
       // Snapshot the profile locally first (DB only, no network); the sheet
       // write is deferred to finally, after this Chrome is closed. Every
       // successful enrich is pushed by default: the sheet is the operator's
@@ -589,7 +624,7 @@ class ExecuteEngine {
       // review -> observe (the caller accepts duplicate risk).
       if (this.guard && (Number(item.attempts || 1) > 1 || Number(item.mutated || 0) === 1)) {
         const existing = await this._existingReview(ctx, item, this.active);
-        if (existing) return this._completeAlready(item, existing, 'reconcile-guard', mutated, visitTs);
+        if (existing) return this._completeAlready(item, existing, 'reconcile-guard', mutated, visitTs, dims);
       }
 
       const targetCooldown = policy.targetCooldownMs(this.cfg, target.review_count, alias);
@@ -653,6 +688,7 @@ class ExecuteEngine {
           this.bridge.complete(item.id, {
             verdict: 'already', encid: null, status: res.status,
             code: res.code || 'CANNOT_CREATE_REVIEW_UPDATE', via: res.via || null, shape: res.shape,
+            ...dims,
           });
           this.bridge.touchAccountAction(item.account);
           this.log.info('execute_already_update', { id: item.id, account: item.account, code: res.code || null });
@@ -667,6 +703,7 @@ class ExecuteEngine {
         const result = {
           verdict: res.verdict, encid: res.encid, reviewId: res.encid, status: res.status,
           code: res.code || null, via: res.via || null, timeVisited: Number(visitTs) || null, shape: res.shape,
+          ...dims,
         };
         if (res.journey) result.shape = { ...(result.shape || {}), journey: res.journey };
         this.bridge.complete(item.id, result);
@@ -734,7 +771,7 @@ class ExecuteEngine {
       if (this.guard && [CODES.NETWORK_TIMEOUT, CODES.TIMEOUT].includes(info.code) && ctx && (submitStarted || attempts > 1) && this._cdpAlive()) {
         try {
           const existing = await this._existingReview(ctx, item, this.active);
-          if (existing) return this._completeAlready(item, existing, 'timeout-reconcile', mutated, visitTs);
+          if (existing) return this._completeAlready(item, existing, 'timeout-reconcile', mutated, visitTs, dims);
         } catch (e3) {
           this.log.warn('execute_timeout_reconcile_failed', { id: item.id, err: truncate(e3 && e3.message, 160) });
         }
