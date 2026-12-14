@@ -140,9 +140,9 @@ function activeWindow(cfg) {
 // Milliseconds until the next active window in the account's timezone.
 // 0 means "allowed now". Handles wrap-around nights (start > end) too.
 /**
- * @param {{ cfg?: any, tz?: string, nowMs?: number }} [opts]
+ * @param {{ cfg?: any, tz?: string, nowMs?: number, seed?: string }} [opts]
  */
-function activeHoursWait({ cfg, tz, nowMs } = {}) {
+function activeHoursWait({ cfg, tz, nowMs, seed } = {}) {
   const w = activeWindow(cfg);
   if (!w.enabled) return 0;
   const { hour, minute } = localParts(nowMs, tz);
@@ -150,7 +150,17 @@ function activeHoursWait({ cfg, tz, nowMs } = {}) {
   if (cur >= w.start && cur < w.end) return 0;
   let ahead = w.start - cur;
   if (ahead <= 0) ahead += 24;
-  return Math.round(ahead * 3600e3);
+  let waitMs = Math.round(ahead * 3600e3);
+  // Midnight seeding used to make every item fire at 08:30:00 sharp. Spread
+  // the opening by a deterministic 0-75 minutes per item/account pair, while
+  // always staying inside the active window.
+  if (seed) {
+    const winHours = w.end > w.start ? w.end - w.start : (24 - w.start + w.end);
+    const maxExtra = Math.max(0, winHours * 3600e3 - 60e3);
+    const extra = Math.min(maxExtra, Math.round(hashUnit('morning:' + seed) * 75 * 60e3));
+    waitMs += extra;
+  }
+  return waitMs;
 }
 
 // Text is checked once, with one threshold, at seed and again before submit.
@@ -180,14 +190,81 @@ function accountWeeklyWait({ bridge, email, nowMs, cap, windowMs }) {
   const span = Math.max(86400e3, Number(windowMs || 7 * 86400e3));
   if (!bridge || !bridge.db || !email) return 0;
   const t = Number(nowMs || Date.now());
+  const posts = new Map();
+  const keep = (target, at) => {
+    if (!target || !Number.isFinite(at) || at < t - span) return;
+    const key = String(target);
+    const prev = posts.get(key);
+    posts.set(key, prev == null ? at : Math.min(prev, at));
+  };
   try {
     const rows = bridge.db.prepare(
-      "SELECT updated_at FROM items WHERE account=? AND state='DONE' AND updated_at>=? ORDER BY updated_at ASC",
+      "SELECT target, posted_at FROM review_history WHERE account=? AND verdict='created' AND posted_at>=?",
     ).all(String(email), t - span);
-    if (rows.length < limit) return 0;
-    const boundary = Number(rows[rows.length - limit].updated_at) || 0;
-    return Math.max(0, boundary + span - t);
-  } catch (e) { return 0; }
+    for (const r of rows) keep(r.target, Number(r.posted_at));
+  } catch (e) { /* pre-v11 */ }
+  try {
+    const rows = bridge.db.prepare(
+      "SELECT target, updated_at, result_json FROM items WHERE account=? AND state='DONE' AND updated_at>=?",
+    ).all(String(email), t - span);
+    for (const r of rows) {
+      let verdict = 'created';
+      try { verdict = (JSON.parse(r.result_json || '{}').verdict) || 'created'; } catch (e) { verdict = 'created'; }
+      if (verdict === 'already') continue;
+      keep(r.target, Number(r.updated_at));
+    }
+  } catch (e) { /* items may be archived */ }
+  if (posts.size < limit) return 0;
+  const times = [...posts.values()].sort((a, b) => a - b);
+  const boundary = Number(times[times.length - limit]) || 0;
+  return Math.max(0, boundary + span - t);
+}
+
+// Rolling 7-day creation cap per target, so a small business never receives a
+// burst of reviews in one week (the pattern T+14/T+30 audits look for).
+function targetWeeklyWait({ cfg, bridge, target, alias, nowMs }) {
+  const t = Number(nowMs || Date.now());
+  const span = 7 * 86400e3;
+  const targetAlias = String(alias || (target && target.alias) || '');
+  if (!bridge || !bridge.db || !targetAlias) return 0;
+  const s = (cfg && cfg.seed) || {};
+  const rc = Number(target && target.review_count);
+  const tierCap = (!Number.isFinite(rc) || rc <= 0)
+    ? Number(s.targetWeeklyCapSmall == null ? 2 : s.targetWeeklyCapSmall)
+    : rc < Number(s.targetSmallMax || 30)
+      ? Number(s.targetWeeklyCapSmall == null ? 2 : s.targetWeeklyCapSmall)
+      : rc <= Number(s.targetMediumMax || 150)
+        ? Number(s.targetWeeklyCapMedium == null ? 4 : s.targetWeeklyCapMedium)
+        : Number(s.targetWeeklyCapLarge == null ? 7 : s.targetWeeklyCapLarge);
+  const limit = Math.max(1, tierCap);
+  const posts = new Map();
+  const keep = (account, at) => {
+    if (!account || !Number.isFinite(at) || at < t - span) return;
+    const key = String(account);
+    const prev = posts.get(key);
+    posts.set(key, prev == null ? at : Math.min(prev, at));
+  };
+  try {
+    const rows = bridge.db.prepare(
+      "SELECT account, target, posted_at FROM review_history WHERE target=? AND verdict='created' AND posted_at>=?",
+    ).all(targetAlias, t - span);
+    for (const r of rows) keep(r.account, Number(r.posted_at));
+  } catch (e) { /* pre-v11 */ }
+  try {
+    const rows = bridge.db.prepare(
+      "SELECT account, target, updated_at, result_json FROM items WHERE target=? AND state='DONE' AND updated_at>=?",
+    ).all(targetAlias, t - span);
+    for (const r of rows) {
+      let verdict = 'created';
+      try { verdict = (JSON.parse(r.result_json || '{}').verdict) || 'created'; } catch (e) { verdict = 'created'; }
+      if (verdict === 'already') continue;
+      keep(r.account, Number(r.updated_at));
+    }
+  } catch (e) { /* items may be archived */ }
+  if (posts.size < limit) return 0;
+  const times = [...posts.values()].sort((a, b) => a - b);
+  const boundary = Number(times[times.length - limit]) || 0;
+  return Math.max(0, boundary + span - t);
 }
 
 // Both engines read the same clock sources: last_action_at is written when a
@@ -206,9 +283,12 @@ function accountCooldownWait({ cfg, account, nowMs, bridge }) {
   return Math.max(interval, weekly);
 }
 
-function targetCooldownWait({ cfg, target, alias, nowMs }) {
+function targetCooldownWait({ cfg, target, alias, nowMs, bridge }) {
   const last = Number(target && target.last_action_at || 0);
-  return cooldownWait(last, targetCooldownMs(cfg, target && target.review_count, alias), nowMs);
+  const base = cooldownWait(last, targetCooldownMs(cfg, target && target.review_count, alias), nowMs);
+  if (!bridge) return base;
+  const weekly = targetWeeklyWait({ cfg, bridge, target, alias, nowMs });
+  return Math.max(base, weekly);
 }
 
 // The single preflight. Returns blockers in priority order; `waitMs > 0` means
@@ -220,7 +300,7 @@ function preflight({ cfg, account, target, alias, text, nowMs, bridge }) {
   const blockers = [];
   const warnings = [];
   // Circadian guard: posting at 3am local is a fingerprint of a VN operator.
-  const nightWait = activeHoursWait({ cfg, tz: account && account.tz, nowMs: t });
+  const nightWait = activeHoursWait({ cfg, tz: account && account.tz, nowMs: t, seed: account && account.email && alias ? `${account.email}:${alias}` : undefined });
   if (nightWait > 0) {
     blockers.push({ code: 'ACTIVE_HOURS', waitMs: nightWait, message: 'outside the account timezone active window' });
   }
@@ -253,7 +333,7 @@ function preflight({ cfg, account, target, alias, text, nowMs, bridge }) {
     if (tg.city && acc.city && !sameArea(acc.city, tg.city)) warnings.push('cross_metro');
   }
 
-  const tWait = targetCooldownWait({ cfg, target: tg, alias, nowMs: t });
+  const tWait = targetCooldownWait({ cfg, target: tg, alias, nowMs: t, bridge });
   if (tWait > 0) blockers.push({ code: 'TARGET_COOLDOWN', waitMs: tWait, message: 'target cooldown' });
 
   if (text != null) {
@@ -412,7 +492,7 @@ module.exports = {
   MIN_TEXT,
   BLOCKED_STATE,
   hashUnit, jitterHours, accountGapHours, targetGapHours,
-  accountCooldownMs, targetCooldownMs, accountCooldownWait, accountWeeklyWait, targetCooldownWait,
+  accountCooldownMs, targetCooldownMs, accountCooldownWait, accountWeeklyWait, targetCooldownWait, targetWeeklyWait,
   sameArea, sameState, metroState, parseHours, checkText, preflight, checkGraph,
 };
 

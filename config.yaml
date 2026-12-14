@@ -52,6 +52,28 @@ agent:
     dwellMinMs: 2500
     dwellMaxMs: 7000
     preSubmitMs: 400
+  seed:
+    accountCooldownMinH: 18
+    accountCooldownMaxH: 36
+    accountWeeklyCap: 3
+    targetSmallMax: 30
+    targetMediumMax: 150
+    targetSmallH: [48, 96]          # 2-4 days between reviews on a thin page
+    targetMediumH: [12, 24]
+    targetLargeH: [6, 12]
+    targetDefaultH: [24, 48]
+    targetWeeklyCapSmall: 2         # rolling 7-day created reviews per target
+    targetWeeklyCapMedium: 4
+    targetWeeklyCapLarge: 7
+    allowCrossMetro: true
+    fragileTargetMaxReviews: 20     # <20 reviews = thin/fragile page
+    allowCrossMetroOnSmall: false   # never pair an out-of-metro account on a thin page
+    requireTargetCity: false
+  policy:
+    activeHours:
+      enabled: true
+      start: 8.5
+      end: 22
   worker:
     recycleAfter: 40
   log:

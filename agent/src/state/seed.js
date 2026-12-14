@@ -164,9 +164,15 @@ class Seeder {
     const home = policy.metroState(acc && acc.city);
     if (!home) return 1;
     try {
-      const rows = this.bridge.db.prepare(
-        "SELECT t.city AS city FROM items i JOIN targets t ON t.alias=i.target WHERE i.account=? AND i.state='DONE'",
-      ).all(String(email));
+      // history is permanent while items are archived after 30 days: a
+      // cross-metro review must not become "unused" again when its row ages out.
+      const rows = this.bridge.db.prepare(`
+        SELECT t.city AS city FROM items i JOIN targets t ON t.alias=i.target
+        WHERE i.account=? AND i.state='DONE'
+        UNION ALL
+        SELECT t.city AS city FROM review_history h JOIN targets t ON t.alias=h.target
+        WHERE h.account=? AND h.verdict='created'
+      `).all(String(email), String(email));
       return rows.filter(r => { const st = policy.metroState(r.city); return st && st !== home; }).length;
     } catch (e) { return 1; }
   }
@@ -339,7 +345,7 @@ class Seeder {
       if (!left) continue;
 
       // Same target cooldown function the action engine calls.
-      if (policy.targetCooldownWait({ cfg: this.cfg, target: meta, alias: q.alias, nowMs: now() }) > 0) { skipped.targetCooldown += left; continue; }
+      if (policy.targetCooldownWait({ cfg: this.cfg, target: meta, alias: q.alias, nowMs: now(), bridge: this.bridge }) > 0) { skipped.targetCooldown += left; continue; }
 
       const texts = (q.texts || [])
         .map(t => (typeof t === 'string' ? { text: t, rating: q.rating } : t))
@@ -351,6 +357,11 @@ class Seeder {
       // Geo is a preference, not a wall: metro first, then same state, then
       // cross-metro. Cross-metro is allowed once per account when enabled; the
       // account keeps its own pinned IP/timezone, never the business city.
+      // A thin page (< fragileTargetMaxReviews) never receives an out-of-metro
+      // account unless allowCrossMetroOnSmall is explicitly enabled: those are
+      // the pages Yelp audits hardest at T+30.
+      const fragile = Number(meta.review_count || 0) < Number(this.seedCfg.fragileTargetMaxReviews == null ? 20 : this.seedCfg.fragileTargetMaxReviews);
+      const allowCrossSmall = this.seedCfg.allowCrossMetroOnSmall === true;
       const rankedBase = pool
         .filter(a => (
           !assignedAccounts.has(a.email)
@@ -361,7 +372,7 @@ class Seeder {
           const rank = !meta.city ? 2 : (sameArea(a.city, meta.city) ? 0 : (policy.sameState(a.city, meta.city) ? 1 : 2));
           return { a, rank };
         })
-        .filter(({ a, rank }) => rank < 2 || (allowCross && !assignedAccounts.has(a.email) && (crossDone.get(a.email) || 0) < 1))
+        .filter(({ a, rank }) => rank < 2 || (allowCross && (!fragile || allowCrossSmall) && !assignedAccounts.has(a.email) && (crossDone.get(a.email) || 0) < 1))
         .sort((x, y) => x.rank - y.rank);
       // Stratified weighted sampling: healthy/seasoned accounts lead, but a good
       // new account still gets a share. Seeded by (alias, account) so --dry-run
@@ -374,7 +385,11 @@ class Seeder {
           const age = Number(a.age_days || 0);
           const healthy = Math.min(3, Math.floor(cr / 5)) + (age >= 180 ? 2 : age >= 90 ? 1 : 0);
           const geo = rank === 0 ? 3 : rank === 1 ? 2 : 1;
-          return Math.max(0.2, geo + healthy * 0.6);
+          // On a fragile page, a seasoned account is not just preferred: it is
+          // the only safe profile. Give it a real edge, never a guarantee.
+          const seasoned = /valid/i.test(String(a.state || '')) && (cr >= 1 || age >= 90);
+          const boost = fragile && seasoned ? 1.6 : 1;
+          return Math.max(0.2, (geo + healthy * 0.6) * boost);
         };
         return rankedBase
           .map(c => ({ c, k: -Math.log(Math.max(1e-9, sampler.float())) / weightOf(c) }))
@@ -421,6 +436,11 @@ class Seeder {
         };
         // A generated review carries the visit moment it was written around.
         if (Number(t.timeVisited) > 0) payload.timeVisited = Number(t.timeVisited);
+        // A seed run at 02:00 must not fire every item at 08:30:00 sharp: give
+        // each pair its deterministic opening jitter as the initial due time.
+        const nightWait = policy.activeHoursWait({
+          cfg: this.cfg, tz: a.tz, nowMs: now(), seed: `${a.email}:${q.alias}`,
+        });
         const id = idOf(a.email, q.alias);
         const idem = idemOf(a.email, q.alias, meta.biz, q.id, payload.text);
         if (existing.pairs.has(`${a.email}\u0000${q.alias}`) || existing.idems.has(idem)) { skipped.exists++; continue; }
@@ -434,6 +454,7 @@ class Seeder {
           id, account: a.email, target: q.alias, payload,
           priority: /^vip$/i.test(String(q.priority || '')) ? 10 : 0,
           idemKey: idem,
+          nextRunAt: nightWait > 0 ? now() + nightWait : 0,
         });
         if (sample.length < 12) sample.push({ id, account: a.email, target: q.alias, rating: payload.rating, textChars: payload.text.length });
       }

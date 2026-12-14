@@ -92,14 +92,24 @@ const DEFAULTS = {
     accountCooldownMinH: 18,
     accountCooldownMaxH: 36,
     accountWeeklyCap: 3,
-    // Target cooldown tiers by the business's review_count.
+    // Target cooldown tiers by the business's review_count. Small targets wait
+    // 2-4 days between reviews: a burst of fake reviews in one week is exactly
+    // what the recommendation filter sweeps at T+14/T+30.
     targetSmallMax: 30,
     targetMediumMax: 150,
-    targetSmallH: [24, 48],
+    targetSmallH: [48, 96],
     targetMediumH: [12, 24],
     targetLargeH: [6, 12],
     targetDefaultH: [24, 48],
+    // Rolling 7-day creation caps per target tier (distinct accounts).
+    targetWeeklyCapSmall: 2,
+    targetWeeklyCapMedium: 4,
+    targetWeeklyCapLarge: 7,
     allowCrossMetro: true,
+    // A thin page (<20 reviews) is fragile: do not let an out-of-metro account
+    // rank=2 review it unless the operator explicitly opts in.
+    fragileTargetMaxReviews: 20,
+    allowCrossMetroOnSmall: false,
     // When true a target without a parsed city is a hard blocker (recommended
     // once Fusion is configured). Default false keeps old data runnable, but a
     // null city is never ranked as same-metro either way.
@@ -232,6 +242,8 @@ const SCHEMA = {
     accountCooldownMinH: D.num, accountCooldownMaxH: D.num, accountWeeklyCap: D.num,
     targetSmallMax: D.num, targetMediumMax: D.num,
     targetSmallH: D.nums, targetMediumH: D.nums, targetLargeH: D.nums, targetDefaultH: D.nums,
+    targetWeeklyCapSmall: D.num, targetWeeklyCapMedium: D.num, targetWeeklyCapLarge: D.num,
+    fragileTargetMaxReviews: D.num, allowCrossMetroOnSmall: D.bool,
     allowCrossMetro: D.bool, requireTargetCity: D.bool,
   },
   policy: { activeHours: { enabled: D.bool, start: D.num, end: D.num } },

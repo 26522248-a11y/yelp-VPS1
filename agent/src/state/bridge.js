@@ -764,11 +764,11 @@ class Bridge {
     this._tx(() => {
       const ins = this.db.prepare(`INSERT OR IGNORE INTO items
         (id,account,target,state,idem_key,priority,next_run_at,payload_json,created_at,updated_at)
-        VALUES (?,?,?,'PENDING',?,?,0,?,?,?)`);
+        VALUES (?,?,?,'PENDING',?,?,?,?,?,?)`);
       for (const it of items) {
         const id = it.id || idOf(it.account, it.target);
         const idem = it.idemKey || idemOf(it.account, it.target, it.payload && it.payload.biz, it.payload && it.payload.queueId, it.payload && it.payload.text);
-        const r = ins.run(id, it.account, it.target, idem, num(it.priority), JSON.stringify(it.payload || {}), t, t);
+        const r = ins.run(id, it.account, it.target, idem, num(it.priority), num(it.nextRunAt), JSON.stringify(it.payload || {}), t, t);
         if (r.changes) added++;
         else skipped++;
       }

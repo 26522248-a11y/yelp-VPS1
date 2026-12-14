@@ -209,7 +209,7 @@ test('policy thresholds: weekly cap and tiered target gap', () => {
     assert.ok(policy.accountWeeklyWait({ bridge, email: 'w@example.com', cap: 3 }) > 6 * 86400e3);
     assert.equal(policy.accountWeeklyWait({ bridge, email: 'w@example.com', cap: 4 }), 0);
     const seedCfg = cfg.seed;
-    assert.ok(policy.targetGapHours(seedCfg, 12, 't') >= 24 && policy.targetGapHours(seedCfg, 12, 't') <= 48);
+    assert.ok(policy.targetGapHours(seedCfg, 12, 't') >= 48 && policy.targetGapHours(seedCfg, 12, 't') <= 96);
     assert.ok(policy.targetGapHours(seedCfg, 80, 't') >= 12 && policy.targetGapHours(seedCfg, 80, 't') <= 24);
     assert.ok(policy.targetGapHours(seedCfg, 400, 't') >= 6 && policy.targetGapHours(seedCfg, 400, 't') <= 12);
   } finally { bridge.close(); }
@@ -415,7 +415,108 @@ test('Seeder.autoEnrich batches every missing alias into one enrichMany call (P1
   } finally { bridge.close(); }
 });
 
-// ---------- v12 Commit 1: quarantine lock, clean guard, launch lock ----------
+// ---------- v12 Commit 2: target velocity, fragile geo, morning jitter ----------
+
+test('targetWeeklyWait caps the 3rd created review on a small target for a rolling week', () => {
+  const policy = require('../src/core/policy');
+  const dir = tmpDir('target-weekly');
+  const cfg = loadConfig({ dataDir: dir });
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const nowMs = Date.now();
+  try {
+    bridge.upsertTarget({ alias: 'biz-small', biz: 'BS', city: 'Norfolk', reviewCount: 12 });
+    const target = bridge.getTarget('biz-small');
+    bridge.recordReview({ account: 'a@x.com', target: 'biz-small', encid: 'E1', verdict: 'created', postedAt: nowMs - 2 * 3600e3, text: TEXT });
+    assert.equal(policy.targetWeeklyWait({ cfg, bridge, target, alias: 'biz-small', nowMs }), 0);
+    bridge.recordReview({ account: 'b@x.com', target: 'biz-small', encid: 'E2', verdict: 'created', postedAt: nowMs - 3600e3, text: TEXT });
+    const wait = policy.targetWeeklyWait({ cfg, bridge, target, alias: 'biz-small', nowMs });
+    assert.ok(wait > 6 * 86400e3, `wait=${wait}`);
+    assert.ok(policy.targetCooldownWait({ cfg, bridge, target, alias: 'biz-small', nowMs }) >= wait);
+  } finally { bridge.close(); }
+});
+
+test('a fragile target rejects cross-metro accounts unless allowCrossMetroOnSmall is true', () => {
+  const { Seeder, inlineTarget } = require('../src/state/seed');
+  const dir = tmpDir('fragile-geo');
+  const cfg = loadConfig({ dataDir: dir });
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertAccount({ email: 'tx@example.com', pass: 'p', state: 'valid', city: 'Houston', tz: 'America/Chicago', stickyProxyId: '127.0.0.1:9000', reviewCount: 8, ageDays: 200 });
+    bridge.upsertTarget({ alias: 'biz-thin', biz: 'BT', city: 'Beaverton', reviewCount: 12 });
+    const seeder = new Seeder({ cfg, bridge, log: { info() {}, warn() {}, debug() {} } });
+    const thin = seeder.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-thin', TEXT)], limit: 1 });
+    assert.equal(thin.items, 0, 'thin page must not accept an out-of-metro account');
+    assert.ok(thin.skipped.noAccount >= 1);
+
+    bridge.upsertTarget({ alias: 'biz-ok', biz: 'BO', city: 'Beaverton', reviewCount: 25 });
+    const ok = seeder.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-ok', TEXT + ' bigger page')], limit: 1 });
+    assert.equal(ok.items, 1, JSON.stringify(ok.skipped));
+
+    const opted = loadConfig({ dataDir: dir });
+    opted.seed.allowCrossMetroOnSmall = true;
+    const seeder2 = new Seeder({ cfg: opted, bridge, log: { info() {}, warn() {}, debug() {} } });
+    bridge.upsertTarget({ alias: 'biz-thin-2', biz: 'BT2', city: 'Beaverton', reviewCount: 10 });
+    const allowed = seeder2.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-thin-2', TEXT + ' opt in')], limit: 1 });
+    assert.equal(allowed.items, 1, 'explicit opt-in allows the fragile pairing');
+  } finally { bridge.close(); }
+});
+
+test('cross-metro budget survives archived items via review_history', () => {
+  const { Seeder } = require('../src/state/seed');
+  const dir = tmpDir('cross-history');
+  const cfg = loadConfig({ dataDir: dir });
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertAccount({ email: 'hist@example.com', pass: 'p', state: 'valid', city: 'Houston', tz: 'America/Chicago', stickyProxyId: '127.0.0.1:9000' });
+    bridge.upsertTarget({ alias: 'biz-away', biz: 'BA', city: 'Beaverton', reviewCount: 30 });
+    bridge.recordReview({ account: 'hist@example.com', target: 'biz-away', encid: 'E9', verdict: 'created', postedAt: Date.now(), text: TEXT });
+    const seeder = new Seeder({ cfg, bridge, log: { info() {}, warn() {}, debug() {} } });
+    assert.equal(seeder._crossMetroDone('hist@example.com'), 1, 'history row must count after items are gone');
+  } finally { bridge.close(); }
+});
+
+test('accountWeeklyWait counts created posts only, never already verdicts', () => {
+  const policy = require('../src/core/policy');
+  const dir = tmpDir('weekly-created');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const nowMs = Date.now();
+  try {
+    bridge.upsertAccount({ email: 'wk@example.com', pass: 'p', state: 'valid' });
+    const rows = [
+      { target: 'biz-1', verdict: 'created' },
+      { target: 'biz-2', verdict: 'created' },
+      { target: 'biz-3', verdict: 'already' },
+    ];
+    for (const r of rows) {
+      bridge.seedItems([{ account: 'wk@example.com', target: r.target, payload: { text: TEXT } }]);
+      bridge.db.prepare("UPDATE items SET state='DONE', result_json=?, updated_at=? WHERE account=? AND target=?")
+        .run(JSON.stringify({ verdict: r.verdict }), nowMs - 3600e3, 'wk@example.com', r.target);
+    }
+    assert.equal(policy.accountWeeklyWait({ bridge, email: 'wk@example.com', nowMs, cap: 3 }), 0);
+    bridge.db.prepare("UPDATE items SET result_json='{\"verdict\":\"created\"}' WHERE target='biz-3'").run();
+    assert.ok(policy.accountWeeklyWait({ bridge, email: 'wk@example.com', nowMs, cap: 3 }) > 6 * 86400e3);
+  } finally { bridge.close(); }
+});
+
+test('morning jitter spreads midnight seed runs inside 08:30-09:45 and never crosses the window', () => {
+  const policy = require('../src/core/policy');
+  const saved = process.env.AGENT_IGNORE_ACTIVE_HOURS;
+  delete process.env.AGENT_IGNORE_ACTIVE_HOURS; // this test owns the clock
+  try {
+    const cfg = { policy: { activeHours: { enabled: true, start: 8.5, end: 22 } } };
+    const nowMs = Date.UTC(2026, 0, 5, 2, 0, 0); // Monday 02:00 UTC
+    const base = policy.activeHoursWait({ cfg, tz: 'UTC', nowMs });
+    const a = policy.activeHoursWait({ cfg, tz: 'UTC', nowMs, seed: 'a@x.com:biz-1' });
+    const b = policy.activeHoursWait({ cfg, tz: 'UTC', nowMs, seed: 'b@x.com:biz-2' });
+    assert.equal(base, Math.round(6.5 * 3600e3));
+    assert.ok(a >= base && a <= base + 75 * 60e3, `a=${a}`);
+    assert.ok(b >= base && b <= base + 75 * 60e3, `b=${b}`);
+    assert.notEqual(a, b);
+  } finally {
+    if (saved === undefined) delete process.env.AGENT_IGNORE_ACTIVE_HOURS; else process.env.AGENT_IGNORE_ACTIVE_HOURS = saved;
+  }
+});
+
 
 test('quarantined is sticky through seed, blocked at preflight/execute, and only unquarantine clears it', () => {
   const { Seeder, inlineTarget } = require('../src/state/seed');
