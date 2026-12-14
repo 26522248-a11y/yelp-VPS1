@@ -46,8 +46,9 @@ if ($LASTEXITCODE -ne 0) {
 # Restart backoff at the OS level too: 5s, 10s, 30s, then 60s.
 & sc.exe failure $ServiceName reset= 3600 actions= restart/5000/restart/10000/restart/30000/restart/60000
 
-# Weekly graceful recycle at 04:00 Sunday (low peak), independent of NSSM.
-$recycle = "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"Restart-Service -Name $ServiceName -Force`""
+# Weekly graceful recycle at 04:00 Sunday (low peak): pause -> wait -> restart
+# -> resume. A plain Restart-Service can kill a Chrome session mid-submit.
+$recycle = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$Repo\agent\ops\weekly-recycle.ps1`" -ServiceName $ServiceName -Node `"$Node`" -Repo `"$Repo`""
 schtasks.exe /Create /TN "$ServiceName-WeeklyRecycle" /TR $recycle /SC WEEKLY /D SUN /ST 04:00 /RU SYSTEM /RL HIGHEST /F | Out-Null
 
 Start-Service $ServiceName
@@ -55,4 +56,6 @@ Write-Host "Installed $ServiceName"
 Write-Host "Control: node agent/bin/cli.js health --json"
 Write-Host "Status : node agent/bin/cli.js status --json"
 Write-Host "Logs   : $logDir"
-Write-Host "NOTE: cold Chrome login requires a logged-in desktop session (Session 0 cannot render)."
+Write-Host "WARNING: a Windows service runs in Session 0 and cannot drive headful Chrome."
+Write-Host "         For cold logins, run the daemon from Task Scheduler with 'Run only when user is logged on',"
+Write-Host "         or use a separate desktop-session helper. The weekly recycle task pauses/resumes around the restart."

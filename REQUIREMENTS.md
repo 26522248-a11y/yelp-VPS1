@@ -63,10 +63,11 @@
   `DEAD → PENDING` chỉ qua `retry-dead` có chủ đích.
 - FR-2.3 `mutated = 1` PHẢI đặt ngay trước khi bấm Post. `retry-dead` mặc định GIỮ
   `mutated=1`; chỉ `--force-unmutate` / `--unlock-email` mới thay đổi.
-- FR-2.4 Hệ thống PHẢI duy trì `review_history` (schema `user_version = 11`) là sổ
+- FR-2.4 Hệ thống PHẢI duy trì `review_history` (schema `user_version = 12`) là sổ
   sự thật vĩnh viễn cho cặp (account, target): `verdict` created/already, `encid`,
-  `rating`, `text_hash`, `posted_at`, `latest_bucket`. `clean`/archive không chạm bảng này.
-  `complete()`/`dead()` tự ghi history nên lịch sử sống độc lập với vòng đời item.
+  `rating`, `text_hash`, `posted_at`, `latest_bucket`, và 4 cột đo T+30 phi-PII
+  `style`/`account_tier`/`geo_rank`/`auth_mode`. `clean`/archive không chạm bảng này.
+  `complete()`/`seedDone()` tự ghi history nên lịch sử sống độc lập với vòng đời item.
 - FR-2.5 `items` KHÔNG chứa `session_json`/`recon_json`; auth nằm ở `accounts.session_json`.
 - FR-2.6 Trần retry: `action.maxAttempts = 4`; hết trần hoặc lỗi permanent/drift → `DEAD`.
   Lỗi retryable đi theo backoff (`retryBaseMs=1500`, `retryMaxMs=120000`); pacing giữa
@@ -89,6 +90,7 @@
   `recon.linkMaxAttempts = 10`. Còn lượt và xoay được exit cùng vùng
   (state/`-city-`, `exitGeo.verify` khi `verifyExitGeoOnRotate = true`) → pin exit mới,
   `LINK_ROTATE_RETRY` với backoff `linkRotateMs = 30000` (30–36 giây) + jitter.
+  Khi `rotated: false`, chờ 60–120 giây và KHÔNG trừ health của proxy đang ghim.
 - FR-4.3 Chạm trần hoặc không xoay được exit cùng vùng →
   `accounts.state = 'needs_email'` + item `DEAD (NEEDS_EMAIL)`. Chỉ `retry-dead` mới mở khoá.
 
@@ -122,11 +124,15 @@
 ### FR-7. Pacing, active hours, graph và quarantine
 
 - FR-7.1 Chỉ chạy trong cửa sổ `policy.activeHours` (mặc định 8.5–22 theo tz của account);
-  ngoài cửa sổ → defer `OUTSIDE_ACTIVE_HOURS`. `--ignore-active-hours` bỏ qua cửa sổ
-  (nhưng trần magic-link 10 lần cùng geo vẫn áp dụng).
+  ngoài cửa sổ → defer `OUTSIDE_ACTIVE_HOURS` + jitter mở cửa 0–75 phút theo
+  `(account, target)` để item nạp ban đêm không nổ đồng loạt lúc 08:30:00.
+  `--ignore-active-hours` bỏ qua cửa sổ (trần magic-link 10 lần cùng geo vẫn áp dụng).
 - FR-7.2 Account: cách nhau 18–36h và tối đa 3 `DONE`/7 ngày (rolling cap).
-- FR-7.3 Target cooldown theo `review_count`: `<30` → 24–48h; `30–150` → 12–24h;
-  `>150` → 6–12h. Target `review_count >= 100` được bỏ qua khỏi graph check
+- FR-7.3 Target cooldown theo `review_count`: `<30` → 48–96h; `30–150` → 12–24h;
+  `>150` → 6–12h. Trần tạo mới 7 ngày trượt: small 2 / medium 4 / large 7
+  (`targetWeeklyCap*`), khử trùng theo `(account, target)`. Quán mỏng
+  (`< fragileTargetMaxReviews = 20`) không nhận account cross-metro trừ khi
+  `allowCrossMetroOnSmall = true`. Target `review_count >= 100` bỏ qua graph check
   (`skipped: large_target`).
 - FR-7.4 `policy.checkGraph` chặn cả ba mẫu: (a) quán nhỏ `<50` review dùng chung quá
   2 target với một peer; (b) lockstep 72h; (c) near-biclique
@@ -136,14 +142,17 @@
   `TARGET_COOLDOWN`.
 - FR-7.6 Quarantine account: observer thấy 2 review `created` gần nhất trên 2 target
   khác nhau đều rơi bucket xấu (≠ `recommended`) → `accounts.state = 'quarantined'`
-  kèm `quarantined_at`. Đồng thời `hidden_rate`/`strikes` được cập nhật mỗi lần đọc bucket.
+  kèm `quarantined_at`. `quarantined` là trạng thái bất biến qua `seed`; chỉ
+  `identity --action unquarantine --email <e>` mới mở khoá. `hidden_rate`/`strikes`
+  được cập nhật mỗi lần đọc bucket.
 - FR-7.7 Runner có mạch ngắt mềm: `infraStreak >= 5` lỗi hạ tầng liên tiếp (DONE reset
   streak) → dừng vòng hiện tại với `runner_infra_stop`.
 
 ### FR-8. Sinh nội dung review (gen)
 
-- FR-8.1 Nội dung PHẢI sinh **trước** khi seed (kể cả `--text auto`) nên lỗi LLM =
-  0 Chrome, 0 request Yelp. Dry-run không gọi LLM (đánh dấu `gen: deferred`).
+- FR-8.1 Pipeline 4 pha cho `--text auto`: Enrich → chọn cặp qua toàn bộ gate → gọi LLM
+  ngoài mọi transaction → commit item atomically. Lỗi LLM = 0 Chrome, 0 request Yelp,
+  0 item. Dry-run không gọi LLM (đánh dấu `gen: deferred`).
 - FR-8.2 Rút theo 4 persona weighted: quick 25% (25–75 từ, tối đa 3 câu),
   standard 45% (75–160 từ), detailed 20% (160–320 từ, `requireDetail`),
   enthusiastic 10% (40–130 từ, tối đa 2 dấu `!`). Ngoài guard toàn cục 25–400 từ.
@@ -165,6 +174,8 @@
   `min(số exit, 5)` worker; 429/lỗi cục bộ hạ chunk về 1 trên exit khác.
 - FR-9.4 `runDueChecks`: tối đa `min(số exit, 4)` worker; bucket `unknown` không ghi
   `checked_at` và báo cáo PHẢI kèm `coveragePct` thay vì im lặng coi là còn sống.
+  `notRecommendedReviews` phân trang tối đa 4 trang; hết trang mà còn `hasNextPage`
+  → `paged_out`, không bao giờ kết luận sai `not_found`.
 - FR-9.5 Key Fusion tuỳ chọn: env `YELP_FUSION_API_KEY` thắng, else
   `agent/data/fusion.json`; không có key thì dùng public GQL.
 
@@ -217,8 +228,8 @@
 - FR-13.1 `agent/bin/daemon.js` chạy 1 vòng tuần tự trên cùng engine như CLI,
   concurrency đăng bài = 1; observer có timer riêng và bị mutex với trạng thái paused/stopping.
 - FR-13.2 Control plane HTTP `127.0.0.1:4789` (`daemon.host`/`daemon.port`) + token:
-  health/status/pause/resume/stop/reload. Disk guard: free < `daemon.minFreeGb` (2.0) →
-  pause + `PAUSED_NEEDS_HUMAN` (`ENOSPC_GUARD`).
+  `GET /health` only. Disk guard: free < `daemon.minFreeGb` (2.0) → pause +
+  `PAUSED_NEEDS_HUMAN` (`ENOSPC_GUARD`).
 - FR-13.3 `pause`/`resume` dùng kv `PAUSED`; `pause --reason "loop breaker"` khi tự sửa
   lỗi chạm trần (tối đa 2 lần/giờ cho cùng một mã lỗi).
 
@@ -229,7 +240,8 @@
 - FR-14.2 `backup` dùng `VACUUM INTO` nguyên tử; migration luôn tạo đúng 1 bản backup
   (tag `v<current>`) và bỏ qua DB `:memory:`.
 - FR-14.3 `clean --auto` = recovery + prune file theo retention + backup + checkpoint.
-  Không VACUUM khi còn active; `clean --dry-run` chỉ checkpoint WAL cho shutdown.
+  Khi WorkerLock còn sống: bỏ qua recovery, kill orphan Chrome và prune cache
+  (`skippedActiveWorker`). Không VACUUM khi còn active; `clean --dry-run` chỉ checkpoint WAL.
   `clean` không archive `review_history` và không xoá profile account còn hợp lệ.
 - FR-14.4 SIGINT/SIGTERM: ngừng claim, đóng Chrome (graceful 3s → kill tree), job dở dang
   về `PENDING`, giữ `mutated = 1`, xoá lockfile.

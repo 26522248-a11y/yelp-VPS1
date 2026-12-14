@@ -66,7 +66,7 @@ node agent/bin/cli.js identity --action pin --alias <A> --auto-pin --json
 # quality gate
 tsc -p tsconfig.json        # = npm run typecheck, 0 errors
 
-# schema 11: review_history is permanent; clean never archives it
+# schema 12: review_history is permanent (T+30 dimensions); clean never archives it
 node agent/bin/cli.js backup --json            # -> bridge.db.backup-<ts>.db
 node agent/bin/cli.js retry-dead --id <id> --unlock-email --force-unmutate --json
 

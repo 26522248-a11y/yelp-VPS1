@@ -1188,5 +1188,43 @@ File: `agent/src/ops/sheetSync.js`
   - GPU/SwiftShader: VPS không GPU nên Chrome dùng SwiftShader; đừng thêm cờ
     `--disable-gpu` (làm canvas/fingerprint lệch) và giữ `chrome.assets=true`.
 
+================================================================================
+24. KIẾN TRÚC v12 (T+30 HARDENING — 5 COMMIT)
+--------------------------------------------------------------------------------
+  - Schema `user_version = 12`: `review_history` thêm `style`, `account_tier`,
+    `geo_rank`, `auth_mode`. `complete()`, `upgradeToDone()` và `seedDone()` đều ghi
+    history; `observe --report` xuất `byDimension` (checked/recommended/survivalPct)
+    theo từng chiều, không chứa email/PII.
+  - Quarantine bất biến: `policy.BLOCKED_STATE` gồm `quarantined`; `seed` giữ nguyên
+    state; `identity --action unquarantine --email <e>` mới mở khoá. `accountCounts`
+    đếm riêng `quarantined`.
+  - Chrome đóng êm: `openBrowser().close()` trả Promise chờ process `exit` (tối đa
+    2.8s) trước khi đóng ws/relay; `hygiene.closeBrowser()` chờ 3s rồi mới kill tree.
+    `launchStagger` chạy trước `openProfile`, không lặp khi login reuse browser;
+    `acquireFileLock` đóng fd ngay để Windows xoá được `.lock`.
+  - `clean --auto` khi WorkerLock còn sống: bỏ qua recovery/kill orphan/prune cache
+    (`skippedActiveWorker`); orphan `profiles/<sha1>` có CDP + proxy relay được nhận diện.
+  - Tốc độ quán: `targetSmallH=[48,96]`; trần 7 ngày `small=2 / medium=4 / large=7`;
+    quán `<20` review cấm account cross-metro trừ `allowCrossMetroOnSmall: true`;
+    `accountWeeklyWait`/`targetWeeklyWait` chỉ đếm verdict `created`, khử trùng cặp.
+  - Jitter mở cửa `activeHours` 0–75 phút theo `(account,target)`; item seed ban đêm
+    nhận `next_run_at` đã giãn, không nổ đồng loạt 08:30:00.
+  - `--text auto` 4 pha: enrich → chọn cặp qua toàn bộ gate → LLM ngoài transaction →
+    commit atomic. Chi tiết prompt theo 5 nhóm ngành; angle khớp morning/lunch/evening/
+    weekend; cross-metro bỏ góc "khách quen"; rating ≤2 chỉ dùng góc tiêu cực.
+    `sampleTimeVisited` nhận `tz`, đổi giờ mở cửa địa phương sang UTC (DST-aware);
+    `fusionHours` giữ `periods` (2 ca, qua đêm).
+  - Observer: `notRecommendedReviews` phân trang tối đa 4 trang; còn `hasNextPage`
+    → `paged_out`, không kết luận sai `not_found`. Doc hash override nóng:
+    `kv yelp:doc_verify`/`yelp:doc_review_feed` → config `adapters.docIds` → env → default.
+  - Magic link: chỉ report health khi xoay được exit mới; `rotated:false` chờ 60–120s,
+    `rotated:true` giữ 30–36s. Reconcile timeout được bọc try/catch và chỉ đọc CDP khi
+    socket còn mở.
+  - `sheetSync --append` để trống cột mật khẩu; `clearSessionAfterSync` mặc định false.
+    `scheduled-post` dùng `health --json` + `agent.lock`, không `--force-lock` khi seed;
+    `itemRow` mở Bridge read-only. `identity pin --proxy` phân giải qua pool và từ chối
+    proxy sai bang rõ ràng.
+
+================================================================================
  HẾT
 ================================================================================

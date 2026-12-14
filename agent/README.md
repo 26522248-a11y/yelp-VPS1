@@ -38,7 +38,7 @@ agent/
       timing.js            sampleTimeVisited (nguồn duy nhất cho timeVisited)
     state/
       bridge.js            SQLite WAL: accounts/targets/items/observer_checks + kv
-                           + review_history (v11, append-only, không archive)
+                           + review_history (v12, append-only, T+30 dimensions)
       proxies.js           parse/geo/health/pick/pickSameGeo (multi-provider)
       proxiesApi.js        SocksNode API: balance + generate proxy khi pool thấp
       seed.js              nạp account/target → item idempotent, plan, pairing

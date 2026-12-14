@@ -197,14 +197,21 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
   4 persona theo weight: quick 25% (25-75 từ), standard 45% (75-160), detailed 20% (160-320),
   enthusiastic 10% (40-130, tối đa 2 dấu `!`). Validate theo style + chốt chống trùng
   (mở đầu cấm, cliché, 6 từ đầu, Jaccard ≥ 0.40). `batch --text auto` giới hạn `--limit <= 3`.
-- Schema: `user_version = 11`. `items` KHÔNG có `session_json`/`recon_json`; có bảng bất tử
-  `review_history` (verdict created/already, latest_bucket) + `accounts.persona_json`/
+- Schema: `user_version = 12`. `items` KHÔNG có `session_json`/`recon_json`; có bảng bất tử
+  `review_history` (verdict created/already, latest_bucket, style/account_tier/geo_rank/auth_mode) + `accounts.persona_json`/
   `quarantined_at` + `targets.category`. Migration luôn tạo đúng 1 backup (tag `v<current>`).
   Auth nằm ở `accounts.session_json`.
 - `adapters.actionTransport` chỉ nhận `browser`; GQL create không page load bị chặn.
 - `npm run typecheck` (`tsc -p tsconfig.json`, checkJs) phải 0 lỗi cùng với `npm test`.
 - `retry-dead` mặc định GIỮ `mutated=1`, không gỡ needs_email; chỉ `--force-unmutate` /
   `--unlock-email` mới đổi. WorkerLock chỉ áp cho run/post/batch/daemon/clean --vacuum.
+- `quarantined` là trạng thái bất biến qua `seed`; mở khoá bằng
+  `identity --action unquarantine --email <e>`. `clean --auto` bỏ qua recovery/kill/cache
+  khi WorkerLock còn sống (`skippedActiveWorker`).
+- `--text auto` chạy 4 pha: enrich → chọn cặp → LLM (ngoài transaction) → commit atomic.
+  Trần quán: small 2 / medium 4 / large 7 bài/7 ngày; quán `<20` review cấm cross-metro
+  trừ `allowCrossMetroOnSmall: true`; jitter mở cửa 0–75 phút. Chrome đóng chờ process
+  exit để flush cookie. Báo cáo `observe --report` có `byDimension` (authMode/geoRank/tier/style).
 - `policy.activeHours` (8.5-22 theo tz account) + `--ignore-active-hours`; magic-link vẫn
   tối đa 10 lần xoay exit cùng geo. Backup mặc định `<db>.backup-<ts>.db`.
 

@@ -9,6 +9,8 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { Bridge } = require('../src/state/bridge');
+const { readLock, isStale } = require('../src/core/lock');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const CLI = path.join(ROOT, 'agent', 'bin', 'cli.js');
@@ -52,8 +54,7 @@ function parseAccounts(file) {
 function openDb(dir) {
   const file = path.join(dir, 'bridge.db');
   if (!fs.existsSync(file)) return null;
-  const { DatabaseSync } = require('node:sqlite');
-  return new DatabaseSync(file, { readOnly: true });
+  return new Bridge(file, { readOnly: true, busyTimeoutMs: 5000 });
 }
 
 function run(args, timeoutMs) {
@@ -92,6 +93,15 @@ function main() {
 
   const text = String(job.text || '').replace(/\s+/g, ' ').trim();
   result.textChars = text.length;
+  // Job spec may carry either a URL or a bare alias; both live on the job first.
+  const targetRef = job.url || job.alias || spec.url || spec.alias;
+  const rating = Number(job.rating || spec.rating || 5) || 5;
+  const alias = (String(targetRef).match(/\/biz\/([A-Za-z0-9_-]+)/) || [])[1]
+    || String(targetRef).trim().split(/[\s,;]/)[0];
+  if (!alias) {
+    result.error = 'job has no url/alias';
+    finish(result, flags, 1);
+  }
 
   // The seeder picks the longest-idle eligible account (it already excludes
   // pairs that already reviewed this business, dead accounts and 24h cooldowns).
@@ -100,14 +110,15 @@ function main() {
   const acctFile = path.join(tmpDir, `accounts-${job.id}.txt`);
   const tgtFile = path.join(tmpDir, `targets-${job.id}.txt`);
   fs.writeFileSync(acctFile, accounts.map(a => `${a.email}:${a.pass}`).join('\n') + '\n', 'utf8');
-  fs.writeFileSync(tgtFile, `${spec.url || spec.alias}|1|${Number(spec.rating || 5)}|${text}\n`, 'utf8');
+  fs.writeFileSync(tgtFile, `${targetRef}|1|${rating}|${text}\n`, 'utf8');
 
   const dry = flags['dry-run'] ? ['--dry-run'] : [];
   const daemonUp = isDaemonUp(dir);
   result.mode = daemonUp ? 'daemon' : 'one-shot';
-  const lock = daemonUp && !flags['dry-run'] ? ['--force-lock'] : [];
   let code = 0;
-  const seed = run(['seed', '--from-legacy', '--accounts-only', '--targets-only', '--accounts', acctFile, '--targets', tgtFile, '--limit', '1', '--json', ...lock, ...dry]);
+  // `seed` is lock-free by design (it only writes PENDING rows), so it must not
+  // receive --force-lock: a live daemon's lock is not ours to override.
+  const seed = run(['seed', '--from-legacy', '--accounts-only', '--targets-only', '--accounts', acctFile, '--targets', tgtFile, '--limit', '1', '--json', ...dry]);
   result.steps.push({ step: 'seed', exit: seed.code, summary: seed.json && seed.json.summary, error: seed.json && seed.json.error });
   if (seed.code !== 0) code = seed.code;
 
@@ -120,7 +131,7 @@ function main() {
     finish(result, flags, 0);
   }
   if (!acct.email) {
-    result.account = (itemRow(dir, null, spec.alias) || {}).account || null;
+    result.account = (itemRow(dir, null, alias) || {}).account || null;
     result.error = 'seeder produced no item (account/target already used, text reused, or no eligible account)';
     finish(result, flags, 4);
   }
@@ -143,7 +154,7 @@ function main() {
   const deadline = Date.now() + waitMs;
   if (!code && !flags['dry-run']) {
     for (;;) {
-      const row = itemRow(dir, acct.email, spec.alias);
+      const row = itemRow(dir, acct.email, alias);
       result.item = row ? { id: row.id, state: row.state, error: row.error_code || null } : null;
       if (!row) break;
       if (row.state === 'DONE' || row.state === 'DEAD') break;
@@ -179,11 +190,16 @@ function itemRow(dir, email, alias) {
 }
 
 function isDaemonUp(dir) {
-  // A fresh heartbeat means the daemon owns recon/act; one-shot would hit LOCKED.
+  // The daemon owns execution when its control plane answers. Fall back to the
+  // SQLite-visible agent.lock (never the removed heartbeat.json) so a live
+  // worker is still detected on an older build.
   try {
-    const hb = JSON.parse(fs.readFileSync(path.join(dir, 'heartbeat.json'), 'utf8'));
-    const at = Date.parse(hb.at || hb.ts || 0);
-    return Number.isFinite(at) && Date.now() - at < 180000;
+    const h = run(['health', '--json', '--data', dir], 15000);
+    if (h.code === 0 && h.json && h.json.ok && h.json.summary && h.json.summary.daemon === 'up') return true;
+  } catch (e) { /* fall through to the lock */ }
+  try {
+    const cur = readLock(path.join(dir, 'agent.lock'));
+    return !!(cur && !isStale(cur));
   } catch (e) {
     return false;
   }

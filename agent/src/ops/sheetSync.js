@@ -31,7 +31,7 @@ function loadSheetConfig(cfg) {
     credentialsFile: (local && local.credentialsFile) || process.env.GOOGLE_APPLICATION_CREDENTIALS || null,
     tab: s.tab || DEFAULT_TAB,
     autoSync: s.autoSync !== false,
-    clearSessionAfterSync: s.clearSessionAfterSync !== false,
+    clearSessionAfterSync: Boolean(s.clearSessionAfterSync),
     configFile: s.configFile || null,
   };
 }
@@ -274,7 +274,9 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, log = 
       if (!append) { skipped++; missing.push(email); continue; }
       const row = [];
       row[0] = email;
-      row[1] = acc.pass || '';
+      // Never upload a password to a shared spreadsheet. The append path still
+      // creates the row; column B stays blank and the operator fills it locally.
+      row[1] = '';
       row[2] = name;
       row[3] = klass;
       row[4] = reviews == null ? '' : reviews;

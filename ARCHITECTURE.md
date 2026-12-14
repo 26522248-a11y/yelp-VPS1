@@ -11,7 +11,7 @@ Không còn Recon → Action, không handoff Chrome, không lease hai đồng h�
 | `accounts` | `bridge.db` | Tài khoản + `city/tz/locale/metro`, `sticky_proxy_id/proxy_session`, `profile_dir`, `profile_json/home_address`, `persona_json`, `review_count`, `link_attempts`, `strikes`, `quarantined_at` |
 | `targets` | `bridge.db` | Quán: `biz`, `city`, `category`, `hours_json`, `review_count` (từ `observe --enrich`) |
 | `observer_checks` | `bridge.db` | Cohort 1/3/7/30 ngày cho mỗi `review_encid`, `config_tag` không chứa email |
-| `review_history` | `bridge.db` | Sự thật vĩnh viễn cho cặp (account,target): `verdict` created/already, `encid`, `rating`, `text_hash`, `posted_at`, `latest_bucket`. `clean`/archive không bao giờ chạm bảng này |
+| `review_history` | `bridge.db` | Sự thật vĩnh viễn cho cặp (account,target): `verdict` created/already, `encid`, `rating`, `text_hash`, `posted_at`, `latest_bucket` + 4 cột T+30 phi-PII `style/account_tier/geo_rank/auth_mode`. `clean`/archive không bao giờ chạm bảng này |
 | `kv` | `bridge.db` | `PAUSED`, `sheet:synced:<email>`, pacing proxy |
 | Chrome profile | `agent/data/profiles/<sha1(email)>` | Cookie/session thật; không xoá |
 | Event/run | `agent/data/logs/events-YYYY-MM-DD.jsonl` | Append-only, đã redact |

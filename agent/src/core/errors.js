@@ -101,7 +101,7 @@ function codeOf(e) {
   if (/407|proxy auth|proxy 40\d|dead proxy/.test(msg)) return CODES.PROXY_DEAD;
   if (status === 407 || status === 403) return CODES.PROXY_DEAD;
   if (/429|rate.?limit|too many requests/.test(msg)) return CODES.RATE_LIMITED;
-  if (/timeout|etimedout|econnreset|eai_again|enotfound|socket hang|network|aborted/.test(msg)) return CODES.NETWORK_TIMEOUT;
+  if (/timed?\s?out|etimedout|econnreset|eai_again|enotfound|socket hang|network (error|timeout|failure)|net::|fetch failed|aborted/.test(msg)) return CODES.NETWORK_TIMEOUT;
   if (status === 401 || /unauthor|logged out|log ?in required|no zss|session expired/.test(msg)) return CODES.SESSION_EXPIRED;
   if (/email|confirm it's really you|require_link|two.factor/.test(msg)) return CODES.NEEDS_EMAIL;
   if (/incorrect|bad password|closed account|sai pass|banned/.test(msg)) return CODES.ACCOUNT_BANNED;

@@ -87,6 +87,36 @@ function pickLeastUsedProxy(ctx, city) {
   return candidates[0];
 }
 
+// Resolve --proxy through the pool so a bare host:port on a shared gateway is
+// pinned to the row that actually matches --city. A clear geo contradiction is
+// a usage error, not a silent cross-state pin.
+function resolvePinProxy(ctx, value, city) {
+  const raw = String(value || '').trim();
+  const file = ctx.cfg.proxiesFile;
+  if (!file || !fs.existsSync(file)) return { key: raw, session: null, resolved: false };
+  let pool;
+  try { pool = ProxyPool.fromFile(file); } catch (e) { return { key: raw, session: null, resolved: false }; }
+  const all = pool.all ? pool.all() : [];
+  let candidates = all.filter(px => String(px.key) === raw || `${px.host}:${px.port}` === raw);
+  if (!candidates.length) return { key: raw, session: null, resolved: false };
+  const metro = city ? findMetro(city) : null;
+  const wantedState = metro ? String(stateName(metro.state) || '').toLowerCase().replace(/_/g, ' ') : null;
+  if (wantedState) {
+    const matching = candidates.filter(px => {
+      const geo = parseProxyGeo(px);
+      return !!(geo && String(geo.state || '').toLowerCase() === wantedState);
+    });
+    if (matching.length) return { key: matching[0].key, session: matching[0].u || null, resolved: true };
+    // Only reject when at least one candidate carries a different, explicit
+    // state. A pool row with no state token is unknown, not a contradiction.
+    const known = candidates.map(px => parseProxyGeo(px)).find(g => g && g.state);
+    if (known && known.state) {
+      bad(`proxy ${raw} is in ${known.state}, not ${wantedState}`);
+    }
+  }
+  return { key: candidates[0].key, session: candidates[0].u || null, resolved: true };
+}
+
 function syncAccountGeo(ctx, row, isNew = false) {
   const email = String(row.email);
   const account = ctx.bridge.getAccount(email) || {};
@@ -163,7 +193,14 @@ function cmdIdentity(ctx) {
       patch.tz = f.tz || p.tz;
       patch.locale = p.locale;
     } else if (f.tz) patch.tz = f.tz;
-    if (f.proxy) patch.stickyProxyId = f.proxy;
+    if (f.proxy) {
+      const cur = ctx.bridge.getAccount(f.email) || {};
+      const resolved = resolvePinProxy(ctx, f.proxy, patch.city || f.city);
+      patch.stickyProxyId = resolved.key;
+      if (cur.sticky_proxy_id !== resolved.key || (resolved.session && resolved.session !== cur.proxy_session)) {
+        patch.proxySession = resolved.session || null;
+      }
+    }
     if (f.ip) patch.lastIp = f.ip;
     if (f.age != null) patch.ageDays = f.age;
     if (f.reviews != null) patch.reviewCount = f.reviews;
@@ -282,4 +319,4 @@ async function cmdObserve(ctx) {
   }
 }
 
-module.exports = { cmdIdentity, cmdObserve, parseIdentityCsv, pickLeastUsedProxy };
+module.exports = { cmdIdentity, cmdObserve, parseIdentityCsv, pickLeastUsedProxy, resolvePinProxy };

@@ -4,9 +4,8 @@
 // not to a second Node process.
 //
 // Loops:
-//   1. worker      â€” sequential claim (recon then action), concurrency 1
-//   2. lease sweep â€” every 15s
-//   3. housekeepingâ€” every 60s: disk guard, log compaction, lock refresh,
+//   1. worker      — sequential claim (predict -> journey -> submit), concurrency 1
+//   2. housekeeping— every 60s: disk guard, log compaction, lock refresh,
 //                    telemetry row (no separate telemetry loop)
 
 const fs = require('fs');
@@ -284,8 +283,6 @@ class AgentDaemon {
       cfg: this.cfg, engine: this.engine, bridge: this.bridge, log: this.log,
       port: this.cfg.daemon.port,
       token: this.controlToken,
-      snapshot: () => this._snapshot(),
-      reload: () => this._reloadConfig(),
     });
     this._alert('daemon_started', { code: 'OK', summary: { pid: process.pid, port: this.cfg.daemon.port, dataDir: this.cfg.dataDir } });
     const runPromise = this.engine.run();
