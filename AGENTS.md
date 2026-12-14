@@ -103,6 +103,7 @@ gọi LLM (đánh dấu `gen: deferred` để giữ bất biến 0 mạng).
 | `seed --alias A --text B` | job lẻ | không cần targets file |
 | `post --alias A --rating 5 --text B [--accounts f] [--dry-run]` | seed + chạy 1 bài | 1 chạm; `--text auto` = LLM viết |
 | `gen --alias A --count N [--out F] [--hint "..."]` | sinh N review theo 4 persona | không Chrome/DB; cần `LLM_API_KEY`; `--out` ghi `alias\|1\|rating\|text` |
+| `validate [--email e \| --accounts f] [--limit N] [--dry-run] [--no-sheet]` | chỉ credential validation: cold login + enrich profile account | không tạo item/không đăng bài; mask email/address mặc định (`--reveal`); tôn trọng pause/lock/infra gate (bỏ qua IP guard vì không gắn target) |
 | `batch --accounts f --targets f [--limit N] [--text auto] [--dry-run]` | seed + chạy batch | 1 chạm |
 | `run --limit N [--dry-run]` | chạy item `PENDING` | engine duy nhất |
 | `inspect --id <id>` / `--snapshot` | soi item / drift | có event JSONL |

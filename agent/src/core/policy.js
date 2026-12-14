@@ -163,8 +163,8 @@ function loadProxyPool(file) {
   } catch (e) { return null; }
 }
 
-/** @param {{ cfg?: any, bridge?: any, account?: any, proxy?: any, proxyPool?: any, observerPool?: any, exitIp?: string, target?: string, nowMs?: number, log?: any }} [opts] */
-function preflightInfraGate({ cfg, bridge, account, proxy, proxyPool, observerPool, exitIp, target, nowMs, log } = {}) {
+/** @param {{ cfg?: any, bridge?: any, account?: any, proxy?: any, proxyPool?: any, observerPool?: any, exitIp?: string, target?: string, nowMs?: number, log?: any, skipIpGuard?: boolean }} [opts] */
+function preflightInfraGate({ cfg, bridge, account, proxy, proxyPool, observerPool, exitIp, target, nowMs, log, skipIpGuard = false } = {}) {
   const blockers = [];
   const warnings = [];
   const acc = account || {};
@@ -237,7 +237,10 @@ function preflightInfraGate({ cfg, bridge, account, proxy, proxyPool, observerPo
   }
 
   const knownIp = String(exitIp || (acc.sticky_proxy_id && acc.last_ip) || (px && px.ip) || '').trim();
-  const ipWait = ipCollisionWait({ cfg, bridge, account: acc, exitIp: knownIp, target, nowMs });
+  // Validation-only runs never post to a target: a shared residential /24
+  // across unrelated login checks is not a target-coupling signal and must not
+  // block credential validation.
+  const ipWait = skipIpGuard ? { blocked: false, waitMs: 0 } : ipCollisionWait({ cfg, bridge, account: acc, exitIp: knownIp, target, nowMs });
   if (ipWait.blocked) {
     blockers.push({ code: ipWait.reason, waitMs: ipWait.waitMs, message: `${ipWait.reason} (${knownIp})` });
   }

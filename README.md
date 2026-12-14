@@ -60,6 +60,11 @@ node agent/bin/cli.js batch --accounts inbox.txt --targets maps.txt --limit 3 --
 node agent/bin/cli.js gen --alias <A> --count 3 --out targets.txt --json
 node agent/bin/cli.js batch --accounts inbox.txt --targets targets.txt --limit 3 --json
 
+# validation only: cold login + enrich profile (không tạo item, không đăng bài)
+node agent/bin/cli.js validate --email <e> --json
+node agent/bin/cli.js validate --accounts inbox.txt --limit 5 --dry-run --json
+node agent/bin/cli.js validate --email <e> --no-sheet --reveal --json
+
 # geo: ghim city/tz/proxy cho account (--repin ghi đè, --auto-pin tự chọn)
 # đã pin rồi thì đổi metro cần --force-geo
 node agent/bin/cli.js identity --action pin --alias <A> --auto-pin --json

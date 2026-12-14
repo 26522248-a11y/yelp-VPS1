@@ -10,6 +10,7 @@
 // between two processes. That hand-off is gone: the browser opened for the login
 // check is the browser that submits, and it is closed in `finally` on every path.
 
+const fs = require('fs');
 const path = require('path');
 const { AppError, CODES, classifyError, DriftError } = require('../core/errors');
 const { validateCreate } = require('../core/schema');
@@ -332,6 +333,138 @@ class ExecuteEngine {
   // state is retryable and never damages the account.
   // The /profile read costs one in-page request: only refresh when the account
   // has never been synced or the snapshot is older than 24h.
+  // Validation-only flow: cold login with the stored email/pass in a fresh
+  // temporary profile (so a logged-in persistent profile cannot hide a rotated
+  // password) and enrich the account profile snapshot. It never touches items,
+  // targets, review_history or observer checks.
+  async validateAccount(email, opts = {}) {
+    const t0 = now();
+    const emailStr = String(email || '').trim();
+    if (!emailStr) {
+      return { email: emailStr, verdict: 'blocked', ok: false, code: CODES.NO_ACCOUNT, reason: 'missing email', ms: 0 };
+    }
+    let acc;
+    try {
+      acc = this._loadAccount({ account: emailStr });
+    } catch (e) {
+      const info = classifyError(e);
+      return { email: emailStr, verdict: 'blocked', ok: false, code: info.code, reason: info.message, ms: now() - t0 };
+    }
+    let proxy = null;
+    try {
+      proxy = this._proxyFor(acc);
+    } catch (e) {
+      const info = classifyError(e);
+      return {
+        email: emailStr, verdict: 'blocked', ok: false, code: info.code, reason: info.message,
+        waitMs: Math.max(0, Number(e && e.meta && e.meta.retryAfterMs) || 0), ms: now() - t0,
+      };
+    }
+    if (!this.offline) {
+      const gate = policy.preflightInfraGate({
+        cfg: this.cfg, bridge: this.bridge, account: acc, proxy, proxyPool: this.proxies,
+        nowMs: now(), exitIp: (acc.sticky_proxy_id && acc.last_ip) || '',
+        skipIpGuard: true, log: this.log,
+      });
+      if (!gate.ok) {
+        const b = gate.blockers[0] || { code: CODES.UNKNOWN_ERROR, message: 'infra gate blocked' };
+        return {
+          email: emailStr, verdict: 'blocked', ok: false, code: b.code, reason: b.message,
+          waitMs: Math.max(0, Number(b.waitMs) || 0), ms: now() - t0,
+        };
+      }
+    }
+    const tmpRoot = this.cfg.tmpDir || path.join(this.cfg.dataDir || '.', 'tmp');
+    const tmpProfile = path.join(tmpRoot, `validate-${sha1(emailStr).slice(0, 12)}`);
+    try {
+      let out = null;
+      try {
+        out = await withTimeout(
+          this.adapter.login({
+            email: acc.email, pass: acc.pass, proxy, tz: acc.tz, locale: acc.locale,
+            profileDir: tmpProfile, keepBrowser: false, browser: null,
+          }),
+          Number(this.cfg.timeouts.loginMs || 180000) + 5000,
+          CODES.NETWORK_TIMEOUT,
+        );
+      } catch (e) {
+        const info = classifyError(e);
+        return {
+          email: emailStr, verdict: info.retryable ? 'retryable' : 'error', ok: false,
+          code: info.code, reason: info.message, ms: now() - t0,
+        };
+      }
+      if (out && out.browser && typeof out.browser.close === 'function') {
+        try { await out.browser.close(); } catch (e) { /* ignore */ }
+      }
+      const row = (out && out.row) || {};
+      const st = String(row.state || '');
+      if (st === 'ok') {
+        let ctxSession;
+        try {
+          ctxSession = this._sessionFromLogin(row, acc, proxy);
+        } catch (e) {
+          const info = classifyError(e);
+          return { email: emailStr, verdict: 'retryable', ok: false, code: info.code, reason: info.message, ms: now() - t0 };
+        }
+        const profileDir = this._profileDir(acc);
+        this.bridge.upsertAccount({
+          email: acc.email, state: 'valid', session: ctxSession, cookieAt: now(), lastLoginAt: now(),
+          lastIp: row.session.ip || acc.last_ip || null, profileDir,
+        });
+        const profile = row.stats && typeof row.stats === 'object' && row.stats.s !== -1 ? row.stats : null;
+        const homeAddress = row.homeAddress || null;
+        let saved = { changed: false };
+        if (profile || homeAddress) {
+          saved = this.bridge.saveProfile(acc.email, { profile: profile || undefined, homeAddress: homeAddress || undefined });
+        }
+        if (proxy && this.proxies) this.proxies.report(proxy, true, '200');
+        this.bridge.clearLinkAttempts(acc.email);
+        let sheetSynced = false;
+        if (!opts.noSheet && (saved.changed || !this.bridge.kvGet(`sheet:synced:${acc.email}`))) {
+          const sync = await this._syncAccountSheet(acc.email);
+          sheetSynced = !!(sync && sync.updated > 0);
+        }
+        const summary = profile ? {
+          name: profile.name || null,
+          reviews: Number.isFinite(Number(profile.reviews)) ? Number(profile.reviews) : null,
+          photos: Number.isFinite(Number(profile.photos)) ? Number(profile.photos) : null,
+          friends: Number.isFinite(Number(profile.friends)) ? Number(profile.friends) : null,
+          elite: !!profile.elite,
+        } : null;
+        this.log.info('validate_ok', { account: acc.email, changed: !!saved.changed, sheet: sheetSynced });
+        return {
+          email: emailStr, verdict: 'valid', ok: true, code: CODES.OK,
+          profile: summary, homeAddress, profileChanged: !!saved.changed, sheetSynced, ms: now() - t0,
+        };
+      }
+      if (st === 'badpass' || st === 'closed' || st === 'notfound') {
+        this.bridge.upsertAccount({ email: acc.email, state: 'dead', session: null });
+        this.log.warn('validate_invalid', { account: acc.email, detail: st });
+        return {
+          email: emailStr, verdict: 'invalid', ok: false, code: CODES.ACCOUNT_BANNED,
+          detail: st, reason: `login rejected: ${st}`, ms: now() - t0,
+        };
+      }
+      if (st === 'link') {
+        // Do not rotate exits or burn the magic-link budget here: validation only
+        // reports that Yelp wants email confirmation for this login.
+        return {
+          email: emailStr, verdict: 'link', ok: false, code: CODES.NEEDS_EMAIL,
+          detail: 'link', reason: 'magic link required (email confirmation needed)', ms: now() - t0,
+        };
+      }
+      const retryable = ['tokfail', 'noise', 'block', 'unable', 'r429', 'nozss'].includes(st);
+      return {
+        email: emailStr, verdict: retryable ? 'retryable' : 'failed', ok: false,
+        code: retryable ? CODES.NETWORK_TIMEOUT : CODES.AUTH_INVALID,
+        detail: st || 'unknown', reason: `login state: ${st || 'unknown'}`, ms: now() - t0,
+      };
+    } finally {
+      try { fs.rmSync(tmpProfile, { recursive: true, force: true }); } catch (e) { /* best effort */ }
+    }
+  }
+
   _profileStale(acc) {
     const at = Number(acc && acc.profile_synced_at || 0);
     if (!acc || !acc.profile || !at) return true;

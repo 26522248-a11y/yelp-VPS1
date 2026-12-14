@@ -808,6 +808,135 @@ async function cmdProfiles(ctx) {
   };
 }
 
+function maskAccountEmail(e) {
+  const s = String(e || '');
+  const at = s.indexOf('@');
+  return at > 0 ? `${s.slice(0, 1)}***@${s.slice(at + 1)}` : (s ? '***' : '');
+}
+
+function dryValidatePlan(ctx, email) {
+  const policy = require('../core/policy');
+  const acc = ctx.bridge.getAccount(email);
+  if (!acc) return { email, planned: false, code: 'NO_ACCOUNT', reason: 'account not in store' };
+  const state = String(acc.state || '');
+  if (/dead|banned|closed|removed/i.test(state)) return { email, planned: false, code: CODES.ACCOUNT_BANNED, reason: `account state is ${state}` };
+  if (/needs_email/i.test(state)) return { email, planned: false, code: CODES.NEEDS_EMAIL, reason: 'account requires email confirmation' };
+  if (/quarantined/i.test(state)) return { email, planned: false, code: CODES.ACCOUNT_BANNED, reason: 'account is quarantined' };
+  if (!acc.pass) return { email, planned: false, code: CODES.CONFIG_ERROR, reason: 'account has no password' };
+  if (!acc.city || !acc.tz || !acc.sticky_proxy_id) {
+    return { email, planned: false, code: CODES.ACCOUNT_GEO_UNPINNED, reason: 'account is missing city/tz/sticky_proxy_id' };
+  }
+  if (!ctx.cfg.offline) {
+    const proxy = ctx.proxies && ctx.proxies.byId ? ctx.proxies.byId(acc.sticky_proxy_id) : null;
+    const gate = policy.preflightInfraGate({
+      cfg: ctx.cfg, bridge: ctx.bridge, account: acc, proxy, proxyPool: ctx.proxies,
+      nowMs: now(), exitIp: (acc.sticky_proxy_id && acc.last_ip) || '',
+      skipIpGuard: true, log: null,
+    });
+    if (!gate.ok) {
+      const b = gate.blockers[0];
+      return { email, planned: false, code: b.code, reason: b.message, waitMs: Math.max(0, Number(b.waitMs) || 0) };
+    }
+  }
+  return { email, planned: true };
+}
+
+async function cmdValidate(ctx) {
+  const f = ctx.args.flags;
+  const dryRun = !!f.dryRun;
+  const reveal = !!f.reveal;
+  const limit = Math.max(1, Math.min(100, Number(f.limit || ctx.cfg.limits.default || 10)));
+  let emails = [];
+  let fileRows = [];
+  if (f.email) {
+    emails = [String(f.email).trim()].filter(Boolean);
+  } else if (f.accounts) {
+    const { parseAccountsFile } = require('../state/seed');
+    fileRows = parseAccountsFile(f.accounts);
+    emails = [...new Set(fileRows.map(r => r.email))].slice(0, limit);
+  } else {
+    emails = ctx.bridge.db.prepare('SELECT email FROM accounts ORDER BY email LIMIT ?').all(limit).map(r => r.email);
+  }
+  if (!emails.length) {
+    throw new AppError(CODES.NO_ACCOUNT, 'no accounts to validate', { hint: 'Pass --email <e> or --accounts <file>.' });
+  }
+  const mask = (e) => (reveal ? e : maskAccountEmail(e));
+
+  if (dryRun) {
+    const fileSet = new Set(fileRows.map(r => r.email));
+    const rows = emails.map(email => {
+      const plan = dryValidatePlan(ctx, email);
+      if (!plan.planned && plan.code === 'NO_ACCOUNT' && fileSet.has(email)) {
+        plan.code = CODES.ACCOUNT_GEO_UNPINNED;
+        plan.reason = 'new account from file has no geo/proxy pin; pin it before validating';
+      }
+      return { ...plan, email: mask(plan.email) };
+    });
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { mode: 'dry-run', total: rows.length, planned: rows.filter(r => r.planned).length, blocked: rows.filter(r => !r.planned).length },
+      data: { mode: 'validate', dryRun: true, rows },
+      next: ['node agent/bin/cli.js validate --email <e> --json'],
+    };
+  }
+
+  const daemon = await controlRequest(ctx.cfg, '/health');
+  if (daemon && daemon.ok) {
+    throw new AppError(CODES.LOCKED, 'daemon is running; stop it before validate', {
+      hint: 'Stop the daemon/service first; status/health remain available.',
+    });
+  }
+  const paused = readPause(ctx.cfg);
+  if (paused.active) {
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { paused: paused.kind, reason: paused.reason, processed: 0 },
+      data: { paused },
+      next: ['node agent/bin/cli.js resume --json', 'node agent/bin/cli.js status --json'],
+    };
+  }
+
+  // Import missing accounts from the file first (password only); their geo and
+  // proxy still have to be pinned before the infra gate lets them through.
+  let imported = 0;
+  if (fileRows.length) {
+    const wanted = new Set(emails);
+    for (const row of fileRows) {
+      if (!wanted.has(row.email)) continue;
+      if (!ctx.bridge.getAccount(row.email)) {
+        ctx.bridge.upsertAccount({ email: row.email, pass: row.pass, state: 'new' });
+        imported++;
+      }
+    }
+  }
+
+  const { ExecuteEngine } = require('../engines/execute');
+  const engine = new ExecuteEngine({
+    cfg: ctx.cfg, bridge: ctx.bridge, adapter: buildAdapterFactory(ctx)(), proxies: ctx.proxies,
+    forensics: ctx.forensics, log: ctx.log, offline: ctx.cfg.offline, signal: ctx.signal,
+  });
+  const rows = [];
+  const counts = { valid: 0, invalid: 0, link: 0, retryable: 0, failed: 0, blocked: 0, error: 0 };
+  try {
+    for (const email of emails) {
+      if (ctx.signal && ctx.signal.aborted) break;
+      const res = await engine.validateAccount(email, { noSheet: !!f.noSheet });
+      res.email = mask(res.email);
+      res.homeAddress = reveal ? (res.homeAddress || null) : (res.homeAddress ? '[hidden]' : null);
+      rows.push(res);
+      if (counts[res.verdict] != null) counts[res.verdict]++;
+    }
+  } finally {
+    try { engine.close(); } catch (e) { /* ignore */ }
+  }
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: { mode: 'validate', total: rows.length, ...counts, imported },
+    data: { rows, counts, imported, limit },
+    next: ['node agent/bin/cli.js profiles --json', 'node agent/bin/cli.js status --json'],
+  };
+}
+
 async function cmdRun(ctx) {
   const f = ctx.args.flags;
   return runExecution(ctx, {
@@ -1562,6 +1691,7 @@ const REGISTRY = {
     lock: true,
     lockWhen: p => (p.flags.action || 'status') !== 'status' && !p.flags.dryRun,
   },
+  validate: { run: cmdValidate, lock: true, lockUnlessDryRun: true },
   run: { run: cmdRun, lock: false },
   profiles: { run: cmdProfiles, lock: false },
   post: { run: cmdPost, lock: false },
@@ -1588,7 +1718,7 @@ function needsLock(parsed) {
 
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
-  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
+  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion, cmdValidate,
   cmdIdentity, cmdObserve, cmdProfiles, cmdGen, genContext,
   planAndMaybeGenerate, generateForPairs, firstSix, recentPairTexts,
   selectResourceCode,

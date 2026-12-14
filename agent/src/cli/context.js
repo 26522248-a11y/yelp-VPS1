@@ -63,6 +63,12 @@ function jsonHintOf(argv) {
 function hardTimeoutFor(parsed, cfg) {
   if (parsed.flags.timeoutMs) return Math.max(1000, Number(parsed.flags.timeoutMs));
   const cmd = parsed.cmd;
+  if (cmd === 'validate') {
+    const n = Math.max(1, Math.min(100, Number(parsed.flags.limit || cfg.limits.default || 10)));
+    const per = Number(cfg.timeouts.loginMs || 180000) + 15000;
+    const computed = n * per + 30000;
+    return Math.min(Number(cfg.timeouts.maxCommandMs || 7200000), Math.max(Number(cfg.timeouts.commandMs || 120000), computed));
+  }
   if (!['run', 'post', 'batch'].includes(cmd)) return cfg.timeouts.commandMs;
   const f = parsed.flags;
   const limit = f.all ? Math.min(100, Number(cfg.limits.reconMax || 100)) : Number(f.limit || cfg.limits.default);

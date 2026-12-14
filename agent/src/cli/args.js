@@ -128,6 +128,18 @@ const COMMANDS = {
     },
     positional: 0,
   },
+  validate: {
+    summary: 'credential validation only: cold login + enrich account profile (never posts)',
+    flags: {
+      email: { type: 'string' },
+      accounts: { type: 'string' },
+      limit: { type: 'int', min: 1, max: 100 },
+      'dry-run': { type: 'bool' },
+      'no-sheet': { type: 'bool' },
+      reveal: { type: 'bool' },
+    },
+    positional: 0,
+  },
   run: {
     summary: 'execute PENDING items, bounded by --limit (single engine)',
     flags: { ...LIMITS, rate: { type: 'float', min: 0.01, max: 20 }, guard: { type: 'bool' }, 'no-guard': { type: 'bool' } },
