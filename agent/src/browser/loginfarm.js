@@ -74,17 +74,20 @@ function pipeRelay(a, b, live) {
 }
 const DEFAULT_POST = '/login/%6E%65%77%61%6A%61%78';
 const CHROME = process.env.CHROME || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-// Fingerprint parity overrides (env names shared with yelp-credential-validation; no-op when unset).
-const FP = {
-  hc: process.env.FP_HC || '',
-  dm: process.env.FP_DM || '',
-  tp: process.env.FP_TP !== undefined && process.env.FP_TP !== '' ? process.env.FP_TP : '',
-  outer: process.env.FP_OUTER || '',
-  screen: process.env.FP_SCREEN || '',
-  uaVer: process.env.FP_UA_VER || '',
-  uaFull: process.env.FP_UA_FULL || '',
-  uaPlatformVer: process.env.FP_UA_PLATFORM_VER || '',
-  blink: process.env.FP_BLINK || '',
+// Fingerprint parity overrides (env names shared with yelp-credential-validation).
+// Defaults bake in the clean-reference (may-a) parity values so daemons/CLI launched from any
+// shell/service apply them even when the FP_* env vars are absent; set FP_PARITY=0 to disable.
+const FP_DISABLED = process.env.FP_PARITY === '0';
+const FP = FP_DISABLED ? { hc: '', dm: '', tp: '', outer: '', screen: '', uaVer: '', uaFull: '', uaPlatformVer: '', blink: '' } : {
+  hc: process.env.FP_HC || '2',
+  dm: process.env.FP_DM || '4',
+  tp: process.env.FP_TP !== undefined && process.env.FP_TP !== '' ? process.env.FP_TP : '0',
+  outer: process.env.FP_OUTER || '900x700',
+  screen: process.env.FP_SCREEN || '1024x768x892x553',
+  uaVer: process.env.FP_UA_VER || '158',
+  uaFull: process.env.FP_UA_FULL || '158.0.8127.109',
+  uaPlatformVer: process.env.FP_UA_PLATFORM_VER || '12.0.0',
+  blink: process.env.FP_BLINK || 'availablePointerTypes=1,primaryPointerType=1,availableHoverTypes=1,primaryHoverType=1',
 };
 
 function relay(ref, live) {
