@@ -43,7 +43,13 @@ function b64url(buf) {
   return Buffer.from(buf).toString('base64').replace(/=+$/g, '').replace(/\+/g, '-').replace(/\//g, '_');
 }
 
-async function getAccessToken(conf, fetchImpl = fetch) {
+const tokenCache = new Map();
+
+function tokenCacheKey(conf) {
+  return `${conf.credentialsFile || ''}|${conf.spreadsheetId || ''}`;
+}
+
+async function fetchAccessToken(conf, fetchImpl = fetch) {
   const creds = readJson(conf.credentialsFile);
   if (!creds || !creds.client_email || !creds.private_key) {
     throw new AppError(CODES.CONFIG_ERROR, `sheet credentials unreadable: ${conf.credentialsFile || '(unset)'}`, {
@@ -96,7 +102,28 @@ async function getAccessToken(conf, fetchImpl = fetch) {
   if (!j || !j.access_token) throw new AppError(CODES.CONFIG_ERROR, 'sheet token missing in response', {
     hint: `Token endpoint returned no access_token for ${creds.client_email}; re-run doctor --probe --json.`,
   });
-  return j.access_token;
+  const expiresIn = Math.max(60, Number(j.expires_in) || 3600);
+  return { token: j.access_token, expiresIn };
+}
+
+async function getAccessToken(conf, fetchImpl = fetch) {
+  const key = tokenCacheKey(conf);
+  const hit = tokenCache.get(key);
+  if (hit && hit.token && hit.expiresAt - 60000 > Date.now()) return hit.token;
+  if (hit && hit.promise) return hit.promise;
+  const promise = fetchAccessToken(conf, fetchImpl).then(({ token, expiresIn }) => {
+    tokenCache.set(key, { token, expiresAt: Date.now() + expiresIn * 1000 });
+    return token;
+  }).catch((e) => {
+    tokenCache.delete(key);
+    throw e;
+  });
+  tokenCache.set(key, { promise });
+  return promise;
+}
+
+function clearTokenCache() {
+  tokenCache.clear();
 }
 
 function columnLetter(index) {
@@ -357,6 +384,139 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, includ
   return { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, missing, synced };
 }
 
+// Batch variant used by `validate`: one whole-tab read, one batchUpdate (existing
+// rows + optional header cell) and one append (new rows). Keeps B=password,
+// K=cookie string and the raw home address column identical to syncAccounts.
+/**
+ * @param {any} [opts]
+ */
+async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, includeAddress = true, log = null, fetchImpl = fetch, tokenProvider = null } = {}) {
+  const conf = loadSheetConfig(cfg);
+  if (!conf.spreadsheetId) throw new Error('sheet spreadsheetId is not configured (agent/data/sheet.json or SPREADSHEET_ID)');
+  if (!tokenProvider && (!conf.credentialsFile || !fs.existsSync(conf.credentialsFile))) {
+    throw new Error(`sheet credentials file not found: ${conf.credentialsFile || '(unset)'}`);
+  }
+  const token = tokenProvider ? await tokenProvider(conf) : await getAccessToken(conf, fetchImpl);
+  const tab = String(conf.tab || DEFAULT_TAB);
+  const q = `'${tab.replace(/'/g, "''")}'`;
+  const wanted = [...new Set((emails || []).map(e => String(e).trim()).filter(Boolean))];
+  if (!wanted.length) return { updated: 0, skipped: 0, appended: 0, addressColumn: null, columnsAdded: 0, missing: [], synced: [], requests: 0 };
+
+  const allRes = await sheetRequest({ token, spreadsheetId: conf.spreadsheetId, pathname: `/values/${encodeURIComponent(q)}`, fetchImpl });
+  const values = allRes.values || [];
+  const header = (values[0] || []).slice();
+  const bodyRows = values.slice(1);
+
+  let addrCol = includeAddress ? header.findIndex(h => /home\s*address|địa chỉ/i.test(String(h || ''))) : -1;
+  let headerWrite = null;
+  if (includeAddress && addrCol < 0) {
+    addrCol = 11;
+    while (addrCol < header.length && String(header[addrCol] || '').trim() !== '') addrCol++;
+    headerWrite = { col: addrCol, value: 'Home address' };
+  }
+  const addrLetter = addrCol >= 0 ? columnLetter(addrCol) : null;
+  let grid = { expanded: 0 };
+  try {
+    grid = await ensureColumns({ token, spreadsheetId: conf.spreadsheetId, tab, minColumns: Math.max(11, addrCol + 1), fetchImpl });
+  } catch (e) {
+    if (log) log.warn('sheet_grid_expand_failed', { err: String(e && e.message || e).slice(0, 160) });
+  }
+  if (grid && grid.missing) {
+    throw new Error(`sheet tab not found: ${JSON.stringify(tab)} (normalized ${JSON.stringify(normalizeTabTitle(tab))})`);
+  }
+
+  const rowOf = new Map();
+  bodyRows.forEach((r, i) => {
+    const email = String((r && r[0]) || '').trim().toLowerCase();
+    if (email) rowOf.set(email, i + 2);
+  });
+
+  const data = [];
+  const appendRows = [];
+  const missing = [];
+  const synced = [];
+  let updated = 0;
+  let skipped = 0;
+  let requests = 2; // whole-tab read + grid metadata read
+  if (headerWrite) {
+    data.push({ range: `${q}!${addrLetter}1`, values: [[headerWrite.value]] });
+  }
+  for (const email of wanted) {
+    const key = email.toLowerCase();
+    const acc = bridge.getAccount(email);
+    if (!acc) { skipped++; missing.push(email); continue; }
+    const profile = acc.profile || null;
+    const name = profile && profile.name ? String(profile.name).trim() : '';
+    const reviews = profile && Number.isFinite(Number(profile.reviews)) ? Number(profile.reviews) : null;
+    const photos = profile && Number.isFinite(Number(profile.photos)) ? Number(profile.photos) : null;
+    const friends = profile && Number.isFinite(Number(profile.friends)) ? Number(profile.friends) : null;
+    const klass = acc.class ? String(acc.class) : '';
+    const state = acc.state ? String(acc.state) : '';
+    const pass = acc.pass ? String(acc.pass) : '';
+    const cookie = cookieStringOf(acc.session);
+    const addr = includeAddress ? buildAddress(profile, acc) : '';
+    const rowIndex = rowOf.get(key);
+    if (!rowIndex) {
+      if (!append) { skipped++; missing.push(email); continue; }
+      const row = [];
+      row[0] = email;
+      row[1] = pass;
+      row[2] = name;
+      row[3] = klass;
+      row[4] = reviews == null ? '' : reviews;
+      row[5] = photos == null ? '' : photos;
+      row[6] = friends == null ? '' : friends;
+      row[7] = state;
+      row[8] = '';
+      row[9] = acc.review_count ? String(acc.review_count) : '';
+      row[10] = cookie;
+      if (addrCol >= 0) row[addrCol] = addr;
+      appendRows.push(row);
+      updated++;
+      synced.push(email);
+      continue;
+    }
+    const before = data.length;
+    const put = (col, value) => {
+      if (value === '' || value === null || value === undefined) return;
+      if (typeof value === 'number' && !(value > 0) && !acc.profile_synced_at) return;
+      data.push({ range: `${q}!${col}${rowIndex}`, values: [[value]] });
+    };
+    put('B', pass);
+    put('C', name);
+    put('D', klass);
+    put('E', reviews);
+    put('F', photos);
+    put('G', friends);
+    put('H', state);
+    put('K', cookie);
+    if (addrLetter) put(addrLetter, addr);
+    if (data.length > before) { updated++; synced.push(email); }
+  }
+  if (data.length) {
+    requests++;
+    await sheetRequest({
+      token, spreadsheetId: conf.spreadsheetId,
+      pathname: '/values:batchUpdate',
+      method: 'POST',
+      body: { valueInputOption: 'RAW', data },
+      fetchImpl,
+    });
+  }
+  if (appendRows.length) {
+    requests++;
+    await sheetRequest({
+      token, spreadsheetId: conf.spreadsheetId,
+      pathname: `/values/${encodeURIComponent(`${q}!A1`)}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      method: 'POST',
+      body: { values: appendRows },
+      fetchImpl,
+    });
+  }
+  if (log) log.info('sheet_sync_batch', { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, at: new Date(now()).toISOString() });
+  return { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, missing, synced, requests };
+}
+
 module.exports = {
-  SCOPE, DEFAULT_TAB, loadSheetConfig, getAccessToken, columnLetter, ensureColumns, normalizeTabTitle, syncAccounts, buildAddress, cookieStringOf,
+  SCOPE, DEFAULT_TAB, loadSheetConfig, getAccessToken, clearTokenCache, columnLetter, ensureColumns, normalizeTabTitle, syncAccounts, syncAccountsBatch, buildAddress, cookieStringOf,
 };

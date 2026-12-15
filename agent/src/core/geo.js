@@ -112,11 +112,42 @@ function haversineKm(a, b) {
   return Math.round(2 * R * Math.asin(Math.min(1, Math.sqrt(h))) * 10) / 10;
 }
 
+// Default IANA timezone per US state (50 states + DC). Split-timezone states
+// use the zone of the largest metro; an explicit metro match always wins.
+const STATE_TZ = {
+  AL: 'America/Chicago', AK: 'America/Anchorage', AZ: 'America/Phoenix', AR: 'America/Chicago',
+  CA: 'America/Los_Angeles', CO: 'America/Denver', CT: 'America/New_York', DE: 'America/New_York',
+  DC: 'America/New_York', FL: 'America/New_York', GA: 'America/New_York', HI: 'Pacific/Honolulu',
+  ID: 'America/Boise', IL: 'America/Chicago', IN: 'America/Indiana/Indianapolis', IA: 'America/Chicago',
+  KS: 'America/Chicago', KY: 'America/New_York', LA: 'America/Chicago', ME: 'America/New_York',
+  MD: 'America/New_York', MA: 'America/New_York', MI: 'America/Detroit', MN: 'America/Chicago',
+  MS: 'America/Chicago', MO: 'America/Chicago', MT: 'America/Denver', NE: 'America/Chicago',
+  NV: 'America/Los_Angeles', NH: 'America/New_York', NJ: 'America/New_York', NM: 'America/Denver',
+  NY: 'America/New_York', NC: 'America/New_York', ND: 'America/Chicago', OH: 'America/New_York',
+  OK: 'America/Chicago', OR: 'America/Los_Angeles', PA: 'America/New_York', RI: 'America/New_York',
+  SC: 'America/New_York', SD: 'America/Chicago', TN: 'America/Chicago', TX: 'America/Chicago',
+  UT: 'America/Denver', VT: 'America/New_York', VA: 'America/New_York', WA: 'America/Los_Angeles',
+  WV: 'America/New_York', WI: 'America/Chicago', WY: 'America/Denver',
+};
+
+function stateDefaultTz(state) {
+  const abbr = stateAbbr(state) || (STATE_TZ[String(state || '').toUpperCase()] ? String(state).toUpperCase() : null);
+  return abbr ? (STATE_TZ[abbr] || null) : null;
+}
+
 // A session profile is the atomic claim we make to the platform: one IP, one
 // timezone, one locale, one metro. `confident` is false when any part was
 // supplied by a fallback rather than derived from evidence.
 function deriveProfile(input = {}) {
-  const metro = findMetro(input.city) || findMetro(input.homeCity);
+  const rawCity = input.city ? String(input.city).trim() : '';
+  const parsedInput = rawCity ? parseUsCityState(rawCity) : null;
+  let metro = null;
+  if (parsedInput) {
+    const m = findMetro(parsedInput.city);
+    if (m && m.state === parsedInput.state) metro = m;
+  } else {
+    metro = findMetro(input.city) || findMetro(input.homeCity);
+  }
   const fallbackTz = input.fallbackTz || null;
   const fallbackLocale = input.fallbackLocale || 'en-US';
   if (metro) {
@@ -130,6 +161,21 @@ function deriveProfile(input = {}) {
       confident: true,
       source: 'metro',
     };
+  }
+  if (parsedInput) {
+    const tz = stateDefaultTz(parsedInput.state);
+    if (tz) {
+      return {
+        city: `${parsedInput.city}, ${parsedInput.state}`,
+        state: parsedInput.state,
+        tz,
+        locale: fallbackLocale,
+        lat: null,
+        lon: null,
+        confident: true,
+        source: 'state',
+      };
+    }
   }
   const tz = fallbackTz || FALLBACK.tz;
   const known = METROS.find(m => m.tz === tz) || FALLBACK;
@@ -166,40 +212,75 @@ function parseUsCityState(address) {
   return { city, state };
 }
 
-// Map a home address to the canonical metro profile used everywhere else.
-// Never falls back to New York: an address outside the 30 metros in this file
-// returns ok:false (reason 'unmapped_geo') so the caller keeps the raw string
-// for the sheet and never auto-pins a proxy for the wrong state.
+// Canonical comparison key: metro city for known metros, otherwise normalized
+// "city, ST" so same-name cities in different states never collide.
+function placeKey(city) {
+  const s = String(city || '').trim();
+  if (!s) return '';
+  const parsed = parseUsCityState(s);
+  if (parsed) {
+    const metro = findMetro(parsed.city);
+    if (metro && metro.state === parsed.state) return metro.city;
+    return `${parsed.city.toLowerCase()}, ${parsed.state}`;
+  }
+  const metro = findMetro(s);
+  return metro ? metro.city : s.toLowerCase();
+}
+
+function stateOfCity(city) {
+  const s = String(city || '').trim();
+  if (!s) return null;
+  const parsed = parseUsCityState(s);
+  if (parsed) return parsed.state;
+  const metro = findMetro(s);
+  return metro ? metro.state : null;
+}
+
+// Map a home address to a canonical geo profile. 30 known metros keep the
+// metro-city shape; every other well-formed US "City, ST" address becomes
+// city="City, ST" with metro=null and the state default timezone. Never falls
+// back to New York: only an empty/unknown state returns unmapped_geo so the
+// caller keeps the raw string for the sheet and never auto-pins.
 function geoFromHomeAddress(address) {
   const raw = String(address || '').trim();
   if (!raw) return { ok: false, reason: 'no_home_address', state: null };
   const parsed = parseUsCityState(raw);
   if (!parsed) return { ok: false, reason: 'unmapped_geo', state: null };
   const metro = findMetro(parsed.city);
-  if (!metro || metro.state !== parsed.state) {
-    return { ok: false, reason: 'unmapped_geo', state: parsed.state, rawCity: parsed.city };
+  if (metro && metro.state === parsed.state) {
+    const prof = deriveProfile({ city: parsed.city });
+    if (prof.confident) {
+      return {
+        ok: true,
+        city: prof.city,
+        metro: prof.city,
+        state: prof.state,
+        tz: prof.tz,
+        locale: prof.locale,
+        homeCity: parsed.city,
+      };
+    }
   }
-  const prof = deriveProfile({ city: parsed.city });
-  if (!prof.confident) return { ok: false, reason: 'unmapped_geo', state: parsed.state, rawCity: parsed.city };
+  const tz = stateDefaultTz(parsed.state);
+  if (!tz) return { ok: false, reason: 'unmapped_geo', state: parsed.state, rawCity: parsed.city };
   return {
     ok: true,
-    city: prof.city,
-    metro: prof.city,
-    state: prof.state,
-    tz: prof.tz,
-    locale: prof.locale,
+    city: `${parsed.city}, ${parsed.state}`,
+    metro: null,
+    state: parsed.state,
+    tz,
+    locale: 'en-US',
     homeCity: parsed.city,
+    stateCity: true,
   };
 }
 
-// Two cities are the same when both resolve to the same canonical metro. Both
-// sides must be present so undefined === undefined never reports a match.
+// Two cities are the same when both resolve to the same canonical metro or the
+// same exact "City, ST". Both sides must be present so undefined === undefined
+// never reports a match.
 function sameGeoCity(a, b) {
-  if (!a || !b) return false;
-  const ma = findMetro(a);
-  const mb = findMetro(b);
-  const ka = ma ? ma.city : String(a).trim().toLowerCase();
-  const kb = mb ? mb.city : String(b).trim().toLowerCase();
+  const ka = placeKey(a);
+  const kb = placeKey(b);
   return !!ka && !!kb && ka === kb;
 }
 
@@ -250,5 +331,5 @@ function travelCheck(prev, next, opts = {}) {
 
 module.exports = {
   METROS, FALLBACK, metros, findMetro, stateName, stateAbbr, haversineKm, deriveProfile, consistency, travelCheck, norm,
-  parseUsCityState, geoFromHomeAddress, sameGeoCity,
+  parseUsCityState, geoFromHomeAddress, sameGeoCity, stateDefaultTz, placeKey, stateOfCity,
 };

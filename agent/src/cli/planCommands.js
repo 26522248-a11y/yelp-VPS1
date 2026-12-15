@@ -10,7 +10,7 @@ const { CODES, EXIT, AppError } = require('../core/errors');
 const { sha1 } = require('../core/util');
 const { Observer } = require('../engines/observer');
 const { ProxyPool, parseProxyGeo } = require('../state/proxies');
-const { deriveProfile, stateName, findMetro } = require('../core/geo');
+const { deriveProfile, stateName, findMetro, stateOfCity } = require('../core/geo');
 
 function ok(summary, data, next) {
   return { ok: true, code: CODES.OK, exit: EXIT.OK, summary, data, next: next || [] };
@@ -100,7 +100,7 @@ function resolvePinProxy(ctx, value, city) {
   let candidates = all.filter(px => String(px.key) === raw || `${px.host}:${px.port}` === raw);
   if (!candidates.length) return { key: raw, session: null, resolved: false };
   const metro = city ? findMetro(city) : null;
-  const wantedState = metro ? String(stateName(metro.state) || '').toLowerCase().replace(/_/g, ' ') : null;
+  const wantedState = String(stateName(metro ? metro.state : stateOfCity(city)) || '').toLowerCase().replace(/_/g, ' ') || null;
   if (wantedState) {
     const matching = candidates.filter(px => {
       const geo = parseProxyGeo(px);
@@ -140,7 +140,7 @@ function syncAccountGeo(ctx, row, isNew = false) {
   const patch = {
     email,
     city: p.city,
-    metro: p.city,
+    metro: p.source === 'metro' ? p.city : null,
     tz: p.tz,
     locale: p.locale,
     profileDir: path.join(ctx.cfg.profiles.dir, sha1(email)),
@@ -197,7 +197,7 @@ function cmdIdentity(ctx) {
       const p = deriveProfile({ city: f.city });
       if (!p.confident) bad(`unknown metro: ${f.city}`);
       patch.city = p.city;
-      patch.metro = p.city;
+      patch.metro = p.source === 'metro' ? p.city : null;
       patch.tz = f.tz || p.tz;
       patch.locale = p.locale;
     } else if (f.tz) patch.tz = f.tz;

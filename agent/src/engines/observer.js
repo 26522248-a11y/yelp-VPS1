@@ -16,7 +16,7 @@ const { ProxyPool } = require('../state/proxies');
 const { proxyToUrl } = require('../net/proxyUrl');
 const { createYelpAdapter } = require('../adapters/yelp');
 const { now } = require('../core/util');
-const { findMetro, stateName } = require('../core/geo');
+const { findMetro, stateName, stateAbbr } = require('../core/geo');
 const BAD_BUCKETS = new Set(['notRecommended', 'removed']);
 
 // Public review feed (discovered from the business page network trace). This is
@@ -240,6 +240,27 @@ class Observer {
     return null;
   }
 
+  _stateFromNode(node) {
+    if (!node || typeof node !== 'object') return null;
+    const raw = [
+      node.state,
+      node.location && node.location.state,
+      node.location && node.location.address && node.location.address.state,
+      node.location && node.location.address && node.location.address.state_code,
+    ].find(v => typeof v === 'string' && v.trim());
+    return raw ? stateAbbr(raw) : null;
+  }
+
+  _composeCity(city, state) {
+    const c = city ? String(city).trim() : '';
+    if (!c) return null;
+    if (/,\s*[A-Za-z]{2}\s*$/.test(c)) return c;
+    if (!state) return c;
+    const metro = findMetro(c);
+    if (metro && metro.state === state) return c;
+    return `${c}, ${state}`;
+  }
+
   // Primary business category, used by the generator for topic context.
   _categoryFromNode(node) {
     if (!node || typeof node !== 'object') return null;
@@ -293,7 +314,7 @@ class Observer {
       return {
         biz: j.id,
         name: j.name || null,
-        city: j.location && j.location.city ? String(j.location.city) : null,
+        city: this._composeCity(j.location && j.location.city ? String(j.location.city) : null, stateAbbr(j.location && j.location.state)),
         reviewCount: Number(j.review_count || 0) || 0,
         category: Array.isArray(j.categories) && j.categories[0] ? String(j.categories[0].title || '').trim() || null : null,
         hours: fusionHours(j.hours),
@@ -323,7 +344,7 @@ class Observer {
     return {
       biz,
       name: node.name || (basic && basic.name) || null,
-      city: city ? String(city) : null,
+      city: nodeCity ? this._composeCity(city, this._stateFromNode(node)) : (city ? String(city) : null),
       reviewCount: Number(node.reviewCount || node.review_count || 0) || 0,
       category: this._categoryFromNode(node),
       hours: null,
@@ -418,10 +439,11 @@ class Observer {
       if (node && (node.encid || node.biz)) {
         const nodeCity = this._cityFromNode(node);
         const aliasCity = nodeCity ? null : this._cityFromAlias(chunk[i]);
+        const composed = nodeCity ? this._composeCity(nodeCity, this._stateFromNode(node)) : null;
         found.set(chunk[i], {
           biz: String(node.encid || node.biz),
           name: node.name || null,
-          city: nodeCity ? String(nodeCity) : (aliasCity ? String(aliasCity) : null),
+          city: composed || (aliasCity ? String(aliasCity) : null),
           reviewCount: Number(node.reviewCount || node.review_count || 0) || 0,
           category: this._categoryFromNode(node),
           hours: null,
@@ -443,7 +465,7 @@ class Observer {
         if (!node) continue;
         const nodeCity = this._cityFromNode(node) || row.city;
         const aliasCity = nodeCity ? null : this._cityFromAlias(alias);
-        const city = nodeCity || aliasCity;
+        const city = nodeCity ? this._composeCity(nodeCity, this._stateFromNode(node)) : aliasCity;
         row.city = city ? String(city) : null;
         row.citySource = nodeCity ? (row.citySource === 'alias-metro' ? 'alias-metro' : 'gql') : (aliasCity ? 'alias-metro' : 'none');
         if (aliasCity && row.source === 'gql-batch') row.source = 'gql+alias-metro';

@@ -222,18 +222,18 @@ test('unmapped home_address yields unmapped_geo, stores raw address, and sheet p
   const dir = tmpDir('validate-unmapped');
   const email = 'oh@example.com';
   const pool = new ProxyPool({ items: [mkProxy('TXKEY', { country: 'us', state: 'texas' })] });
-  const { cfg, bridge, engine } = engineFor(dir, pool, 'Youngstown, OH');
+  const { cfg, bridge, engine } = engineFor(dir, pool, 'Mars, ZZ');
   try {
     bridge.upsertAccount({ email, pass: 'pw', state: 'new' });
     const res = await engine.validateAccount(email, { noSheet: true });
     assert.equal(res.verdict, 'valid', JSON.stringify(res));
     assert.equal(res.pinStatus, 'unmapped_geo');
     assert.equal(res.geo.city, null);
-    assert.equal(res.geo.state, 'OH');
+    assert.equal(res.geo.state, null);
     assert.equal(res.geo.tz, null);
-    assert.equal(res.homeAddress, 'Youngstown, OH');
+    assert.equal(res.homeAddress, 'Mars, ZZ');
     const acc = bridge.getAccount(email);
-    assert.equal(acc.home_address, 'Youngstown, OH', 'raw address preserved in DB');
+    assert.equal(acc.home_address, 'Mars, ZZ', 'raw address preserved in DB');
     assert.equal(acc.city, null, 'never falls back to New York');
     assert.equal(acc.tz, null, 'never falls back to New York tz');
     assert.equal(acc.sticky_proxy_id, null, 'never auto-pins an unmatched proxy');
@@ -256,7 +256,7 @@ test('unmapped home_address yields unmapped_geo, stores raw address, and sheet p
     const batch = capture.find(c => c.url.includes('values:batchUpdate') && c.body && c.body.data);
     assert.ok(batch, 'sheet batch issued');
     const byCol = Object.fromEntries(batch.body.data.map(d => [d.range.split('!')[1], d.values[0][0]]));
-    assert.equal(byCol.L2, 'Youngstown, OH', 'raw home address copied verbatim');
+    assert.equal(byCol.L2, 'Mars, ZZ', 'raw home address copied verbatim');
     assert.ok(!Object.values(byCol).some(v => /new york/i.test(String(v))), 'no New York fallback on the sheet');
     assert.equal(byCol.B2, 'pw', 'password written');
     assert.match(String(byCol.K2), /zss=/, 'cookie string written');

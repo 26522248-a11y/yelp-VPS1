@@ -10,7 +10,7 @@
 // There is no shadow tier and no defer timer: a blocker either carries a wait
 // (time-dependent) or it is static and quarantines the item.
 
-const { findMetro } = require('./geo');
+const { findMetro, placeKey, stateOfCity } = require('./geo');
 const { now } = require('./util');
 
 const MIN_TEXT = 20;
@@ -206,8 +206,7 @@ function preflightInfraGate({ cfg, bridge, account, proxy, proxyPool, observerPo
     if (proxyGeo.country && String(proxyGeo.country).toLowerCase() !== 'us') {
       blockers.push({ code: 'PROXY_GEO_MISMATCH', waitMs: 0, message: `proxy country is ${proxyGeo.country}, not us` });
     } else {
-      const metro = findMetro(acc.city);
-      const accountState = metro ? metro.state : null;
+      const accountState = stateOfCity(acc.city);
       let proxyState = proxyGeo.state || null;
       if (!proxyState && proxyGeo.city) {
         const pm = findMetro(proxyGeo.city);
@@ -266,22 +265,20 @@ function targetCooldownMs(cfg, reviewCount, alias) {
 
 function sameArea(aCity, tCity) {
   if (!aCity || !tCity) return false;
-  const a = findMetro(aCity);
-  const t = findMetro(tCity);
-  if (a && t) return a.city === t.city;
-  return String(aCity).trim().toLowerCase() === String(tCity).trim().toLowerCase();
+  const ka = placeKey(aCity);
+  const kt = placeKey(tCity);
+  return !!ka && ka === kt;
 }
 
 function sameState(aCity, tCity) {
   if (!aCity || !tCity) return false;
-  const a = findMetro(aCity);
-  const t = findMetro(tCity);
-  return !!(a && t && a.state === t.state);
+  const a = stateOfCity(aCity);
+  const t = stateOfCity(tCity);
+  return !!(a && t && a === t);
 }
 
 function metroState(city) {
-  const m = findMetro(city);
-  return m ? m.state : null;
+  return stateOfCity(city);
 }
 
 // Hours shape: { open, close, days } (legacy) or
