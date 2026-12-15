@@ -234,7 +234,7 @@ test('runJob persists the profile snapshot captured on a reused session (P)', as
   } finally { bridge.close(); }
 });
 
-test('sheet sync writes C/D/E/F/G/H + a new Home address column, never cookies (P)', async () => {
+test('sheet sync writes password + cookie (B/K) and C/D/E/F/G/H + a new Home address column', async () => {
   const dir = tmpDir('sheet-sync');
   const cfg = loadConfig({ dataDir: dir });
   cfg.sheet.configFile = path.join(dir, 'sheet.json');
@@ -262,11 +262,12 @@ test('sheet sync writes C/D/E/F/G/H + a new Home address column, never cookies (
     const batch = capture.find(c => c.url.includes('values:batchUpdate'));
     assert.ok(batch, 'one batchUpdate');
     const ranges = batch.body.data.map(d => d.range);
-    for (const col of ['C2', 'D2', 'E2', 'F2', 'G2', 'H2', 'L2']) {
+    for (const col of ['B2', 'C2', 'D2', 'E2', 'F2', 'G2', 'H2', 'K2', 'L2']) {
       assert.ok(ranges.some(r => r.endsWith('!' + col)), `missing ${col} in ${ranges.join(',')}`);
     }
-    assert.ok(!JSON.stringify(batch.body).includes('TOPSECRET'), 'cookies never leave the process');
-    assert.ok(!ranges.some(r => r.endsWith('!K2')), 'column K untouched');
+    const cell = col => batch.body.data.find(d => d.range.endsWith('!' + col));
+    assert.equal(cell('B2').values[0][0], 'secret', 'password written to B');
+    assert.equal(cell('K2').values[0][0], 'zss=TOPSECRET', 'cookie string written to K');
     const hdr = capture.find(c => c.method === 'PUT');
     assert.equal(hdr.body.values[0][0], 'Home address');
   } finally { bridge.close(); }

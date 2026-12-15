@@ -1,9 +1,10 @@
 'use strict';
 // Google Sheets export for account profile snapshots.
 //
-// Only non-secret profile data is written: name, class, reviews, photos,
-// friends, state and home address. Cookies (zss/ys) are NEVER sent to the sheet;
-// column K is never touched.
+// The operator's sheet is the live account inventory: email, password (from
+// accounts.pass), profile stats, state, session cookie string (column K) and
+// the raw home address are written verbatim. The address is copied exactly as
+// Yelp returned it, even when it cannot be mapped to a metro.
 //
 // Secrets live outside config.yaml (tracked): spreadsheetId + credentialsFile
 // come from agent/data/sheet.json (gitignored) or SPREADSHEET_ID /
@@ -193,6 +194,14 @@ function buildAddress(profile, account) {
   return addr;
 }
 
+function cookieStringOf(session) {
+  const cookies = session && Array.isArray(session.cookies) ? session.cookies : [];
+  return cookies
+    .filter(c => c && c.name && c.value !== undefined && c.value !== null && c.value !== '')
+    .map(c => `${c.name}=${c.value}`)
+    .join('; ');
+}
+
 // Sync the given emails (or every account with a profile) into the sheet.
 // Returns { updated, skipped, appended, addressColumn, missing }.
 /**
@@ -237,7 +246,8 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, includ
     throw new Error(`sheet tab not found: ${JSON.stringify(tab)} (normalized ${JSON.stringify(normalizeTabTitle(tab))})`);
   }
 
-  const rowsRes = await sheetRequest({ token, spreadsheetId: conf.spreadsheetId, pathname: `/values/${encodeURIComponent(`${q}!A2:${addrLetter}`)}`, fetchImpl });
+  const readEndCol = columnLetter(Math.max(addrCol, 10));
+  const rowsRes = await sheetRequest({ token, spreadsheetId: conf.spreadsheetId, pathname: `/values/${encodeURIComponent(`${q}!A2:${readEndCol}`)}`, fetchImpl });
   const rows = rowsRes.values || [];
   const rowOf = new Map();
   rows.forEach((r, i) => {
@@ -267,6 +277,8 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, includ
     const friends = profile && Number.isFinite(Number(profile.friends)) ? Number(profile.friends) : null;
     const klass = acc.class ? String(acc.class) : '';
     const state = acc.state ? String(acc.state) : '';
+    const pass = acc.pass ? String(acc.pass) : '';
+    const cookie = cookieStringOf(acc.session);
     const addr = includeAddress ? buildAddress(profile, acc) : '';
 
     const rowIndex = rowOf.get(key);
@@ -274,9 +286,9 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, includ
       if (!append) { skipped++; missing.push(email); continue; }
       const row = [];
       row[0] = email;
-      // Never upload a password to a shared spreadsheet. The append path still
-      // creates the row; column B stays blank and the operator fills it locally.
-      row[1] = '';
+      // The operator asked for the full inventory in the sheet: password and
+      // session cookie string are written verbatim, never blanked.
+      row[1] = pass;
       row[2] = name;
       row[3] = klass;
       row[4] = reviews == null ? '' : reviews;
@@ -285,7 +297,7 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, includ
       row[7] = state;
       row[8] = '';
       row[9] = acc.review_count ? String(acc.review_count) : '';
-      row[10] = '';
+      row[10] = cookie;
       if (addrCol >= 0) row[addrCol] = addr;
       appendRows.push(row);
       updated++;
@@ -302,12 +314,14 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, includ
       data.push({ range: `${q}!${col}${rowIndex}`, values: [[value]] });
     };
     const before = data.length;
+    put('B', pass);
     put('C', name);
     put('D', klass);
     put('E', reviews);
     put('F', photos);
     put('G', friends);
     put('H', state);
+    put('K', cookie);
     if (addrLetter) put(addrLetter, addr);
     // Only a row that actually produced at least one cell counts as synced.
     if (data.length > before) {
@@ -344,5 +358,5 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, includ
 }
 
 module.exports = {
-  SCOPE, DEFAULT_TAB, loadSheetConfig, getAccessToken, columnLetter, ensureColumns, normalizeTabTitle, syncAccounts, buildAddress,
+  SCOPE, DEFAULT_TAB, loadSheetConfig, getAccessToken, columnLetter, ensureColumns, normalizeTabTitle, syncAccounts, buildAddress, cookieStringOf,
 };

@@ -13,7 +13,7 @@ const { CODES } = require('../src/core/errors');
 
 const noop = { info() {}, warn() {}, debug() {}, error() {} };
 
-test('sheet append never uploads the account password and keeps the session by default', async () => {
+test('sheet append writes the account password and session cookie verbatim', async () => {
   const { syncAccounts, loadSheetConfig } = require('../src/ops/sheetSync');
   const dir = tmpDir('v12-sheet-append');
   const cfg = loadConfig({ dataDir: dir });
@@ -33,13 +33,16 @@ test('sheet append never uploads the account password and keeps the session by d
     return { ok: true, json: async () => ({ updates: { updatedRows: 1 }, totalUpdatedCells: 1 }) };
   };
   try {
-    b.upsertAccount({ email: 'secret@example.com', pass: 'SUPER_SECRET', state: 'valid', city: 'Norfolk', tz: 'America/New_York' });
+    b.upsertAccount({
+      email: 'secret@example.com', pass: 'SUPER_SECRET', state: 'valid', city: 'Norfolk', tz: 'America/New_York',
+      session: { cookies: [{ name: 'zss', value: 'COOKIE_OK' }, { name: 'ys', value: 'YS1' }] },
+    });
     const res = await syncAccounts({ cfg, bridge: b, append: true, fetchImpl: fakeFetch, tokenProvider: async () => 'tok' });
     assert.equal(res.appended, 1);
     const append = capture.find(c => c.url.includes(':append'));
     assert.ok(append, 'append request issued');
-    assert.equal(append.body.values[0][1], '', 'password column must stay blank');
-    assert.ok(!JSON.stringify(capture).includes('SUPER_SECRET'));
+    assert.equal(append.body.values[0][1], 'SUPER_SECRET', 'password column is written');
+    assert.equal(append.body.values[0][10], 'zss=COOKIE_OK; ys=YS1', 'session cookie string is written');
     assert.equal(loadSheetConfig(cfg).clearSessionAfterSync, false);
   } finally { b.close(); }
 });
