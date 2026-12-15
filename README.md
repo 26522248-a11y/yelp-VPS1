@@ -60,10 +60,14 @@ node agent/bin/cli.js batch --accounts inbox.txt --targets maps.txt --limit 3 --
 node agent/bin/cli.js gen --alias <A> --count 3 --out targets.txt --json
 node agent/bin/cli.js batch --accounts inbox.txt --targets targets.txt --limit 3 --json
 
-# validation only: cold login + enrich profile (không tạo item, không đăng bài)
+# validation only: login/reuse profile + enrich account (không tạo item, không đăng bài)
+# tự enrich home_address -> city/metro/tz + auto-pin proxy khớp vùng (metro > state > cluster)
+# profile mới login trong tmp/validate-<sha1> rồi promote sang profiles/<sha1> khi valid
 node agent/bin/cli.js validate --email <e> --json
 node agent/bin/cli.js validate --accounts inbox.txt --limit 5 --dry-run --json
-node agent/bin/cli.js validate --email <e> --no-sheet --reveal --json
+node agent/bin/cli.js validate --email <e> --force-cold --json      # kiểm tra mật khẩu mới, không đụng profile cũ
+node agent/bin/cli.js validate --email <e> --sync-geo --no-sheet --reveal --json
+# địa chỉ ngoài 30 metro: pinStatus=unmapped_geo (không fallback New York, không auto-pin; sheet giữ nguyên địa chỉ gốc)
 
 # geo: ghim city/tz/proxy cho account (--repin ghi đè, --auto-pin tự chọn)
 # đã pin rồi thì đổi metro cần --force-geo

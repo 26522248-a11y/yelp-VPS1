@@ -19,6 +19,8 @@ function faultsFromEnv(env = process.env) {
     rate: parseBool(env.AGENT_MOCK_RATE, false),
     proxyDead: parseBool(env.AGENT_MOCK_PROXY_DEAD, false),
     sessionExpired: parseBool(env.AGENT_MOCK_SESSION_EXPIRED, false),
+    loginRequired: parseBool(env.AGENT_MOCK_LOGIN_REQUIRED, false),
+    homeAddress: String(env.AGENT_MOCK_HOME_ADDRESS || '').trim() || null,
     needsEmail: parseBool(env.AGENT_MOCK_NEEDS_EMAIL, false),
     missingReview: parseBool(env.AGENT_MOCK_MISSING_REVIEW, false),
     link: parseBool(env.AGENT_MOCK_LINK, false),
@@ -72,7 +74,7 @@ class MockAdapter {
     await this._delay();
     if (this.faults.proxyDead) throw new AppError(CODES.PROXY_DEAD, 'mock: proxy rejected CONNECT (407)', { status: 407 });
     const browser = this._fakeBrowser();
-    if (this.faults.link || this.faults.sessionExpired) {
+    if (this.faults.link || this.faults.sessionExpired || this.faults.loginRequired) {
       return {
         loggedIn: false, loginRequired: true, reason: 'login_redirect', browser,
         url: 'https://www.yelp.com/login/',
@@ -85,6 +87,10 @@ class MockAdapter {
       session: this._session(tz),
       browser,
       url: 'https://www.yelp.com/user_details?userid=mock',
+      ...(this.faults.homeAddress ? {
+        stats: { name: 'Mock User', reviews: 12, photos: 3, friends: 4, avatar: true, elite: false },
+        homeAddress: this.faults.homeAddress,
+      } : {}),
     };
   }
 
@@ -101,6 +107,7 @@ class MockAdapter {
         state: 'ok',
         session: this._session(tz),
         stats: { reviews: 12, photos: 3, friends: 4, avatar: true, elite: false },
+        homeAddress: this.faults.homeAddress || undefined,
         body: 'ok',
       },
       stats: { ok: 1 },

@@ -62,9 +62,12 @@ function isAgentChrome(proc, roots) {
   // A persistent account profile is ours only under <data>/profiles/<sha1>.
   const underProfiles = (roots.profiles || []).some(root => isInside(root, udd));
   const accountProfile = underProfiles && /^[a-f0-9]{40}$/i.test(base);
-  if (!throwaway && !accountProfile) return false;
   const owned = (roots.own || []).some(root => isInside(root, udd));
   const legacy = (roots.legacy || []).some(root => isInside(root, udd));
+  // Validation-only temp profile: <data>/tmp/validate-<full sha1>. Only ours
+  // when it lives under the agent's own tmp root (or legacy temp root).
+  const validateProfile = /^validate-[a-f0-9]{40}$/i.test(base) && (owned || legacy);
+  if (!throwaway && !accountProfile && !validateProfile) return false;
   if (throwaway && !owned && !legacy) return false;
   if (!/--proxy-server=http:\/\/127\.0\.0\.1:\d+/i.test(proc.cmd)) return false;
   if (!/--remote-debugging-port=\d+/.test(proc.cmd)) return false;

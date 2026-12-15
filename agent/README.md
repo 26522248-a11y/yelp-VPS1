@@ -88,6 +88,12 @@ node agent/bin/cli.js batch --accounts inbox.txt --targets maps.txt --limit 3 --
 # nội dung
 node agent/bin/cli.js gen --alias <A> --count 3 --out targets.txt --json
 
+# validation only: login/reuse + enrich profile + auto geo/pin (không đăng bài)
+node agent/bin/cli.js validate --email <e> --json
+node agent/bin/cli.js validate --accounts inbox.txt --limit 5 --dry-run --json
+node agent/bin/cli.js validate --email <e> --force-cold --json   # lỗi password mới, không đụng profile cũ
+node agent/bin/cli.js validate --email <e> --sync-geo --json      # ghi đè city/tz theo home_address và repin
+
 # geo pin + observer
 node agent/bin/cli.js identity --action pin --auto-pin --json
 node agent/bin/cli.js observe --enrich --alias <A> --json
@@ -125,6 +131,8 @@ node agent/bin/cli.js resume --json
 | `AGENT_MOCK_RATE=1` | exit 2 |
 | `AGENT_MOCK_PROXY_DEAD=1` | exit 4 |
 | `AGENT_MOCK_SESSION_EXPIRED=1` | session hết hạn → item retryable |
+| `AGENT_MOCK_LOGIN_REQUIRED=1` | `openProfile` trả `loginRequired` (validate cold login) |
+| `AGENT_MOCK_HOME_ADDRESS="Katy, TX"` | profile/login trả `home_address` giả lập |
 | `AGENT_MOCK_NEEDS_EMAIL=1` | quarantine code `NEEDS_EMAIL` |
 | `AGENT_MOCK_DELAY_MS=5000` | test hard timeout |
 | `AGENT_OFFLINE=1` | ép nhánh offline cho mọi lệnh |
@@ -139,3 +147,10 @@ node agent/bin/cli.js resume --json
   bằng `--no-guard` / `action.guard: false` — chỉ dùng khi chấp nhận rủi ro trùng bài.
 - Nội dung sinh **trước** khi seed, nên lỗi LLM = 0 Chrome, 0 request Yelp.
 - Observer `cookies = []` là bất biến và không dùng chung gateway hostname với pool đăng bài.
+- `validate`: profile `profiles/<sha1>` có sẵn → `openProfile` reuse (`authMode: reused`), hết hạn mới
+  login lại tại chỗ; profile chưa có → login trong `tmp/validate-<sha1>` rồi promote sang
+  `profiles/<sha1>` sau khi `closeBrowser()` xong (`cold_promoted`); `--force-cold` luôn dùng tmp
+  và xoá sạch (`cold_temp`). Nick chưa pin được mượn 1 proxy sống (khác gateway observer) rồi
+  tự pin theo `home_address` (metro > state > cluster; không có proxy khớp → `no_matching_proxy`;
+  địa chỉ ngoài 30 metro → `unmapped_geo`, giữ nguyên chuỗi gốc). `--sync-geo` mới ghi đè city/tz.
+- Sheet sync ghi **pass (cột B)** và **cookie string (cột K)** nguyên văn cùng profile + home address gốc.

@@ -3,7 +3,9 @@
 // Rule: nothing in this file is allowed to block forever. Every wait is bounded.
 
 const crypto = require('crypto');
+const fs = require('fs');
 const os = require('os');
+const path = require('path');
 
 const now = () => Date.now();
 // Monotonic-ish system uptime in ms. NTP changes wall clock but not uptime.
@@ -242,8 +244,53 @@ function parseBool(v, fallback = false) {
   return fallback;
 }
 
+const RETRY_FS_CODES = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY', 'EACCES']);
+
+// Windows NTFS keeps Chrome profile handles open briefly after the process
+// exits. Retry a bounded number of times (5 attempts, 150-500ms backoff) before
+// giving up so temp-dir cleanup and profile promotion do not race the close.
+async function fsRetry(fn, opts = {}) {
+  const attempts = Math.max(1, Number(opts.attempts) || 5);
+  const minMs = Math.max(50, Number(opts.backoffMinMs) || 150);
+  const maxMs = Math.max(minMs, Number(opts.backoffMaxMs) || 500);
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      lastErr = e;
+      const code = e && e.code ? String(e.code) : '';
+      if (!RETRY_FS_CODES.has(code) || i === attempts - 1) break;
+      const delay = Math.min(maxMs, minMs + i * 100);
+      await sleep(delay);
+    }
+  }
+  throw lastErr;
+}
+
+async function safeRm(target, opts = {}) {
+  if (!target) return false;
+  await fsRetry(() => {
+    let st = null;
+    try { st = fs.lstatSync(target); } catch (e) { if (e && e.code === 'ENOENT') return; throw e; }
+    if (!st) return;
+    fs.rmSync(target, { recursive: true, force: true });
+  }, opts);
+  return !fs.existsSync(target);
+}
+
+async function safeRename(from, to, opts = {}) {
+  if (!from || !to) throw new Error('safeRename requires from and to');
+  await fsRetry(() => {
+    try { fs.mkdirSync(path.dirname(to), { recursive: true }); } catch (e) { /* parent exists */ }
+    fs.renameSync(from, to);
+  }, opts);
+  return true;
+}
+
 module.exports = {
   now, monoNow, abortError, sleep, jitter, withTimeout, deadline, Semaphore, RateLimiter,
   SlidingWindow, backoffMs, sha1, sha256, clampInt, truncate, formatBytes,
   ownerId, pidAlive, atomicWrite, parseJson, parseBool,
+  safeRm, safeRename, fsRetry,
 };

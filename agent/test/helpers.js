@@ -43,7 +43,7 @@ function tmpDir(label) {
 
 function runCli(args, opts = {}) {
   const env = { ...process.env, AGENT_JSON: '1', ...(opts.env || {}) };
-  for (const k of ['AGENT_MOCK_DRIFT', 'AGENT_MOCK_RATE', 'AGENT_MOCK_PROXY_DEAD', 'AGENT_MOCK_SESSION_EXPIRED', 'AGENT_MOCK_NEEDS_EMAIL', 'AGENT_MOCK_DELAY_MS', 'AGENT_MOCK_LINK', 'AGENT_MOCK_MISSING_REVIEW', 'AGENT_MOCK_EXISTING']) {
+  for (const k of ['AGENT_MOCK_DRIFT', 'AGENT_MOCK_RATE', 'AGENT_MOCK_PROXY_DEAD', 'AGENT_MOCK_SESSION_EXPIRED', 'AGENT_MOCK_NEEDS_EMAIL', 'AGENT_MOCK_DELAY_MS', 'AGENT_MOCK_LINK', 'AGENT_MOCK_MISSING_REVIEW', 'AGENT_MOCK_EXISTING', 'AGENT_MOCK_LOGIN_REQUIRED', 'AGENT_MOCK_HOME_ADDRESS']) {
     if (!(opts.env && k in opts.env)) delete env[k];
   }
   const res = spawnSync(process.execPath, [CLI, ...args], {

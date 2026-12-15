@@ -814,24 +814,52 @@ function maskAccountEmail(e) {
   return at > 0 ? `${s.slice(0, 1)}***@${s.slice(at + 1)}` : (s ? '***' : '');
 }
 
-function dryValidatePlan(ctx, email) {
+function dryBorrowableProxy(ctx) {
+  if (ctx.cfg.offline) return true;
+  const pool = ctx.proxies;
+  if (!pool || typeof pool.alive !== 'function') return false;
+  let live = [];
+  try { live = pool.alive() || []; } catch (e) { live = []; }
+  if (!live.length) return false;
+  const allowShared = !!(ctx.cfg.observer && ctx.cfg.observer.allowSharedGateway);
+  if (allowShared) return true;
+  let hosts = new Set();
+  try {
+    const obsPath = ctx.cfg.observer && ctx.cfg.observer.proxyPoolPath;
+    if (obsPath) {
+      const { ProxyPool } = require('../state/proxies');
+      const obsPool = ProxyPool.fromFile(obsPath);
+      hosts = new Set((obsPool.all ? obsPool.all() : []).map(px => String(px.host || '').toLowerCase()).filter(Boolean));
+    }
+  } catch (e) { hosts = new Set(); }
+  return live.some(px => !hosts.has(String(px.host || '').toLowerCase()));
+}
+
+function dryValidatePlan(ctx, email, opts = {}) {
   const policy = require('../core/policy');
   const acc = ctx.bridge.getAccount(email);
-  if (!acc) return { email, planned: false, code: 'NO_ACCOUNT', reason: 'account not in store' };
+  if (!acc) {
+    if (opts.fileSet && opts.fileSet.has(email)) {
+      if (ctx.cfg.offline || dryBorrowableProxy(ctx)) return { email, planned: true, note: 'will_import_and_borrow_proxy' };
+      return { email, planned: false, code: CODES.PROXY_EXHAUSTED, reason: 'no live proxy available to borrow' };
+    }
+    return { email, planned: false, code: 'NO_ACCOUNT', reason: 'account not in store' };
+  }
   const state = String(acc.state || '');
   if (/dead|banned|closed|removed/i.test(state)) return { email, planned: false, code: CODES.ACCOUNT_BANNED, reason: `account state is ${state}` };
   if (/needs_email/i.test(state)) return { email, planned: false, code: CODES.NEEDS_EMAIL, reason: 'account requires email confirmation' };
   if (/quarantined/i.test(state)) return { email, planned: false, code: CODES.ACCOUNT_BANNED, reason: 'account is quarantined' };
   if (!acc.pass) return { email, planned: false, code: CODES.CONFIG_ERROR, reason: 'account has no password' };
-  if (!acc.city || !acc.tz || !acc.sticky_proxy_id) {
-    return { email, planned: false, code: CODES.ACCOUNT_GEO_UNPINNED, reason: 'account is missing city/tz/sticky_proxy_id' };
+  if (!acc.sticky_proxy_id) {
+    if (ctx.cfg.offline || dryBorrowableProxy(ctx)) return { email, planned: true, note: 'will_borrow_proxy' };
+    return { email, planned: false, code: CODES.PROXY_EXHAUSTED, reason: 'no live proxy available to borrow' };
   }
   if (!ctx.cfg.offline) {
     const proxy = ctx.proxies && ctx.proxies.byId ? ctx.proxies.byId(acc.sticky_proxy_id) : null;
     const gate = policy.preflightInfraGate({
       cfg: ctx.cfg, bridge: ctx.bridge, account: acc, proxy, proxyPool: ctx.proxies,
       nowMs: now(), exitIp: (acc.sticky_proxy_id && acc.last_ip) || '',
-      skipIpGuard: true, log: null,
+      skipIpGuard: true, skipGeoChecks: !acc.city, log: null,
     });
     if (!gate.ok) {
       const b = gate.blockers[0];
@@ -865,11 +893,7 @@ async function cmdValidate(ctx) {
   if (dryRun) {
     const fileSet = new Set(fileRows.map(r => r.email));
     const rows = emails.map(email => {
-      const plan = dryValidatePlan(ctx, email);
-      if (!plan.planned && plan.code === 'NO_ACCOUNT' && fileSet.has(email)) {
-        plan.code = CODES.ACCOUNT_GEO_UNPINNED;
-        plan.reason = 'new account from file has no geo/proxy pin; pin it before validating';
-      }
+      const plan = dryValidatePlan(ctx, email, { fileSet });
       return { ...plan, email: mask(plan.email) };
     });
     return {
@@ -896,8 +920,8 @@ async function cmdValidate(ctx) {
     };
   }
 
-  // Import missing accounts from the file first (password only); their geo and
-  // proxy still have to be pinned before the infra gate lets them through.
+  // Import missing accounts from the file first (password only). Unpinned rows
+  // borrow a live proxy for validation and are auto-pinned from home_address.
   let imported = 0;
   if (fileRows.length) {
     const wanted = new Set(emails);
@@ -915,18 +939,23 @@ async function cmdValidate(ctx) {
     cfg: ctx.cfg, bridge: ctx.bridge, adapter: buildAdapterFactory(ctx)(), proxies: ctx.proxies,
     forensics: ctx.forensics, log: ctx.log, offline: ctx.cfg.offline, signal: ctx.signal,
   });
+  const onAbort = () => { try { engine.abort(); } catch (e) { /* ignore */ } };
+  if (ctx.signal && typeof ctx.signal.addEventListener === 'function') ctx.signal.addEventListener('abort', onAbort, { once: true });
   const rows = [];
   const counts = { valid: 0, invalid: 0, link: 0, retryable: 0, failed: 0, blocked: 0, error: 0 };
   try {
     for (const email of emails) {
       if (ctx.signal && ctx.signal.aborted) break;
-      const res = await engine.validateAccount(email, { noSheet: !!f.noSheet });
+      const res = await engine.validateAccount(email, {
+        noSheet: !!f.noSheet, forceCold: !!f.forceCold, syncGeo: !!f.syncGeo,
+      });
       res.email = mask(res.email);
       res.homeAddress = reveal ? (res.homeAddress || null) : (res.homeAddress ? '[hidden]' : null);
       rows.push(res);
       if (counts[res.verdict] != null) counts[res.verdict]++;
     }
   } finally {
+    if (ctx.signal && typeof ctx.signal.removeEventListener === 'function') ctx.signal.removeEventListener('abort', onAbort);
     try { engine.close(); } catch (e) { /* ignore */ }
   }
   return {

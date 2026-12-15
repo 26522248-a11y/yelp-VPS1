@@ -136,6 +136,8 @@ const COMMANDS = {
       limit: { type: 'int', min: 1, max: 100 },
       'dry-run': { type: 'bool' },
       'no-sheet': { type: 'bool' },
+      'force-cold': { type: 'bool' },
+      'sync-geo': { type: 'bool' },
       reveal: { type: 'bool' },
     },
     positional: 0,

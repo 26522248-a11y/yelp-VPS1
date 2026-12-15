@@ -163,8 +163,8 @@ function loadProxyPool(file) {
   } catch (e) { return null; }
 }
 
-/** @param {{ cfg?: any, bridge?: any, account?: any, proxy?: any, proxyPool?: any, observerPool?: any, exitIp?: string, target?: string, nowMs?: number, log?: any, skipIpGuard?: boolean }} [opts] */
-function preflightInfraGate({ cfg, bridge, account, proxy, proxyPool, observerPool, exitIp, target, nowMs, log, skipIpGuard = false } = {}) {
+/** @param {{ cfg?: any, bridge?: any, account?: any, proxy?: any, proxyPool?: any, observerPool?: any, exitIp?: string, target?: string, nowMs?: number, log?: any, skipIpGuard?: boolean, skipGeoChecks?: boolean }} [opts] */
+function preflightInfraGate({ cfg, bridge, account, proxy, proxyPool, observerPool, exitIp, target, nowMs, log, skipIpGuard = false, skipGeoChecks = false } = {}) {
   const blockers = [];
   const warnings = [];
   const acc = account || {};
@@ -193,14 +193,16 @@ function preflightInfraGate({ cfg, bridge, account, proxy, proxyPool, observerPo
     } catch (e) { /* health is best effort; the run path still checks it */ }
   }
 
-  if (!acc.city && !acc.metro) {
-    blockers.push({ code: 'ACCOUNT_GEO_UNPINNED', waitMs: 0, message: 'account has no pinned city/metro' });
+  if (!skipGeoChecks) {
+    if (!acc.city && !acc.metro) {
+      blockers.push({ code: 'ACCOUNT_GEO_UNPINNED', waitMs: 0, message: 'account has no pinned city/metro' });
+    }
   }
   let proxyGeo = null;
   if (px) {
     try { proxyGeo = require('../state/proxies').parseProxyGeo(px); } catch (e) { proxyGeo = null; }
   }
-  if (acc.city && proxyGeo) {
+  if (!skipGeoChecks && acc.city && proxyGeo) {
     if (proxyGeo.country && String(proxyGeo.country).toLowerCase() !== 'us') {
       blockers.push({ code: 'PROXY_GEO_MISMATCH', waitMs: 0, message: `proxy country is ${proxyGeo.country}, not us` });
     } else {

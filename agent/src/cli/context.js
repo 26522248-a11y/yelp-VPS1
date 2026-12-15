@@ -65,7 +65,7 @@ function hardTimeoutFor(parsed, cfg) {
   const cmd = parsed.cmd;
   if (cmd === 'validate') {
     const n = Math.max(1, Math.min(100, Number(parsed.flags.limit || cfg.limits.default || 10)));
-    const per = Number(cfg.timeouts.loginMs || 180000) + 15000;
+    const per = Number(cfg.timeouts.profileCheckMs || 45000) + Number(cfg.timeouts.loginMs || 180000) + 20000;
     const computed = n * per + 30000;
     return Math.min(Number(cfg.timeouts.maxCommandMs || 7200000), Math.max(Number(cfg.timeouts.commandMs || 120000), computed));
   }

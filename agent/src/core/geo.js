@@ -145,6 +145,64 @@ function deriveProfile(input = {}) {
   };
 }
 
+// Parse a Yelp home address ("Katy, TX", "Katy, TX 77449", "Katy, TX, US 77449")
+// into the raw city and USPS state code. Returns null when the address is
+// empty or has no recognisable state.
+function parseUsCityState(address) {
+  const raw = String(address || '').trim();
+  if (!raw) return null;
+  const parts = raw.split(',').map(p => p.trim()).filter(Boolean);
+  if (parts.length < 2) return null;
+  const city = parts[0];
+  let state = null;
+  for (const part of parts.slice(1)) {
+    const cleaned = part.replace(/\b\d{5}(?:-\d{4})?\b/g, '').replace(/\s+/g, ' ').trim();
+    if (!cleaned) continue;
+    if (/^(us|usa|u\.?s\.?a?\.?|united states(?: of america)?)$/i.test(cleaned)) continue;
+    const abbr = stateAbbr(cleaned);
+    if (abbr) { state = abbr; break; }
+  }
+  if (!city || !state) return null;
+  return { city, state };
+}
+
+// Map a home address to the canonical metro profile used everywhere else.
+// Never falls back to New York: an address outside the 30 metros in this file
+// returns ok:false (reason 'unmapped_geo') so the caller keeps the raw string
+// for the sheet and never auto-pins a proxy for the wrong state.
+function geoFromHomeAddress(address) {
+  const raw = String(address || '').trim();
+  if (!raw) return { ok: false, reason: 'no_home_address', state: null };
+  const parsed = parseUsCityState(raw);
+  if (!parsed) return { ok: false, reason: 'unmapped_geo', state: null };
+  const metro = findMetro(parsed.city);
+  if (!metro || metro.state !== parsed.state) {
+    return { ok: false, reason: 'unmapped_geo', state: parsed.state, rawCity: parsed.city };
+  }
+  const prof = deriveProfile({ city: parsed.city });
+  if (!prof.confident) return { ok: false, reason: 'unmapped_geo', state: parsed.state, rawCity: parsed.city };
+  return {
+    ok: true,
+    city: prof.city,
+    metro: prof.city,
+    state: prof.state,
+    tz: prof.tz,
+    locale: prof.locale,
+    homeCity: parsed.city,
+  };
+}
+
+// Two cities are the same when both resolve to the same canonical metro. Both
+// sides must be present so undefined === undefined never reports a match.
+function sameGeoCity(a, b) {
+  if (!a || !b) return false;
+  const ma = findMetro(a);
+  const mb = findMetro(b);
+  const ka = ma ? ma.city : String(a).trim().toLowerCase();
+  const kb = mb ? mb.city : String(b).trim().toLowerCase();
+  return !!ka && !!kb && ka === kb;
+}
+
 // Consistency gate used before a mutation. Returns every contradiction, not
 // just the first, so a single fix pass can clear the whole profile.
 function consistency(profile, session = {}) {
@@ -192,4 +250,5 @@ function travelCheck(prev, next, opts = {}) {
 
 module.exports = {
   METROS, FALLBACK, metros, findMetro, stateName, stateAbbr, haversineKm, deriveProfile, consistency, travelCheck, norm,
+  parseUsCityState, geoFromHomeAddress, sameGeoCity,
 };
