@@ -356,7 +356,7 @@ const PROFILE_IN_PAGE = `(async()=>{ try {
 // are only written when the payload actually carries them. The `location`
 // cookie is deliberately NOT used here.
 const PROFILE_FULL_IN_PAGE = `(async()=>{ try {
-  const get = async (p) => { const r = await fetch(p,{credentials:'include'}); return { s:r.status, t:await r.text() }; };
+  const get = async (p) => { const r = await fetch(p,{credentials:'include'}); return { s:r.status, t:await r.text(), u:r.url || '' }; };
   const num = (t,re) => { const m=t.match(re); return m?+m[1]:null; };
   const unesc = (s) => String(s||'')
     .replace(/&amp;/g,'&').replace(/&#0?39;/g,"'").replace(/&quot;/g,'"').replace(/&lt;/g,'<').replace(/&gt;/g,'>');
@@ -367,6 +367,11 @@ const PROFILE_FULL_IN_PAGE = `(async()=>{ try {
     if (!tag) return '';
     const v = tag.match(/value="([^"]*)"/i);
     return v ? unesc(v[1]).trim() : '';
+  };
+  const uidOf = (s) => {
+    const str = String(s || '');
+    const m = str.match(/user_details\\?userid=([A-Za-z0-9_-]+)/) || str.match(/\\/user_details\\/([A-Za-z0-9_-]+)/);
+    return m ? m[1] : '';
   };
   const p = await get('/profile');
   const t = p.t || '';
@@ -379,7 +384,10 @@ const PROFILE_FULL_IN_PAGE = `(async()=>{ try {
     name: (t.match(/"displayName":"([^"]+)"/)||[])[1] || '',
     avatar: !!(av && av[1] && !/default|placeholder|anonymous/i.test(av[1])),
     elite: /Elite \\d{4}/i.test(t),
+    profileUrl: '',
     homeAddress: '',
+    homeLocation: '',
+    homeHometown: '',
     source: 'profile',
   };
   if (!out.name) {
@@ -387,9 +395,10 @@ const PROFILE_FULL_IN_PAGE = `(async()=>{ try {
     const last = inputVal(t, 'last_name') || (t.match(/"lastName":"([^"]+)"/)||[])[1] || '';
     out.name = [first, last].filter(Boolean).join(' ').trim();
   }
-  // Home city: the settings form keeps it in find_loc ("Beaverton, OR").
-  let addr = unesc(inputVal(t, 'find_loc')).trim();
-  if (!addr) {
+  let uid = uidOf(t) || uidOf(p.u);
+  // Location: the settings form keeps it in find_loc ("Beaverton, OR").
+  let locationRaw = unesc(inputVal(t, 'find_loc')).trim();
+  if (!locationRaw) {
     const readLoc = (src) => {
       const grab = (k) => {
         const m = src.match(new RegExp('"' + k + '"\\\\s*:\\\\s*"([^"]*)"'));
@@ -402,32 +411,39 @@ const PROFILE_FULL_IN_PAGE = `(async()=>{ try {
       const l = readLoc(m[1]);
       if (l.city || l.state) { loc = l; break; }
     }
-    if (!loc) {
-      const hometown = (t.match(/"hometown"\\s*:\\s*"([^"]+)"/) || [])[1] || unesc(inputVal(t, 'hometown')).trim();
-      if (hometown) loc = { city: hometown, state: '', country: '', zip: '' };
-    }
     if (loc) {
       const parts = [];
       if (loc.city) parts.push(loc.city);
       const tail = [loc.state, loc.country].filter(Boolean).join(', ');
       if (tail) parts.push(tail);
-      addr = parts.join(', ');
-      if (loc.zip) addr = addr ? addr + ' ' + loc.zip : loc.zip;
+      locationRaw = parts.join(', ');
+      if (loc.zip) locationRaw = locationRaw ? locationRaw + ' ' + loc.zip : loc.zip;
     }
   }
-  out.homeAddress = addr || '';
-  // Counters live on the public profile, which is client-rendered; read them
-  // only when the shell already carries them, never block the login on it.
-  if (!out.reviews && !out.friends) {
+  let hometownRaw = unesc(inputVal(t, 'hometown')).trim();
+  if (!hometownRaw) {
+    const hm = t.match(/"hometown"\\s*:\\s*"([^"]*)"/);
+    if (hm) hometownRaw = unesc(hm[1]).trim();
+  }
+  out.homeLocation = locationRaw || '';
+  out.homeHometown = hometownRaw || '';
+  const addrParts = [];
+  if (locationRaw) addrParts.push(locationRaw);
+  if (hometownRaw && hometownRaw !== locationRaw) addrParts.push(hometownRaw);
+  out.homeAddress = addrParts.join(' | ');
+  // Public profile / user_details: profile link and fallback for stats + name.
+  if (!uid || out.reviews == null || out.friends == null || !out.name) {
     try {
       const u = await get('/user_details');
       const ut = u.t || '';
+      if (!uid) uid = uidOf(ut) || uidOf(u.u);
       if (out.reviews == null) out.reviews = num(ut, /"reviewCount":(\\d+)/);
       if (out.photos == null) out.photos = num(ut, /"photoCount":(\\d+)/);
       if (out.friends == null) out.friends = num(ut, /"friendCount":(\\d+)/);
       if (!out.name) out.name = (ut.match(/"displayName":"([^"]+)"/)||[])[1] || '';
-    } catch (e) { /* counters are optional */ }
+    } catch (e) { /* counters/link are optional */ }
   }
+  if (uid) out.profileUrl = 'https://www.yelp.com/user_details?userid=' + uid;
   return JSON.stringify(out);
 } catch(e){ return JSON.stringify({s:-1,error:String((e&&e.message)||e).slice(0,120)}); } })()`;
 
@@ -676,8 +692,13 @@ async function checkProfileSession(B, o = {}) {
               friends: Number.isFinite(asNum(j.friends)) ? asNum(j.friends) : null,
               avatar: !!j.avatar,
               elite: !!j.elite,
+              profileUrl: String(j.profileUrl || ''),
             };
             homeAddress = j.homeAddress || null;
+            if (!stats.profileUrl) {
+              const um = String(state.url || '').match(/user_details\?userid=([A-Za-z0-9_-]+)/);
+              if (um) stats.profileUrl = 'https://www.yelp.com/user_details?userid=' + um[1];
+            }
           }
         } catch (e) { /* profile stats are best effort */ }
       }
@@ -849,8 +870,15 @@ async function loginFarm(o = {}) {
           success++;
           row.homeAddress = row.homeAddress || formatAddress(row.session.location);
           if (o.profile) {
-            const pr = await B.ev(lane, PROFILE_IN_PAGE);
+            const pr = await B.ev(lane, PROFILE_FULL_IN_PAGE);
             try { row.stats = JSON.parse(pr); } catch (e) { row.stats = { s: -1 }; }
+            if (row.stats && row.stats.s === 200) {
+              if (!row.stats.profileUrl) {
+                const lk = await B.ev(lane, `(() => { const a = document.querySelector('a[href*="user_details?userid="]'); return (a && a.href) || ''; })()`).catch(() => '');
+                row.stats.profileUrl = String(lk || '').trim();
+              }
+              if (row.stats.homeAddress) row.homeAddress = row.stats.homeAddress;
+            }
           }
           // Cho phép caller dùng chính page đang đăng nhập (create review trong browser) TRƯỚC khi xoá cookie.
           try {

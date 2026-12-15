@@ -131,7 +131,7 @@ test('sheet sync never writes a zero counter over a real value', async () => {
   try {
     bridge.upsertAccount({
       email: 'zero@example.com', pass: 'p', state: 'valid',
-      profileJson: { name: 'Zero Z.', reviews: 0, photos: 0, friends: 0 },
+      profileJson: { name: 'Zero Z.', reviews: 0, photos: 0, friends: 0, profileUrl: 'https://www.yelp.com/user_details?userid=zero' },
       homeAddress: 'Katy, TX',
     });
     await syncAccounts({
@@ -142,8 +142,11 @@ test('sheet sync never writes a zero counter over a real value', async () => {
     const batch = capture.find(c => c.url.includes('values:batchUpdate') && c.body && c.body.data);
     const ranges = batch.body.data.map(d => d.range);
     for (const col of ['E2', 'F2', 'G2']) assert.ok(!ranges.some(r => r.endsWith('!' + col)), `${col} must not be zeroed`);
-    assert.ok(ranges.some(r => r.endsWith('!C2')), 'name still written');
+    assert.ok(ranges.some(r => r.endsWith('!C2')), 'profile link still written');
     assert.ok(ranges.some(r => r.endsWith('!L2')), 'address still written');
+    const cell = col => batch.body.data.find(d => d.range.endsWith('!' + col));
+    assert.equal(cell('C2').values[0][0], 'https://www.yelp.com/user_details?userid=zero');
+    assert.equal(cell('D2').values[0][0], 'Trắng');
   } finally { bridge.close(); }
 });
 
@@ -244,7 +247,7 @@ test('sheet sync writes password + cookie (B/K) and C/D/E/F/G/H + a new Home add
   try {
     bridge.upsertAccount({
       email: 'row@example.com', pass: 'secret', state: 'valid', class: 'VIP',
-      profileJson: { name: 'Row R.', reviews: 12, photos: 3, friends: 40 },
+      profileJson: { name: 'Row R.', reviews: 12, photos: 3, friends: 40, profileUrl: 'https://www.yelp.com/user_details?userid=row' },
       homeAddress: 'Norfolk, VA, US 23507',
       session: { cookies: [{ name: 'zss', value: 'TOPSECRET' }] },
     });
@@ -262,11 +265,15 @@ test('sheet sync writes password + cookie (B/K) and C/D/E/F/G/H + a new Home add
     const batch = capture.find(c => c.url.includes('values:batchUpdate'));
     assert.ok(batch, 'one batchUpdate');
     const ranges = batch.body.data.map(d => d.range);
-    for (const col of ['B2', 'C2', 'D2', 'E2', 'F2', 'G2', 'H2', 'K2', 'L2']) {
+    for (const col of ['B2', 'C2', 'D2', 'E2', 'F2', 'G2', 'H2', 'I2', 'J2', 'K2', 'L2']) {
       assert.ok(ranges.some(r => r.endsWith('!' + col)), `missing ${col} in ${ranges.join(',')}`);
     }
     const cell = col => batch.body.data.find(d => d.range.endsWith('!' + col));
     assert.equal(cell('B2').values[0][0], 'secret', 'password written to B');
+    assert.equal(cell('C2').values[0][0], 'https://www.yelp.com/user_details?userid=row', 'profile link in C');
+    assert.equal(cell('D2').values[0][0], 'vip', 'auto-classified tier in D');
+    assert.equal(cell('I2').values[0][0], 0, 'no mapped reviews -> I 0');
+    assert.equal(cell('J2').values[0][0], '', 'no mapped reviews -> J blank');
     assert.equal(cell('K2').values[0][0], 'zss=TOPSECRET', 'cookie string written to K');
     const hdr = capture.find(c => c.method === 'PUT');
     assert.equal(hdr.body.values[0][0], 'Home address');

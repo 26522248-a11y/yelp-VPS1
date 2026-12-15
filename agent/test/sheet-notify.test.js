@@ -45,7 +45,7 @@ test('syncAccounts appends a missing valid account in the existing A-L layout', 
   try {
     bridge.upsertAccount({
       email: 'valid@example.com', pass: 'pw-valid', state: 'valid',
-      profileJson: { name: 'Valid Name', reviews: 9, photos: 2, friends: 4 },
+      profileJson: { name: 'Valid Name', reviews: 9, photos: 2, friends: 4, profileUrl: 'https://www.yelp.com/user_details?userid=valid' },
       homeAddress: 'Katy, TX',
       session: { cookies: [{ name: 'zss', value: 'COOKIE' }] },
       reviewCount: 3,
@@ -65,12 +65,14 @@ test('syncAccounts appends a missing valid account in the existing A-L layout', 
     const row = appended[0].values[0];
     assert.equal(row[0], 'valid@example.com');
     assert.equal(row[1], 'pw-valid');
-    assert.equal(row[2], 'Valid Name');
+    assert.equal(row[2], 'https://www.yelp.com/user_details?userid=valid');
+    assert.equal(row[3], 'vip', 'D auto-classified');
     assert.equal(row[4], 9);
     assert.equal(row[5], 2);
     assert.equal(row[6], 4);
     assert.equal(row[7], 'valid');
-    assert.equal(row[9], '3', 'J keeps the tool review_count for a brand-new row');
+    assert.equal(row[8], 0, 'I = 0 with no mapped reviews');
+    assert.equal(row[9], '', 'J blank with no mapped reviews');
     assert.equal(row[10], 'zss=COOKIE');
     assert.equal(row[11], 'Katy, TX');
     assert.ok(Number(bridge.getAccount('valid@example.com').profile.sheetSyncedAt) > 0, 'row is marked synced');
@@ -103,12 +105,15 @@ test('syncAccounts updates J (Đã review map) on an existing row', async () => 
   try {
     bridge.upsertAccount({
       email: 'j@example.com', pass: 'pw', state: 'valid',
-      profileJson: { name: 'J', reviews: 5, photos: 1, friends: 2 },
+      profileJson: { name: 'J', reviews: 5, photos: 1, friends: 2, profileUrl: 'https://www.yelp.com/user_details?userid=j' },
       reviewCount: 7,
     });
+    bridge.upsertTarget({ alias: 'biz-j', name: 'Cafe J', biz: 'BIZJ' });
+    bridge.recordReview({ account: 'j@example.com', target: 'biz-j', verdict: 'created', postedAt: 123 });
     await syncAccounts({ cfg, bridge, emails: ['j@example.com'], fetchImpl, tokenProvider: async () => 'tok' });
     const byRange = Object.fromEntries((batch && batch.data || []).map(d => [d.range.split('!')[1], d.values[0][0]]));
-    assert.equal(byRange.J2, 7);
+    assert.equal(byRange.J2, 'Cafe J', 'J lists mapped business names');
+    assert.equal(byRange.I2, 1, 'I counts mapped reviews');
   } finally { bridge.close(); }
 });
 

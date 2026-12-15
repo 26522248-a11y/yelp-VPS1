@@ -227,6 +227,44 @@ function buildAddress(profile, account) {
   return addr;
 }
 
+// Internal tier derived from the captured Yelp profile counters.
+function classifyAccount(profile) {
+  if (!profile || typeof profile !== 'object') return '';
+  const rv = Number(profile.reviews);
+  const fr = Number(profile.friends);
+  const hasRv = profile.reviews !== null && profile.reviews !== undefined && profile.reviews !== '' && Number.isFinite(rv);
+  const hasFr = profile.friends !== null && profile.friends !== undefined && profile.friends !== '' && Number.isFinite(fr);
+  if (!hasRv && !hasFr) return '';
+  const reviews = hasRv ? rv : 0;
+  const friends = hasFr ? fr : 0;
+  if (reviews >= 4 || friends >= 50) return 'vip';
+  if (reviews >= 1 || friends >= 1) return 'normal';
+  return 'Trắng';
+}
+
+// Target-map history for an account: I = number of reviewed map targets,
+// J = comma-separated business names (blank when nothing has been mapped).
+function reviewMapOf(bridge, email) {
+  try {
+    const rows = bridge.db.prepare(`
+      SELECT rh.target AS target, t.name AS name
+      FROM review_history rh
+      LEFT JOIN targets t ON t.alias = rh.target
+      WHERE rh.account = ?
+      ORDER BY rh.posted_at ASC
+    `).all(String(email));
+    const names = [];
+    const seen = new Set();
+    for (const row of rows) {
+      const label = String((row && (row.name || row.target)) || '').trim();
+      if (label && !seen.has(label)) { seen.add(label); names.push(label); }
+    }
+    return { count: rows.length, names: names.join(', ') };
+  } catch (e) {
+    return { count: 0, names: '' };
+  }
+}
+
 function cookieStringOf(session) {
   const cookies = session && Array.isArray(session.cookies) ? session.cookies : [];
   return cookies
@@ -305,10 +343,12 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
     if (!acc) { skipped++; missing.push(email); continue; }
     const profile = acc.profile || null;
     const name = profile && profile.name ? String(profile.name).trim() : '';
+    const profileUrl = profile && profile.profileUrl ? String(profile.profileUrl).trim() : '';
     const reviews = profile && Number.isFinite(Number(profile.reviews)) ? Number(profile.reviews) : null;
     const photos = profile && Number.isFinite(Number(profile.photos)) ? Number(profile.photos) : null;
     const friends = profile && Number.isFinite(Number(profile.friends)) ? Number(profile.friends) : null;
-    const klass = acc.class ? String(acc.class) : '';
+    const klass = classifyAccount(profile) || (acc.class ? String(acc.class) : '');
+    const map = reviewMapOf(bridge, email);
     const state = acc.state ? String(acc.state) : '';
     const pass = acc.pass ? String(acc.pass) : '';
     const cookie = cookieStringOf(acc.session);
@@ -327,14 +367,14 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
       // The operator asked for the full inventory in the sheet: password and
       // session cookie string are written verbatim, never blanked.
       row[1] = pass;
-      row[2] = name;
+      row[2] = profileUrl || name;
       row[3] = klass;
       row[4] = reviews == null ? '' : reviews;
       row[5] = photos == null ? '' : photos;
       row[6] = friends == null ? '' : friends;
       row[7] = state;
-      row[8] = '';
-      row[9] = acc.review_count ? String(acc.review_count) : '';
+      row[8] = map.count;
+      row[9] = map.names;
       row[10] = cookie;
       if (addrCol >= 0) row[addrCol] = addr;
       appendRows.push(row);
@@ -351,15 +391,19 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
       if (typeof value === 'number' && !(value > 0) && !acc.profile_synced_at) return;
       data.push({ range: `${q}!${col}${rowIndex}`, values: [[value]] });
     };
+    const forcePut = (col, value) => {
+      data.push({ range: `${q}!${col}${rowIndex}`, values: [[value === null || value === undefined ? '' : value]] });
+    };
     const before = data.length;
     put('B', pass);
-    put('C', name);
+    put('C', profileUrl);
     put('D', klass);
     put('E', reviews);
     put('F', photos);
     put('G', friends);
     put('H', state);
-    put('J', acc.review_count);
+    forcePut('I', map.count);
+    forcePut('J', map.names);
     put('K', cookie);
     if (addrLetter) put(addrLetter, addr);
     // Only a row that actually produced at least one cell counts as synced.
@@ -518,10 +562,12 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
     if (!acc) { skipped++; missing.push(email); continue; }
     const profile = acc.profile || null;
     const name = profile && profile.name ? String(profile.name).trim() : '';
+    const profileUrl = profile && profile.profileUrl ? String(profile.profileUrl).trim() : '';
     const reviews = profile && Number.isFinite(Number(profile.reviews)) ? Number(profile.reviews) : null;
     const photos = profile && Number.isFinite(Number(profile.photos)) ? Number(profile.photos) : null;
     const friends = profile && Number.isFinite(Number(profile.friends)) ? Number(profile.friends) : null;
-    const klass = acc.class ? String(acc.class) : '';
+    const klass = classifyAccount(profile) || (acc.class ? String(acc.class) : '');
+    const map = reviewMapOf(bridge, email);
     const state = acc.state ? String(acc.state) : '';
     const pass = acc.pass ? String(acc.pass) : '';
     const cookie = cookieStringOf(acc.session);
@@ -532,14 +578,14 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
       const row = [];
       row[0] = email;
       row[1] = pass;
-      row[2] = name;
+      row[2] = profileUrl || name;
       row[3] = klass;
       row[4] = reviews == null ? '' : reviews;
       row[5] = photos == null ? '' : photos;
       row[6] = friends == null ? '' : friends;
       row[7] = state;
-      row[8] = '';
-      row[9] = acc.review_count ? String(acc.review_count) : '';
+      row[8] = map.count;
+      row[9] = map.names;
       row[10] = cookie;
       if (addrCol >= 0) row[addrCol] = addr;
       appendRows.push(row);
@@ -553,14 +599,18 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
       if (typeof value === 'number' && !(value > 0) && !acc.profile_synced_at) return;
       data.push({ range: `${q}!${col}${rowIndex}`, values: [[value]] });
     };
+    const forcePut = (col, value) => {
+      data.push({ range: `${q}!${col}${rowIndex}`, values: [[value === null || value === undefined ? '' : value]] });
+    };
     put('B', pass);
-    put('C', name);
+    put('C', profileUrl);
     put('D', klass);
     put('E', reviews);
     put('F', photos);
     put('G', friends);
     put('H', state);
-    put('J', acc.review_count);
+    forcePut('I', map.count);
+    forcePut('J', map.names);
     put('K', cookie);
     if (addrLetter) put(addrLetter, addr);
     if (data.length > before) { updated++; synced.push(email); }

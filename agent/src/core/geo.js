@@ -242,7 +242,8 @@ function stateOfCity(city) {
 // back to New York: only an empty/unknown state returns unmapped_geo so the
 // caller keeps the raw string for the sheet and never auto-pins.
 function geoFromHomeAddress(address) {
-  const raw = String(address || '').trim();
+  const rawAll = String(address || '').trim();
+  const raw = rawAll.includes(' | ') ? rawAll.split(' | ')[0].trim() : rawAll;
   if (!raw) return { ok: false, reason: 'no_home_address', state: null };
   const parsed = parseUsCityState(raw);
   if (!parsed) return { ok: false, reason: 'unmapped_geo', state: null };
