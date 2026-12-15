@@ -74,7 +74,7 @@ node agent/bin/cli.js validate --email <e> --force-cold --json                  
 node agent/bin/cli.js validate --email <e> --sync-geo --no-promote --json
 node agent/bin/cli.js validate --email <e> --full-assets --json                # tắt chặn ảnh/font/media cho debug
 # địa chỉ ngoài 50 bang/không parse được: pinStatus=unmapped_geo (không fallback New York, không auto-pin; sheet giữ nguyên địa chỉ gốc)
-# sheet auto-sync gom lô 25 nick (1 token OAuth cache, 1 batchUpdate + 1 append), ghi B=pass, K=cookie, L=home address gốc
+# sheet auto-sync gom lô 25 nick (1 token OAuth cache, 1 batchUpdate + 1 append), ghi B=pass, C=profile URL, D=class auto, I/J=map target, K=cookie, L=location|hometown gốc
 # --skip-validated mặc định khi --accounts: bỏ qua nick state valid/dead/banned/closed đã có profile_json/home_address
 
 # geo: ghim city/tz/proxy cho account (--repin ghi đè, --auto-pin tự chọn)
@@ -124,18 +124,21 @@ duyệt nội dung và không treo lô vì một lần gọi LLM 10-50s.
 
 ## Profile snapshot & Sheet
 
-Mỗi lần login, engine lưu tên/bạn bè/review/ảnh + home address vào `accounts`
-(`profile_json`, `home_address`). Sau khi job xong (Chrome đã đóng), `sheet.autoSync`
-đẩy các cột B (mật khẩu), C/D/E/F/G/H, K (cookie string) + `Home address` (nguyên văn, kể cả
-khi không parse được geo) lên Google Sheet. Sync thành công + `sheet.clearSessionAfterSync`
+Mỗi lần login, engine lưu tên/bạn bè/review/ảnh + URL profile Yelp + home address (nguyên
+văn cả location và hometown) vào `accounts` (`profile_json`, `home_address`). Sau khi job xong
+(Chrome đã đóng), `sheet.autoSync` đẩy các cột B (mật khẩu), C/D/E/F/G/H, I/J, K (cookie
+string) + `Home address` lên Google Sheet. Sync thành công + `sheet.clearSessionAfterSync`
 → xoá `accounts.session_json` (giữ profile_dir).
 
 **Tài khoản valid mới:** `validate` (và lần enrich đầu tiên của job) tự append một dòng mới
 vào tab `Tài khoản` nếu email chưa có, đúng format A-L hiện tại: A=email, B=password,
-C=tên profile, D=class, E=reviews, F=photos, G=friends, H=state, I để trống cho người
-vận hành, J=review_count (Đã review map), K=cookie string, L=home address. Chỉ
-`state=valid` mới được append; email đã có thì update tại chỗ, không tạo dòng trùng.
-J được auto-update mỗi lần account được sync (chỉ tăng khi bài `created`).
+C=URL profile Yelp dạng text thuần (lấy từ `/profile` + `/user_details`, fallback link DOM),
+D=phân loại tự động (`vip` nếu reviews ≥4 hoặc friends ≥50; `normal` nếu reviews ≥1 hoặc
+friends ≥1; còn lại `Trắng`), E=reviews, F=photos, G=friends, H=state, I=tổng số bài đã review
+các map target, J=tên quán đã map (từ `review_history`/`targets`; để trống nếu chưa map gì),
+K=cookie string, L=home address nguyên văn gồm location và hometown (nối bằng ` | ` nếu khác
+nhau). Chỉ `state=valid` mới được append; email đã có thì update tại chỗ, không tạo dòng trùng.
+C, D, I, J được auto-update mỗi lần account được sync.
 
 **Tab `Bài đăng`:** tự tạo lần đầu, một dòng/review (key = `encid`), update tại chỗ mỗi lần
 observer check. Cột: `alias, account, rating, encid, trạng thái, posted_at, bucket,

@@ -669,9 +669,12 @@ File: `agent/src/browser/loginfarm.js`
 
 11.5. PROFILE_FULL_IN_PAGE (đọc danh tính)
   /profile giờ là "Account Settings": parse `<input name="first_name" ... value>`,
-  `last_name`, `find_loc` (thành phố nhà), `hometown`; fallback JSON
-  `displayName/location/reviewCount/photoCount/friendCount` nếu còn; fallback
-  /user_details. Trả {s, reviews, photos, friends, name, avatar, elite, homeAddress}.
+  `last_name`, `find_loc` (location), `hometown`; fallback JSON
+  `displayName/location/hometown/reviewCount/photoCount/friendCount` nếu còn; fallback
+  /user_details. Trả {s, reviews, photos, friends, name, avatar, elite, profileUrl,
+  homeLocation, homeHometown, homeAddress}. `profileUrl` ưu tiên link
+  `/user_details?userid=...` từ /profile hoặc /user_details (fallback URL redirect/link DOM);
+  `homeAddress` giữ nguyên văn cả location và hometown (nối bằng ` | ` nếu khác nhau).
   Không dùng cookie `location` (đó là geo của lần search, không phải nhà).
 
 11.6. Magic link = exit bẩn
@@ -1001,9 +1004,12 @@ File: `agent/src/ops/sheetSync.js`
     `client_email` (cần quyền Editor). Gợi ý đều trỏ về `doctor --probe --json`.
 
 18.3. Ghi cột (tab `Tài khoản`)
-  B=password, C=name (profile_json.name), D=class, E=reviews, F=photos, G=friends,
-  H=state, I để trống (Đã đăng do người vận hành), J=review_count auto-update
-  (Đã review map), K=cookie string, L=Home address (header tự thêm).
+  B=password, C=URL profile Yelp dạng text thuần (profile_json.profileUrl, fallback
+  /user_details + link DOM; đè giá trị cũ), D=class auto (`vip`: reviews ≥4 hoặc friends ≥50;
+  `normal`: reviews ≥1 hoặc friends ≥1; còn lại `Trắng`), E=reviews, F=photos, G=friends,
+  H=state, I=tổng số bài đã review các map target, J=tên quán đã map từ
+  review_history/targets (trống nếu chưa map), K=cookie string, L=Home address nguyên văn
+  cả location và hometown (nối ` | `; header tự thêm).
   - Row khớp theo email ở cột A (case-insensitive).
   - Email chưa có + `append` (validate/job) -> append row mới, CHỈ khi `state=valid`.
   - **Nới grid**: `ensureColumns()` đọc gridProperties; nếu columnCount < cần thiết

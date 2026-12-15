@@ -114,7 +114,7 @@ gọi LLM (đánh dấu `gen: deferred` để giữ bất biến 0 mạng).
 | `pause --reason "..."` / `resume` | dừng/tiếp | kv `PAUSED` |
 | `identity --action pin/import` | ghim geo/proxy trên bảng accounts | `--auto-pin`, `--repin` |
 | `import-done --from-stage <dir>` | import lịch sử v4 | ghi `DONE` |
-| `profiles [--sync-sheet]` | snapshot profile + home address; `--sync-sheet` đẩy lên sheet (B=pass, K=cookie, L=address) | `--append` cho dòng mới; **engine tự append nick `state=valid` còn thiếu + đẩy sau mỗi lần enrich** |
+| `profiles [--sync-sheet]` | snapshot profile + home address; `--sync-sheet` đẩy lên sheet (B=pass, C=profile URL, D=class auto, E/F/G, H=state, I/J=map target, K=cookie, L=location\|hometown) | `--append` cho dòng mới; **engine tự append nick `state=valid` còn thiếu + đẩy sau mỗi lần enrich** |
 | `daemon.js` | worker 24/7 | 1 SQLite, 1 vòng tuần tự |
 | `health --json` | health daemon | fallback SQLite |
 | `npm test` | test offline | phải xanh trước commit |
@@ -232,7 +232,10 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
   ghi cho mọi cohort row, feedback/notify một lần/encid. Worker tối đa `min(exit,4)`.
 - Sheet: tab `Tài khoản` giữ A-L; tab `Bài đăng` tự tạo, 1 dòng/encid (alias/account/
   rating/encid/trạng thái/posted_at/bucket/checked_at/link), update tại chỗ mỗi cohort.
-  J (`Đã review map`) auto-update; I để người vận hành.
+  I = tổng số bài đã review các map target; J (`Đã review map`) = tên quán lấy từ
+  `review_history`/`targets`, để trống nếu chưa map target nào. C = URL profile Yelp dạng
+  text thuần; D tự phân loại `vip` (reviews ≥4 hoặc friends ≥50) / `normal` (reviews ≥1 hoặc
+  friends ≥1) / `Trắng`; L lưu nguyên địa chỉ Yelp gồm location + hometown.
 - Telegram: `review_done`, `review_already`, `review_nr`, `review_removed`; có link Yelp +
   text review; `alerting.reviewOnly: true` chặn alert hạ tầng.
 

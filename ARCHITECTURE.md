@@ -143,8 +143,9 @@ thắng auto; prompt 4★ bắt buộc một nitpick. Nội dung sinh **trước
 ## 11. Sheet export
 
 `src/ops/sheetSync.js` ký JWT RS256 từ service-account key (giữ Buffer thô trước `b64url`)
-→ OAuth token. Sau mỗi enrich, engine đẩy profile snapshot (B=password, C=name, D=class,
-E=reviews, F=photos, G=friends, H=state, J=review_count auto, K=cookie, L=home address)
+→ OAuth token. Sau mỗi enrich, engine đẩy profile snapshot (B=password, C=URL profile Yelp,
+D=class auto vip/normal/Trắng, E=reviews, F=photos, G=friends, H=state, I=tổng bài đã review
+các map target, J=tên quán đã map/trống nếu chưa map, K=cookie, L=location|hometown nguyên văn)
 một lần sau khi Chrome đóng; lỗi auth trả `CONFIG_ERROR` kèm `hint` (key thu hồi /
 spreadsheet chưa share cho `client_email`). Nick `state=valid` chưa có dòng được tự
 append; tab `Bài đăng` tự tạo, 1 dòng/review (encid) và update bucket/link sau observer.

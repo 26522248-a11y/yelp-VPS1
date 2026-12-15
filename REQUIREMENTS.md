@@ -214,9 +214,13 @@
 - FR-10.1 Sau mỗi lần enrich/lấy profile, engine tự đẩy snapshot lên Sheet một lần
   **sau khi Chrome đóng** (`sheet.autoSync`, mặc định true); lỗi chỉ warn và thử lại ở
   job sau. Không cần gọi tay; `profiles --sync-sheet` chỉ để backfill.
-- FR-10.2 Cột ghi tab `Tài khoản`: B=password, C=name, D=class, E=reviews, F=photos,
-  G=friends, H=state, I để trống, J=review_count auto-update, K=cookie string,
-  L=home address (header tự thêm, tự nới grid 11 → 12 cột trước khi ghi).
+- FR-10.2 Cột ghi tab `Tài khoản`: B=password, C=URL profile Yelp dạng text thuần (lấy từ
+  `/profile` + `/user_details`, fallback link DOM; đè giá trị cũ), D=phân loại tự động
+  (`vip` nếu reviews ≥4 hoặc friends ≥50; `normal` nếu reviews ≥1 hoặc friends ≥1; còn lại
+  `Trắng`), E=reviews, F=photos, G=friends, H=state, I=tổng số bài đã review các map target,
+  J=tên quán đã map từ `review_history`/`targets` (để trống nếu chưa map target nào),
+  K=cookie string, L=home address lưu nguyên văn cả location và hometown (nối ` | ` nếu khác
+  nhau; header tự thêm, tự nới grid 11 → 12 cột trước khi ghi).
   Row khớp theo email cột A (case-insensitive); nick `state=valid` chưa có dòng được
   tự append; email đã có thì update tại chỗ, không tạo dòng trùng.
 - FR-10.3 Số `0` là dữ liệu thật: chỉ bỏ qua `null`/`undefined`/`''`; row chưa bao giờ
