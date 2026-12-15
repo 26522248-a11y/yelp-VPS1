@@ -445,6 +445,9 @@ test('YelpAdapter keeps validate-only flags opt-in false by default for runJob',
     const { createYelpAdapter } = require('../src/adapters/yelp');
     const dir = tmpDir('adapter-defaults');
     const cfg = loadConfig({ dataDir: dir });
+    cfg.chrome.launchMinMs = 1;
+    cfg.chrome.launchMaxMs = 1;
+    cfg.chrome.launchWindowMs = 0;
     const adapter = createYelpAdapter({ cfg, log: quietLog });
     await adapter.openProfile({ tz: 'America/Chicago', locale: 'en-US', email: 'a@b.com' });
     const check = calls.find(x => x.kind === 'check');
@@ -461,6 +464,187 @@ test('YelpAdapter keeps validate-only flags opt-in false by default for runJob',
     assert.equal(loginOpt.o.fastFail, true);
   } finally {
     if (prev) require.cache[lfPath] = prev; else delete require.cache[lfPath];
+  }
+});
+
+test('blockHeavyAssets patterns target Yelp heavy media/trackers, never captcha images', () => {
+  const { HEAVY_ASSET_PATTERNS } = require('../src/browser/loginfarm');
+  for (const bad of ['*.png', '*.jpg', '*.jpeg', '*.webp', '*.gif']) {
+    assert.equal(HEAVY_ASSET_PATTERNS.includes(bad), false, `global image wildcard forbidden: ${bad}`);
+  }
+  const matches = (pat, url) => {
+    let p = pat;
+    if (p.startsWith('*://')) p = '(?:https?)://' + p.slice(4).replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    else p = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    return new RegExp('^' + p + '$', 'i').test(url);
+  };
+  const blocked = (url) => HEAVY_ASSET_PATTERNS.some(p => matches(p, url));
+  for (const url of [
+    'https://imgs.hcaptcha.com/1/abc.png',
+    'https://hcaptcha.com/1/api.js',
+    'https://captcha-delivery.com/i/abc.jpg',
+    'https://geo.captcha-delivery.com/x.png',
+    'https://cdn.datadome.co/captcha.js',
+  ]) {
+    assert.equal(blocked(url), false, `captcha/DataDome must never be blocked: ${url}`);
+  }
+  assert.equal(blocked('https://s3-media0.fl.yelpcdn.com/bphoto/abc.jpg'), true);
+  assert.equal(blocked('https://s3-media3.fl.yelpcdn.com/ephoto/abc.jpg'), true);
+  assert.equal(blocked('https://s3-media0.fl.yelpcdn.com/assets/srv0/yelp_large_assets/x.css'), true);
+  assert.equal(blocked('https://www.yelp.com/assets/core.js'), false);
+  assert.equal(blocked('https://fonts.example.com/font.woff2'), true);
+  assert.equal(blocked('https://googleads.g.doubleclick.net/pagead/x'), true);
+});
+
+test('syncAccountsBatch retries HTTP 429 and records sheetSyncedAt inside profile_json', async () => {
+  const dir = tmpDir('sheet-retry');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.sheet.configFile = path.join(dir, 'sheet.json');
+  fs.writeFileSync(cfg.sheet.configFile, JSON.stringify({ spreadsheetId: 'SHEET-RETRY', credentialsFile: '/tmp/x.json' }));
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const header = ['Tài khoản', 'Mật khẩu', 'Tên profile', 'Phân loại', 'Review', 'Ảnh', 'Bạn bè', 'Trạng thái', 'Đã đăng', 'Đã review map', 'Phiên', 'Home address'];
+  let failedOnce = false;
+  const calls = [];
+  const fetchImpl = async (url, opts = {}) => {
+    const method = String(opts.method || 'GET').toUpperCase();
+    calls.push(`${method} ${url}`);
+    if (!failedOnce && method === 'GET' && !String(url).includes('fields=sheets') && !String(url).includes('oauth')) {
+      failedOnce = true;
+      return { ok: false, status: 429, text: async () => 'rate limited', json: async () => ({}) };
+    }
+    if (String(url).includes('fields=sheets')) {
+      return { ok: true, json: async () => ({ sheets: [{ properties: { sheetId: 7, title: cfg.sheet.tab, gridProperties: { columnCount: 12, rowCount: 100 } } }] }) };
+    }
+    if (String(url).includes(':append')) return { ok: true, json: async () => ({ updates: { updatedRows: 1 } }) };
+    if (String(url).includes('values:batchUpdate')) return { ok: true, json: async () => ({ replies: [{}] }) };
+    if (method === 'GET') return { ok: true, json: async () => ({ values: [header] }) };
+    return { ok: true, json: async () => ({}) };
+  };
+  let slept = 0;
+  try {
+    bridge.upsertAccount({
+      email: 'r0@example.com', pass: 'pw', state: 'valid',
+      profileJson: { name: 'R0', reviews: 2, photos: 1, friends: 0 },
+      homeAddress: 'Katy, TX', session: { cookies: [{ name: 'zss', value: 'V0' }] },
+    });
+    bridge.upsertAccount({
+      email: 'r1@example.com', pass: 'pw', state: 'valid',
+      profileJson: { name: 'R1', reviews: 3, photos: 1, friends: 0 },
+      homeAddress: 'Katy, TX', session: { cookies: [{ name: 'zss', value: 'V1' }] },
+    });
+    const res = await syncAccountsBatch({
+      cfg, bridge, emails: ['r0@example.com', 'r1@example.com'], fetchImpl,
+      tokenProvider: async () => 'tok', sleepImpl: async () => { slept++; }, retryDelaysMs: [0, 0],
+    });
+    assert.equal(res.appended, 2);
+    assert.equal(failedOnce, true, 'first GET returned 429');
+    assert.ok(slept >= 1, 'retry used the injected sleep (no real sleep)');
+    assert.ok(calls.filter(c => c.startsWith('GET') && !c.includes('fields=sheets')).length >= 2, 'request was retried');
+    for (const email of ['r0@example.com', 'r1@example.com']) {
+      const acc = bridge.getAccount(email);
+      assert.ok(Number(acc.profile.sheetSyncedAt) > 0, `${email} carries sheetSyncedAt`);
+    }
+  } finally { bridge.close(); }
+});
+
+test('failed sheet batch leaves no sheetSyncedAt; --skip-validated next run resyncs without Chrome', async () => {
+  const dir = tmpDir('sheet-resync');
+  const credFile = path.join(dir, 'creds.json');
+  const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  fs.writeFileSync(credFile, JSON.stringify({
+    client_email: 'svc@project.iam.gserviceaccount.com',
+    private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+    token_uri: 'https://oauth.test/token',
+  }));
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.sheet.configFile = path.join(dir, 'sheet.json');
+  fs.writeFileSync(cfg.sheet.configFile, JSON.stringify({ spreadsheetId: 'SHEET-RESYNC', credentialsFile: credFile }));
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const email = 'resync@example.com';
+  bridge.upsertAccount({
+    email, pass: 'pw', state: 'valid', city: 'Houston', metro: 'Houston', tz: 'America/Chicago',
+    profileJson: { name: 'Resync', reviews: 2, photos: 1, friends: 0 },
+    homeAddress: 'Katy, TX', session: { cookies: [{ name: 'zss', value: 'RV' }] },
+  });
+  const accountsFile = path.join(dir, 'accounts.txt');
+  fs.writeFileSync(accountsFile, `${email}:pw\n`);
+  const header = ['Tài khoản', 'Mật khẩu', 'Tên profile', 'Phân loại', 'Review', 'Ảnh', 'Bạn bè', 'Trạng thái', 'Đã đăng', 'Đã review map', 'Phiên', 'Home address'];
+  const lfPath = require.resolve('../src/browser/loginfarm');
+  const prevLf = require.cache[lfPath];
+  let browserLaunches = 0;
+  require.cache[lfPath] = {
+    id: lfPath, filename: lfPath, loaded: true,
+    exports: {
+      openBrowser: async () => { browserLaunches++; throw new Error('must not open Chrome for skipped row'); },
+      checkProfileSession: async () => { throw new Error('must not probe skipped row'); },
+      loginFarm: async () => { browserLaunches++; throw new Error('must not login skipped row'); },
+    },
+  };
+  const prevFetch = global.fetch;
+  const prevNoDaemon = process.env.AGENT_NO_DAEMON;
+  const prevRetryEnv = process.env.AGENT_SHEET_RETRY_MS;
+  process.env.AGENT_NO_DAEMON = '1';
+  process.env.AGENT_SHEET_RETRY_MS = '0,0';
+  const appended = [];
+  const fetchFail = async (url, opts = {}) => {
+    const s = String(url);
+    if (s.includes('oauth.test')) return { ok: true, status: 200, json: async () => ({ access_token: 'tok', expires_in: 3600 }) };
+    return { ok: false, status: 429, text: async () => 'rate limited', json: async () => ({}) };
+  };
+  const fetchOk = async (url, opts = {}) => {
+    const method = String(opts.method || 'GET').toUpperCase();
+    const s = String(url);
+    if (s.includes('oauth.test')) return { ok: true, status: 200, json: async () => ({ access_token: 'tok', expires_in: 3600 }) };
+    if (s.includes('fields=sheets')) return { ok: true, json: async () => ({ sheets: [{ properties: { sheetId: 7, title: cfg.sheet.tab, gridProperties: { columnCount: 12, rowCount: 100 } } }] }) };
+    if (s.includes(':append')) { appended.push(JSON.parse(opts.body)); return { ok: true, json: async () => ({ updates: { updatedRows: 1 } }) }; }
+    if (s.includes('values:batchUpdate')) return { ok: true, json: async () => ({ replies: [{}] }) };
+    if (method === 'GET') return { ok: true, json: async () => ({ values: [header] }) };
+    return { ok: true, json: async () => ({}) };
+  };
+  try {
+    const { cmdValidate } = require('../src/cli/commands');
+    const makeCtx = () => ({
+      cfg, bridge, proxies: new ProxyPool({ items: [] }), forensics: null, log: quietLog,
+      signal: new AbortController().signal,
+      args: {
+        cmd: 'validate',
+        flags: {
+          accounts: accountsFile, noSheet: false, recheck: false, reveal: true, dryRun: false,
+          forceCold: false, syncGeo: false, noPromote: false, fullAssets: false, concurrency: 1,
+        },
+      },
+    });
+    // Run 1: sheet returns 429 after all retries -> failed, no marker, no Chrome.
+    global.fetch = fetchFail;
+    const r1 = await cmdValidate(makeCtx());
+    assert.equal(r1.summary.skippedAlreadyValidated, 1);
+    assert.equal(r1.summary.resyncedSheet, 0);
+    assert.equal(r1.summary.sheetSyncFailed, 1);
+    assert.equal(r1.data.sheetSync.errors.length, 1);
+    assert.equal(r1.data.sheetSync.errors[0].count, 1);
+    assert.equal(browserLaunches, 0, 'no Chrome launched in run 1');
+    assert.equal(bridge.getAccount(email).profile.sheetSyncedAt, undefined, 'failed batch leaves no marker');
+    // Run 2: sheet healthy -> same skipped row is resynced with no Chrome.
+    global.fetch = fetchOk;
+    const r2 = await cmdValidate(makeCtx());
+    assert.equal(r2.summary.skippedAlreadyValidated, 1);
+    assert.equal(r2.summary.resyncedSheet, 1);
+    assert.equal(r2.summary.sheetSyncFailed, 0);
+    assert.equal(r2.summary.total, 0, 'no row was re-validated');
+    assert.equal(browserLaunches, 0, 'no openProfile/login for skipped row');
+    assert.ok(Number(bridge.getAccount(email).profile.sheetSyncedAt) > 0, 'marker written after resync');
+    assert.equal(appended.length, 1);
+    const row = appended[0].values[0];
+    assert.equal(row[0], email);
+    assert.equal(row[1], 'pw');
+    assert.equal(row[10], 'zss=RV');
+    assert.equal(row[11], 'Katy, TX');
+  } finally {
+    global.fetch = prevFetch;
+    if (prevNoDaemon === undefined) delete process.env.AGENT_NO_DAEMON; else process.env.AGENT_NO_DAEMON = prevNoDaemon;
+    if (prevRetryEnv === undefined) delete process.env.AGENT_SHEET_RETRY_MS; else process.env.AGENT_SHEET_RETRY_MS = prevRetryEnv;
+    if (prevLf) require.cache[lfPath] = prevLf; else delete require.cache[lfPath];
+    bridge.close();
   }
 });
 

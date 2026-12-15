@@ -13,7 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { now } = require('../core/util');
+const { now, sleep } = require('../core/util');
 const { AppError, CODES } = require('../core/errors');
 
 const SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
@@ -158,7 +158,9 @@ async function sheetRequest({ token, spreadsheetId, pathname, method = 'GET', bo
         hint: 'Share the spreadsheet with the service account client_email as Editor (see agent/data/sheet.json credentialsFile).',
       });
     }
-    throw new Error(`sheets ${method} ${res.status} ${detail}`.trim());
+    const err = /** @type {any} */ (new Error(`sheets ${method} ${res.status} ${detail}`.trim()));
+    err.status = Number(res.status) || 0;
+    throw err;
   }
   return res.json();
 }
@@ -384,25 +386,81 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, includ
   return { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, missing, synced };
 }
 
+function markSheetSynced(bridge, emails, at = now()) {
+  const done = new Set();
+  for (const email of (emails || [])) {
+    if (!email || done.has(email)) continue;
+    done.add(email);
+    try {
+      const acc = bridge.getAccount(email);
+      if (!acc) continue;
+      const prof = (acc.profile && typeof acc.profile === 'object') ? { ...acc.profile } : {};
+      prof.sheetSyncedAt = at;
+      bridge.upsertAccount({ email, profileJson: prof });
+    } catch (e) { /* marker is best effort; a missing one only causes a resync */ }
+  }
+}
+
+function isRetryableSheetNetworkError(e) {
+  if (!e) return false;
+  const name = String(e.name || '');
+  if (name === 'TimeoutError' || name === 'AbortError') return true;
+  const msg = String(e.message || e);
+  return /timeout|timed out|network|fetch failed|socket hang up|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT/i.test(msg);
+}
+
+// Retry wrapper around the Google API fetch for batch sync: 429/5xx/network
+// timeout get at most 3 attempts with short backoff. Tests inject sleepImpl or
+// AGENT_SHEET_RETRY_MS=0,0 to skip real sleeps.
+function makeRetryingFetch(fetchImpl, opts = {}) {
+  const envDelays = process.env.AGENT_SHEET_RETRY_MS != null && process.env.AGENT_SHEET_RETRY_MS !== ''
+    ? process.env.AGENT_SHEET_RETRY_MS.split(',').map(Number).filter(n => Number.isFinite(n) && n >= 0)
+    : null;
+  const delays = Array.isArray(opts.retryDelaysMs) ? opts.retryDelaysMs
+    : (envDelays !== null ? envDelays : [300, 900]);
+  const sleepFn = typeof opts.sleepImpl === 'function' ? opts.sleepImpl : sleep;
+  return async (url, init) => {
+    let lastErr = null;
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        const res = await fetchImpl(url, init);
+        const status = Number(res && res.status) || 0;
+        const retryable = res && res.ok === false && (status === 429 || (status >= 500 && status <= 599));
+        if (!retryable || attempt === delays.length) return res;
+        await sleepFn(delays[attempt]);
+      } catch (e) {
+        lastErr = e;
+        if (!isRetryableSheetNetworkError(e) || attempt === delays.length) throw e;
+        await sleepFn(delays[attempt]);
+      }
+    }
+    throw lastErr || new Error('sheet request failed');
+  };
+}
+
 // Batch variant used by `validate`: one whole-tab read, one batchUpdate (existing
 // rows + optional header cell) and one append (new rows). Keeps B=password,
 // K=cookie string and the raw home address column identical to syncAccounts.
 /**
  * @param {any} [opts]
  */
-async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, includeAddress = true, log = null, fetchImpl = fetch, tokenProvider = null } = {}) {
+async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, includeAddress = true, log = null, fetchImpl = fetch, tokenProvider = null, sleepImpl = null, retryDelaysMs = null } = {}) {
   const conf = loadSheetConfig(cfg);
   if (!conf.spreadsheetId) throw new Error('sheet spreadsheetId is not configured (agent/data/sheet.json or SPREADSHEET_ID)');
   if (!tokenProvider && (!conf.credentialsFile || !fs.existsSync(conf.credentialsFile))) {
     throw new Error(`sheet credentials file not found: ${conf.credentialsFile || '(unset)'}`);
   }
-  const token = tokenProvider ? await tokenProvider(conf) : await getAccessToken(conf, fetchImpl);
+  const retryFetch = makeRetryingFetch(fetchImpl, {
+    ...(sleepImpl ? { sleepImpl } : {}),
+    ...(Array.isArray(retryDelaysMs) ? { retryDelaysMs } : {}),
+  });
+  const token = tokenProvider ? await tokenProvider(conf) : await getAccessToken(conf, retryFetch);
   const tab = String(conf.tab || DEFAULT_TAB);
   const q = `'${tab.replace(/'/g, "''")}'`;
   const wanted = [...new Set((emails || []).map(e => String(e).trim()).filter(Boolean))];
   if (!wanted.length) return { updated: 0, skipped: 0, appended: 0, addressColumn: null, columnsAdded: 0, missing: [], synced: [], requests: 0 };
 
-  const allRes = await sheetRequest({ token, spreadsheetId: conf.spreadsheetId, pathname: `/values/${encodeURIComponent(q)}`, fetchImpl });
+  const allRes = await sheetRequest({ token, spreadsheetId: conf.spreadsheetId, pathname: `/values/${encodeURIComponent(q)}`, fetchImpl: retryFetch });
   const values = allRes.values || [];
   const header = (values[0] || []).slice();
   const bodyRows = values.slice(1);
@@ -417,7 +475,7 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
   const addrLetter = addrCol >= 0 ? columnLetter(addrCol) : null;
   let grid = { expanded: 0 };
   try {
-    grid = await ensureColumns({ token, spreadsheetId: conf.spreadsheetId, tab, minColumns: Math.max(11, addrCol + 1), fetchImpl });
+    grid = await ensureColumns({ token, spreadsheetId: conf.spreadsheetId, tab, minColumns: Math.max(11, addrCol + 1), fetchImpl: retryFetch });
   } catch (e) {
     if (log) log.warn('sheet_grid_expand_failed', { err: String(e && e.message || e).slice(0, 160) });
   }
@@ -500,7 +558,7 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
       pathname: '/values:batchUpdate',
       method: 'POST',
       body: { valueInputOption: 'RAW', data },
-      fetchImpl,
+      fetchImpl: retryFetch,
     });
   }
   if (appendRows.length) {
@@ -510,13 +568,16 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
       pathname: `/values/${encodeURIComponent(`${q}!A1`)}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
       method: 'POST',
       body: { values: appendRows },
-      fetchImpl,
+      fetchImpl: retryFetch,
     });
   }
+  // Only mark after every write call succeeded; a failed batch keeps the
+  // accounts unmarked so --skip-validated resyncs them next run without Chrome.
+  if (synced.length) markSheetSynced(bridge, synced, now());
   if (log) log.info('sheet_sync_batch', { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, at: new Date(now()).toISOString() });
   return { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, missing, synced, requests };
 }
 
 module.exports = {
-  SCOPE, DEFAULT_TAB, loadSheetConfig, getAccessToken, clearTokenCache, columnLetter, ensureColumns, normalizeTabTitle, syncAccounts, syncAccountsBatch, buildAddress, cookieStringOf,
+  SCOPE, DEFAULT_TAB, loadSheetConfig, getAccessToken, clearTokenCache, columnLetter, ensureColumns, normalizeTabTitle, syncAccounts, syncAccountsBatch, buildAddress, cookieStringOf, markSheetSynced, makeRetryingFetch,
 };

@@ -900,22 +900,29 @@ async function cmdValidate(ctx) {
 
   let emails = [];
   let skippedAlreadyValidated = 0;
+  const resyncEmails = [];
   if (f.email) {
     emails = [String(f.email).trim()].filter(Boolean);
   } else if (f.accounts) {
     const skipValidated = !f.recheck;
     for (const email of fileUnique) {
-      if (skipValidated && alreadyValidated(ctx.bridge.getAccount(email))) {
+      const acc = ctx.bridge.getAccount(email);
+      if (skipValidated && alreadyValidated(acc)) {
         skippedAlreadyValidated++;
+        // Validated before but the sheet batch never completed (or last run
+        // used --no-sheet): queue it for a no-Chrome sheet resync.
+        if (!f.noSheet && acc && String(acc.state || '') === 'valid'
+          && acc.profile && !Number(acc.profile.sheetSyncedAt)) {
+          resyncEmails.push(email);
+        }
         continue;
       }
-      emails.push(email);
-      if (emails.length >= limit) break;
+      if (emails.length < limit) emails.push(email);
     }
   } else {
     emails = ctx.bridge.db.prepare('SELECT email FROM accounts ORDER BY email LIMIT ?').all(limit).map(r => r.email);
   }
-  if (!emails.length && !skippedAlreadyValidated) {
+  if (!emails.length && !skippedAlreadyValidated && !resyncEmails.length) {
     throw new AppError(CODES.NO_ACCOUNT, 'no accounts to validate', { hint: 'Pass --email <e> or --accounts <file> (use --recheck to re-run validated rows).' });
   }
   const mask = (e) => (reveal ? e : maskAccountEmail(e));
@@ -931,8 +938,9 @@ async function cmdValidate(ctx) {
       summary: {
         mode: 'dry-run', total: rows.length, planned: rows.filter(r => r.planned).length,
         blocked: rows.filter(r => !r.planned).length, skippedAlreadyValidated, concurrency: 1,
+        resyncPending: resyncEmails.length, resyncedSheet: 0, sheetSyncFailed: 0,
       },
-      data: { mode: 'validate', dryRun: true, rows, skippedAlreadyValidated },
+      data: { mode: 'validate', dryRun: true, rows, skippedAlreadyValidated, resyncPending: resyncEmails.length },
       next: ['node agent/bin/cli.js validate --email <e> --json'],
     };
   }
@@ -975,8 +983,13 @@ async function cmdValidate(ctx) {
   const results = new Array(emails.length);
   const rowByEmail = new Map();
   const counts = { valid: 0, invalid: 0, link: 0, retryable: 0, failed: 0, blocked: 0, error: 0 };
-  const sheetState = { batches: 0, updated: 0, appended: 0, synced: 0, failed: 0 };
+  const sheetState = { batches: 0, updated: 0, appended: 0, synced: 0, failedBatches: 0, failedAccounts: 0, errors: [] };
   const sheetBuffer = [];
+  const resyncSet = new Set(resyncEmails);
+  let resyncedSheet = 0;
+  // Already-validated rows with no sheetSyncedAt marker are resynced without
+  // opening Chrome, through the same 25-row batch queue.
+  if (resyncEmails.length && !f.noSheet) sheetBuffer.push(...resyncEmails);
   let sheetFlush = null;
   const drainSheet = async (force = false) => {
     if (ctx.cfg.offline) { sheetBuffer.length = 0; return; }
@@ -996,12 +1009,16 @@ async function cmdValidate(ctx) {
           sheetState.synced += syncedSet.size;
           for (const em of syncedSet) {
             ctx.bridge.kvSet(`sheet:synced:${em}`, String(now()));
+            if (resyncSet.has(em)) resyncedSheet++;
             const row = rowByEmail.get(em);
             if (row) { row.sheetSynced = true; row.needsSheetSync = false; }
             if (ctx.cfg.sheet && ctx.cfg.sheet.clearSessionAfterSync) ctx.bridge.clearSession(em);
           }
         } catch (e) {
-          sheetState.failed++;
+          sheetState.failedBatches++;
+          sheetState.failedAccounts += batchEmails.length;
+          const msg = truncate(e && e.message, 200);
+          sheetState.errors.push({ count: batchEmails.length, error: msg });
           ctx.log.warn('validate_sheet_batch_failed', { err: truncate(e && e.message, 160), count: batchEmails.length });
         } finally {
           sheetFlush = null;
@@ -1061,9 +1078,13 @@ async function cmdValidate(ctx) {
     ok: true, code: CODES.OK, exit: EXIT.OK,
     summary: {
       mode: 'validate', total: rows.length, ...counts, imported, skippedAlreadyValidated,
+      resyncedSheet, sheetSyncFailed: sheetState.failedAccounts,
       concurrency, sheetSync: sheetState,
     },
-    data: { rows, counts, imported, limit, concurrency, skippedAlreadyValidated, sheetSync: sheetState },
+    data: {
+      rows, counts, imported, limit, concurrency, skippedAlreadyValidated,
+      resyncedSheet, sheetSyncFailed: sheetState.failedAccounts, sheetSync: sheetState,
+    },
     next: ['node agent/bin/cli.js profiles --json', 'node agent/bin/cli.js status --json'],
   };
 }

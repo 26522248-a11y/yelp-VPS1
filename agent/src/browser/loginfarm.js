@@ -18,21 +18,22 @@ const RELAY_IDLE_MS = 75 * 1000;
 // Opt-in (validate only) heavy-asset block list. Never include Yelp core JS/CSS,
 // DataDome or hCaptcha hosts; those must load for the login token to mint.
 const HEAVY_ASSET_PATTERNS = [
-  '*://*.fl.yelpcdn.com/bphoto/*',
-  '*://*.fl.yelpcdn.com/photo/*',
-  '*://*.yelpcdn.com/media/photo/*',
-  '*://*.yelpcdn.com/bphoto/*',
-  '*://*.yelpcdn.com/*.woff*',
-  '*://*.yelpcdn.com/*.ttf',
-  '*://*.yelpcdn.com/*.otf',
+  '*://s3-media*.fl.yelpcdn.com/bphoto/*',
+  '*://s3-media*.fl.yelpcdn.com/photo/*',
+  '*://s3-media*.fl.yelpcdn.com/ephoto/*',
+  '*://s3-media*.fl.yelpcdn.com/assets/srv0/yelp_large_assets/*',
+  '*.woff',
+  '*.woff2',
+  '*.ttf',
+  '*.otf',
   '*.mp4',
   '*.webm',
-  '*://*.doubleclick.net/*',
-  '*://*.googlesyndication.com/*',
-  '*://*.google-analytics.com/*',
-  '*://*.googletagmanager.com/*',
-  '*://*.connect.facebook.net/*',
-  '*://*.facebook.com/tr/*',
+  '*doubleclick.net*',
+  '*googlesyndication.com*',
+  '*google-analytics.com*',
+  '*googletagmanager.com*',
+  '*connect.facebook.net*',
+  '*facebook.com/tr*',
 ];
 const WINDOW_SIZES = [[1366, 768], [1440, 900], [1536, 864], [1600, 900], [1920, 1080]];
 
@@ -826,4 +827,4 @@ async function createInPage(B, lane, payload) {
   return { status: o.s || 0, text: String(o.b || '') };
 }
 
-module.exports = { loginFarm, openBrowser, createInPage, captureSession, setupTab, hydrate, arm, mint, csrfOf, checkProfileSession, classifyLoginResponse, relay, pipeRelay, windowSizeFor, locationFromCookies, formatAddress, PROFILE_IN_PAGE, PROFILE_FULL_IN_PAGE, DEFAULT_POST };
+module.exports = { loginFarm, openBrowser, createInPage, captureSession, setupTab, hydrate, arm, mint, csrfOf, checkProfileSession, classifyLoginResponse, relay, pipeRelay, windowSizeFor, locationFromCookies, formatAddress, PROFILE_IN_PAGE, PROFILE_FULL_IN_PAGE, DEFAULT_POST, HEAVY_ASSET_PATTERNS };

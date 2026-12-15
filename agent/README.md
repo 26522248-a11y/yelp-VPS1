@@ -168,3 +168,7 @@ node agent/bin/cli.js resume --json
   block/r429/tokfail/timeout báo `proxies.report(false)` đúng pool đã cấp proxy.
 - Sheet sync của validate gom lô 25 nick, cache OAuth token (1 lần), 1 `values:batchUpdate`
   + 1 `values:append`; ghi nguyên văn B=pass, K=cookie string, L=home address gốc.
+- `syncAccountsBatch` retry tối đa 3 lần cho 429/5xx/timeout; sau khi ghi thành công đánh dấu
+  `profile_json.sheetSyncedAt`; `validate --accounts` với `--skip-validated` sẽ tự đồng bộ bù
+  các nick `valid` thiếu dấu này mà không mở Chrome (`resyncedSheet`), lỗi còn lại báo
+  `sheetSyncFailed` + `sheetSync.errors`.
