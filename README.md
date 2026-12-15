@@ -61,13 +61,20 @@ node agent/bin/cli.js gen --alias <A> --count 3 --out targets.txt --json
 node agent/bin/cli.js batch --accounts inbox.txt --targets targets.txt --limit 3 --json
 
 # validation only: login/reuse profile + enrich account (không tạo item, không đăng bài)
+# 1 account = 1 browser = 1 proxy A suốt phiên; geo 50 bang + DC (City, ST + tz mặc định bang)
 # tự enrich home_address -> city/metro/tz + auto-pin proxy khớp vùng (metro > state > cluster)
-# profile mới login trong tmp/validate-<sha1> rồi promote sang profiles/<sha1> khi valid
+# profile mới login trong tmp/validate-<sha1> (bỏ checkProfileSession) rồi promote sang profiles/<sha1>
 node agent/bin/cli.js validate --email <e> --json
-node agent/bin/cli.js validate --accounts inbox.txt --limit 5 --dry-run --json
-node agent/bin/cli.js validate --email <e> --force-cold --json      # kiểm tra mật khẩu mới, không đụng profile cũ
-node agent/bin/cli.js validate --email <e> --sync-geo --no-sheet --reveal --json
-# địa chỉ ngoài 30 metro: pinStatus=unmapped_geo (không fallback New York, không auto-pin; sheet giữ nguyên địa chỉ gốc)
+node agent/bin/cli.js validate --accounts inbox.txt --dry-run --json           # mặc định 500 dòng, tối đa --limit 1000
+node agent/bin/cli.js validate --accounts inbox.txt --concurrency 2 --json    # 1 = single worker, 2+ = multiple tuỳ ý (cap 10)
+node agent/bin/cli.js validate --accounts inbox.txt --validate-proxies vp.txt --no-sheet --json
+node agent/bin/cli.js validate --accounts inbox.txt --recheck --json           # bỏ qua skip-validated, kiểm lại nick đã xong
+node agent/bin/cli.js validate --email <e> --force-cold --json                  # kiểm tra mật khẩu mới, không đụng profile cũ
+node agent/bin/cli.js validate --email <e> --sync-geo --no-promote --json
+node agent/bin/cli.js validate --email <e> --full-assets --json                # tắt chặn ảnh/font/media cho debug
+# địa chỉ ngoài 50 bang/không parse được: pinStatus=unmapped_geo (không fallback New York, không auto-pin; sheet giữ nguyên địa chỉ gốc)
+# sheet auto-sync gom lô 25 nick (1 token OAuth cache, 1 batchUpdate + 1 append), ghi B=pass, K=cookie, L=home address gốc
+# --skip-validated mặc định khi --accounts: bỏ qua nick state valid/dead/banned/closed đã có profile_json/home_address
 
 # geo: ghim city/tz/proxy cho account (--repin ghi đè, --auto-pin tự chọn)
 # đã pin rồi thì đổi metro cần --force-geo
@@ -118,8 +125,9 @@ duyệt nội dung và không treo lô vì một lần gọi LLM 10-50s.
 
 Mỗi lần login, engine lưu tên/bạn bè/review/ảnh + home address vào `accounts`
 (`profile_json`, `home_address`). Sau khi job xong (Chrome đã đóng), `sheet.autoSync`
-đẩy các cột C/D/E/F/G/H + `Home address` lên Google Sheet; cookies KHÔNG bao giờ gửi lên.
-Sync thành công + `sheet.clearSessionAfterSync` → xoá `accounts.session_json` (giữ profile_dir).
+đẩy các cột B (mật khẩu), C/D/E/F/G/H, K (cookie string) + `Home address` (nguyên văn, kể cả
+khi không parse được geo) lên Google Sheet. Sync thành công + `sheet.clearSessionAfterSync`
+→ xoá `accounts.session_json` (giữ profile_dir).
 
 Đây là **mặc định**: mỗi lần enrich xong là một lần đẩy sheet, không cần gọi tay. Nếu lần
 đẩy trước fail (mất mạng, timeout) thì job sau của cùng account sẽ thử lại; `profiles

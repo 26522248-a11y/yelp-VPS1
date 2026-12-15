@@ -116,7 +116,7 @@ const COMMANDS = {
     mutating: true,
   },
   profiles: {
-    summary: 'account profile snapshots; --sync-sheet exports them (no cookies)',
+    summary: 'account profile snapshots; --sync-sheet exports full inventory (pass, cookie, address)',
     flags: {
       email: { type: 'string' },
       'sync-sheet': { type: 'bool' },
@@ -129,15 +129,21 @@ const COMMANDS = {
     positional: 0,
   },
   validate: {
-    summary: 'credential validation only: cold login + enrich account profile (never posts)',
+    summary: 'credential validation only: login/reuse + enrich + geo auto-pin (never posts)',
     flags: {
       email: { type: 'string' },
       accounts: { type: 'string' },
-      limit: { type: 'int', min: 1, max: 100 },
+      limit: { type: 'int', min: 1, max: 1000 },
+      concurrency: { type: 'int', min: 1, max: 10 },
+      'validate-proxies': { type: 'string' },
       'dry-run': { type: 'bool' },
       'no-sheet': { type: 'bool' },
       'force-cold': { type: 'bool' },
       'sync-geo': { type: 'bool' },
+      'skip-validated': { type: 'bool' },
+      recheck: { type: 'bool' },
+      'no-promote': { type: 'bool' },
+      'full-assets': { type: 'bool' },
       reveal: { type: 'bool' },
     },
     positional: 0,

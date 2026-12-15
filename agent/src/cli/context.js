@@ -64,9 +64,11 @@ function hardTimeoutFor(parsed, cfg) {
   if (parsed.flags.timeoutMs) return Math.max(1000, Number(parsed.flags.timeoutMs));
   const cmd = parsed.cmd;
   if (cmd === 'validate') {
-    const n = Math.max(1, Math.min(100, Number(parsed.flags.limit || cfg.limits.default || 10)));
+    const inScope = parsed.flags.limit ? Number(parsed.flags.limit) : (parsed.flags.accounts ? 500 : 1);
+    const n = Math.max(1, Math.min(1000, inScope));
+    const c = Math.max(1, Math.min(10, Number(parsed.flags.concurrency || 1)));
     const per = Number(cfg.timeouts.profileCheckMs || 45000) + Number(cfg.timeouts.loginMs || 180000) + 20000;
-    const computed = n * per + 30000;
+    const computed = Math.ceil(n / c) * per + 30000;
     return Math.min(Number(cfg.timeouts.maxCommandMs || 7200000), Math.max(Number(cfg.timeouts.commandMs || 120000), computed));
   }
   if (!['run', 'post', 'batch'].includes(cmd)) return cfg.timeouts.commandMs;

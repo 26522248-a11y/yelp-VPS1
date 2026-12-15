@@ -480,7 +480,7 @@ class YelpAdapter {  constructor(opts = {}) {
   // Open the account's persistent profile and decide logged-in vs login-required
   // from /profile. The browser is returned to the caller so a login can happen in
   // the SAME window (no second Chrome).
-  async openProfile({ proxy, tz, locale, profileDir, ip, timeoutMs, readStats, email }) {
+  async openProfile({ proxy, tz, locale, profileDir, ip, timeoutMs, readStats, email, blockHeavyAssets, skipSessionCheck, stagger }) {
     let loginFarmMod;
     try { loginFarmMod = require('../browser/loginfarm'); }
     catch (e) {
@@ -490,19 +490,32 @@ class YelpAdapter {  constructor(opts = {}) {
     // Serialize the launch with every other worker and keep the window-size seed
     // a string. Passing the proxy object made windowSizeFor hash "[object
     // Object]", so every account looked identical to the fingerprint.
-    await launchStagger({ cfg: this.cfg, log: this.log });
+    const stag = stagger && typeof stagger === 'object' ? stagger : {};
+    const stagOpts = { cfg: this.cfg, log: this.log };
+    if (stag.minMs != null) stagOpts.minMs = stag.minMs;
+    if (stag.maxMs != null) stagOpts.maxMs = stag.maxMs;
+    if (stag.windowMs != null) stagOpts.windowMs = stag.windowMs;
+    await launchStagger(stagOpts);
     const B = await loginFarmMod.openBrowser({
       proxy, cacheDir: require('path').join(this.cfg.cacheDir, 'farm'), profileDir, assets: true, log: this.log,
       seed: email || profileDir || (proxy && proxy.key),
     });
+    // Validation of a brand-new temp profile has no cookies to probe: go
+    // straight to login in this same browser/proxy instead of wasting
+    // /profile + /user_details requests.
+    if (skipSessionCheck === true) {
+      return { browser: B, loggedIn: false, loginRequired: true, skippedCheck: true, url: 'about:blank' };
+    }
     // Hard budget for the status probe itself: never let a slow proxy turn this
     // into a multi-minute hang. The caller wraps browser launch separately.
     const budget = Math.max(5000, Number(timeoutMs || this.cfg.timeouts.profileCheckMs || 20000));
-    const check = await loginFarmMod.checkProfileSession(B, { tz, locale, ip, timeoutMs: budget, readStats: !!readStats });
+    const check = await loginFarmMod.checkProfileSession(B, {
+      tz, locale, ip, timeoutMs: budget, readStats: !!readStats, blockHeavyAssets: !!blockHeavyAssets,
+    });
     return { browser: B, ...check };
   }
 
-  async login({ email, pass, proxy, tz, locale, profileDir, keepBrowser, browser }) {
+  async login({ email, pass, proxy, tz, locale, profileDir, keepBrowser, browser, blockHeavyAssets, fastFail, stagger }) {
     let loginFarm;
     try {
       ({ loginFarm } = require('../browser/loginfarm'));
@@ -515,7 +528,14 @@ class YelpAdapter {  constructor(opts = {}) {
     const started = now();
     // A login that reuses an already-open browser must not stagger: that would
     // add seconds between the profile probe and the actual submit for no gain.
-    if (!browser) await launchStagger({ cfg: this.cfg, log: this.log });
+    if (!browser) {
+      const stag = stagger && typeof stagger === 'object' ? stagger : {};
+      const stagOpts = { cfg: this.cfg, log: this.log };
+      if (stag.minMs != null) stagOpts.minMs = stag.minMs;
+      if (stag.maxMs != null) stagOpts.maxMs = stag.maxMs;
+      if (stag.windowMs != null) stagOpts.windowMs = stag.windowMs;
+      await launchStagger(stagOpts);
+    }
     const res = await loginFarm({
       accounts: [{ email, pass }],
       browser: browser || null,
@@ -529,6 +549,8 @@ class YelpAdapter {  constructor(opts = {}) {
       locale: locale || 'en-US',
       profileDir: profileDir || undefined,
       assets: true,
+      blockHeavyAssets: !!blockHeavyAssets,
+      fastFail: !!fastFail,
       keepBrowser: !!keepBrowser,
       seed: email || profileDir || (proxy && proxy.key),
       onRow: row => rows.push(row),

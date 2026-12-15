@@ -814,9 +814,9 @@ function maskAccountEmail(e) {
   return at > 0 ? `${s.slice(0, 1)}***@${s.slice(at + 1)}` : (s ? '***' : '');
 }
 
-function dryBorrowableProxy(ctx) {
+function dryBorrowableProxy(ctx, poolArg = null) {
   if (ctx.cfg.offline) return true;
-  const pool = ctx.proxies;
+  const pool = poolArg || ctx.proxies;
   if (!pool || typeof pool.alive !== 'function') return false;
   let live = [];
   try { live = pool.alive() || []; } catch (e) { live = []; }
@@ -838,9 +838,10 @@ function dryBorrowableProxy(ctx) {
 function dryValidatePlan(ctx, email, opts = {}) {
   const policy = require('../core/policy');
   const acc = ctx.bridge.getAccount(email);
+  const borrowPool = opts.validatePool || ctx.proxies;
   if (!acc) {
     if (opts.fileSet && opts.fileSet.has(email)) {
-      if (ctx.cfg.offline || dryBorrowableProxy(ctx)) return { email, planned: true, note: 'will_import_and_borrow_proxy' };
+      if (ctx.cfg.offline || dryBorrowableProxy(ctx, borrowPool)) return { email, planned: true, note: 'will_import_and_borrow_proxy' };
       return { email, planned: false, code: CODES.PROXY_EXHAUSTED, reason: 'no live proxy available to borrow' };
     }
     return { email, planned: false, code: 'NO_ACCOUNT', reason: 'account not in store' };
@@ -851,7 +852,7 @@ function dryValidatePlan(ctx, email, opts = {}) {
   if (/quarantined/i.test(state)) return { email, planned: false, code: CODES.ACCOUNT_BANNED, reason: 'account is quarantined' };
   if (!acc.pass) return { email, planned: false, code: CODES.CONFIG_ERROR, reason: 'account has no password' };
   if (!acc.sticky_proxy_id) {
-    if (ctx.cfg.offline || dryBorrowableProxy(ctx)) return { email, planned: true, note: 'will_borrow_proxy' };
+    if (ctx.cfg.offline || dryBorrowableProxy(ctx, borrowPool)) return { email, planned: true, note: 'will_borrow_proxy' };
     return { email, planned: false, code: CODES.PROXY_EXHAUSTED, reason: 'no live proxy available to borrow' };
   }
   if (!ctx.cfg.offline) {
@@ -869,37 +870,69 @@ function dryValidatePlan(ctx, email, opts = {}) {
   return { email, planned: true };
 }
 
+function alreadyValidated(acc) {
+  if (!acc) return false;
+  const st = String(acc.state || '');
+  if (!['valid', 'dead', 'banned', 'closed'].includes(st)) return false;
+  return !!(acc.profile || acc.home_address);
+}
+
 async function cmdValidate(ctx) {
   const f = ctx.args.flags;
   const dryRun = !!f.dryRun;
   const reveal = !!f.reveal;
-  const limit = Math.max(1, Math.min(100, Number(f.limit || ctx.cfg.limits.default || 10)));
-  let emails = [];
   let fileRows = [];
+  let fileUnique = [];
+  if (f.accounts) {
+    const { parseAccountsFile } = require('../state/seed');
+    fileRows = parseAccountsFile(f.accounts);
+    fileUnique = [...new Set(fileRows.map(r => r.email))];
+  }
+  const limitDefault = f.accounts ? Math.min(fileUnique.length, 500) : (f.email ? 1 : Number(ctx.cfg.limits.default || 10));
+  const limit = Math.max(1, Math.min(1000, Number(f.limit != null ? f.limit : limitDefault)));
+  const concurrency = dryRun ? 1 : Math.max(1, Math.min(10, Number(f.concurrency || 1)));
+  let validatePool = null;
+  if (f.validateProxies) {
+    const vf = path.resolve(String(f.validateProxies));
+    if (!fs.existsSync(vf)) throw new AppError(CODES.CONFIG_ERROR, `validate proxies file not found: ${f.validateProxies}`);
+    validatePool = ProxyPool.fromFile(vf);
+  }
+
+  let emails = [];
+  let skippedAlreadyValidated = 0;
   if (f.email) {
     emails = [String(f.email).trim()].filter(Boolean);
   } else if (f.accounts) {
-    const { parseAccountsFile } = require('../state/seed');
-    fileRows = parseAccountsFile(f.accounts);
-    emails = [...new Set(fileRows.map(r => r.email))].slice(0, limit);
+    const skipValidated = !f.recheck;
+    for (const email of fileUnique) {
+      if (skipValidated && alreadyValidated(ctx.bridge.getAccount(email))) {
+        skippedAlreadyValidated++;
+        continue;
+      }
+      emails.push(email);
+      if (emails.length >= limit) break;
+    }
   } else {
     emails = ctx.bridge.db.prepare('SELECT email FROM accounts ORDER BY email LIMIT ?').all(limit).map(r => r.email);
   }
-  if (!emails.length) {
-    throw new AppError(CODES.NO_ACCOUNT, 'no accounts to validate', { hint: 'Pass --email <e> or --accounts <file>.' });
+  if (!emails.length && !skippedAlreadyValidated) {
+    throw new AppError(CODES.NO_ACCOUNT, 'no accounts to validate', { hint: 'Pass --email <e> or --accounts <file> (use --recheck to re-run validated rows).' });
   }
   const mask = (e) => (reveal ? e : maskAccountEmail(e));
 
   if (dryRun) {
     const fileSet = new Set(fileRows.map(r => r.email));
     const rows = emails.map(email => {
-      const plan = dryValidatePlan(ctx, email, { fileSet });
+      const plan = dryValidatePlan(ctx, email, { fileSet, validatePool });
       return { ...plan, email: mask(plan.email) };
     });
     return {
       ok: true, code: CODES.OK, exit: EXIT.OK,
-      summary: { mode: 'dry-run', total: rows.length, planned: rows.filter(r => r.planned).length, blocked: rows.filter(r => !r.planned).length },
-      data: { mode: 'validate', dryRun: true, rows },
+      summary: {
+        mode: 'dry-run', total: rows.length, planned: rows.filter(r => r.planned).length,
+        blocked: rows.filter(r => !r.planned).length, skippedAlreadyValidated, concurrency: 1,
+      },
+      data: { mode: 'validate', dryRun: true, rows, skippedAlreadyValidated },
       next: ['node agent/bin/cli.js validate --email <e> --json'],
     };
   }
@@ -920,8 +953,6 @@ async function cmdValidate(ctx) {
     };
   }
 
-  // Import missing accounts from the file first (password only). Unpinned rows
-  // borrow a live proxy for validation and are auto-pinned from home_address.
   let imported = 0;
   if (fileRows.length) {
     const wanted = new Set(emails);
@@ -937,31 +968,102 @@ async function cmdValidate(ctx) {
   const { ExecuteEngine } = require('../engines/execute');
   const engine = new ExecuteEngine({
     cfg: ctx.cfg, bridge: ctx.bridge, adapter: buildAdapterFactory(ctx)(), proxies: ctx.proxies,
-    forensics: ctx.forensics, log: ctx.log, offline: ctx.cfg.offline, signal: ctx.signal,
+    validateProxies: validatePool, forensics: ctx.forensics, log: ctx.log, offline: ctx.cfg.offline, signal: ctx.signal,
   });
   const onAbort = () => { try { engine.abort(); } catch (e) { /* ignore */ } };
   if (ctx.signal && typeof ctx.signal.addEventListener === 'function') ctx.signal.addEventListener('abort', onAbort, { once: true });
-  const rows = [];
+  const results = new Array(emails.length);
+  const rowByEmail = new Map();
   const counts = { valid: 0, invalid: 0, link: 0, retryable: 0, failed: 0, blocked: 0, error: 0 };
-  try {
-    for (const email of emails) {
-      if (ctx.signal && ctx.signal.aborted) break;
-      const res = await engine.validateAccount(email, {
-        noSheet: !!f.noSheet, forceCold: !!f.forceCold, syncGeo: !!f.syncGeo,
-      });
-      res.email = mask(res.email);
-      res.homeAddress = reveal ? (res.homeAddress || null) : (res.homeAddress ? '[hidden]' : null);
-      rows.push(res);
-      if (counts[res.verdict] != null) counts[res.verdict]++;
+  const sheetState = { batches: 0, updated: 0, appended: 0, synced: 0, failed: 0 };
+  const sheetBuffer = [];
+  let sheetFlush = null;
+  const drainSheet = async (force = false) => {
+    if (ctx.cfg.offline) { sheetBuffer.length = 0; return; }
+    while (sheetBuffer.length && (force || sheetBuffer.length >= 25)) {
+      if (sheetFlush) { await sheetFlush; continue; }
+      const batchEmails = sheetBuffer.splice(0, 25);
+      sheetFlush = (async () => {
+        try {
+          const { syncAccountsBatch } = require('../ops/sheetSync');
+          const res = await syncAccountsBatch({
+            cfg: ctx.cfg, bridge: ctx.bridge, emails: batchEmails, append: true, includeAddress: true, log: ctx.log,
+          });
+          sheetState.batches++;
+          sheetState.updated += Number(res.updated || 0);
+          sheetState.appended += Number(res.appended || 0);
+          const syncedSet = new Set(res.synced || []);
+          sheetState.synced += syncedSet.size;
+          for (const em of syncedSet) {
+            ctx.bridge.kvSet(`sheet:synced:${em}`, String(now()));
+            const row = rowByEmail.get(em);
+            if (row) { row.sheetSynced = true; row.needsSheetSync = false; }
+            if (ctx.cfg.sheet && ctx.cfg.sheet.clearSessionAfterSync) ctx.bridge.clearSession(em);
+          }
+        } catch (e) {
+          sheetState.failed++;
+          ctx.log.warn('validate_sheet_batch_failed', { err: truncate(e && e.message, 160), count: batchEmails.length });
+        } finally {
+          sheetFlush = null;
+        }
+      })();
+      await sheetFlush;
     }
+  };
+
+  try {
+    let nextIndex = 0;
+    let stopped = false;
+    const worker = async () => {
+      while (!stopped) {
+        if (ctx.signal && ctx.signal.aborted) return;
+        const i = nextIndex++;
+        if (i >= emails.length) return;
+        const rawEmail = emails[i];
+        let res;
+        try {
+          res = await engine.validateAccount(rawEmail, {
+            noSheet: !!f.noSheet, forceCold: !!f.forceCold, syncGeo: !!f.syncGeo,
+            noPromote: !!f.noPromote, blockHeavyAssets: !f.fullAssets, fastFail: true,
+            stagger: { minMs: 800, maxMs: 1800 }, deferSheet: !f.noSheet,
+          });
+        } catch (e) {
+          res = {
+            email: rawEmail, verdict: 'error', ok: false, code: CODES.UNKNOWN_ERROR,
+            reason: String(e && e.message || e),
+            authMode: null, pinStatus: 'skipped',
+            geo: { city: null, state: null, tz: null, mismatch: false }, ms: 0,
+          };
+        }
+        results[i] = res;
+        if (res.verdict === 'valid' && res.needsSheetSync && !f.noSheet) {
+          rowByEmail.set(rawEmail, res);
+          sheetBuffer.push(rawEmail);
+          if (sheetBuffer.length >= 25) await drainSheet(false);
+        }
+        if (counts[res.verdict] != null) counts[res.verdict]++;
+      }
+    };
+    const workers = Array.from({ length: Math.min(concurrency, Math.max(1, emails.length)) }, () => worker());
+    await Promise.all(workers);
+    stopped = true;
   } finally {
     if (ctx.signal && typeof ctx.signal.removeEventListener === 'function') ctx.signal.removeEventListener('abort', onAbort);
+    try { await drainSheet(true); } catch (e) { /* sheet errors are non-fatal */ }
     try { engine.close(); } catch (e) { /* ignore */ }
   }
+  const rows = results.filter(Boolean).map(res => {
+    res.email = mask(res.email);
+    res.homeAddress = reveal ? (res.homeAddress || null) : (res.homeAddress ? '[hidden]' : null);
+    return res;
+  });
   return {
     ok: true, code: CODES.OK, exit: EXIT.OK,
-    summary: { mode: 'validate', total: rows.length, ...counts, imported },
-    data: { rows, counts, imported, limit },
+    summary: {
+      mode: 'validate', total: rows.length, ...counts, imported, skippedAlreadyValidated,
+      concurrency, sheetSync: sheetState,
+    },
+    data: { rows, counts, imported, limit, concurrency, skippedAlreadyValidated, sheetSync: sheetState },
     next: ['node agent/bin/cli.js profiles --json', 'node agent/bin/cli.js status --json'],
   };
 }

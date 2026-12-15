@@ -15,7 +15,7 @@ const path = require('path');
 const { AppError, CODES, classifyError, DriftError } = require('../core/errors');
 const { validateCreate } = require('../core/schema');
 const { withTimeout, backoffMs, now, truncate, sha1, sleep, safeRm, safeRename } = require('../core/util');
-const { deriveProfile, findMetro, stateName, stateAbbr, geoFromHomeAddress } = require('../core/geo');
+const { deriveProfile, findMetro, stateName, stateAbbr, geoFromHomeAddress, sameGeoCity, stateDefaultTz, stateOfCity } = require('../core/geo');
 const { citySuffix, parseProxyGeo } = require('../state/proxies');
 const { createExitGeo } = require('../net/exitGeo');
 const { authContext } = require('../net/proxyUrl');
@@ -52,6 +52,9 @@ class ExecuteEngine {
     this.signal = opts.signal || null;
     this.exitGeo = opts.exitGeo || createExitGeo({ cfg: this.cfg, log: this.log, offline: this.offline });
     this.active = null;
+    this.validateBrowsers = new Set();
+    this.validateProxies = opts.validateProxies || null;
+    this._borrowCounter = 0;
     this.stopped = false;
     // Reconcile guard toggle. Default is the config value; `--no-guard` (or
     // --guard=false) forces a straight login -> review -> observe flow.
@@ -64,6 +67,12 @@ class ExecuteEngine {
     this.stopped = true;
     const h = this.active;
     if (h) this._closeBrowser(h).catch(() => {});
+    // Concurrent validate workers own independent Chrome handles; close every
+    // one of them on SIGINT/abort so nothing is left orphaned.
+    for (const vh of [...this.validateBrowsers]) {
+      this.validateBrowsers.delete(vh);
+      try { hygiene.closeBrowser(vh, { log: this.log }).catch(() => {}); } catch (e) { /* ignore */ }
+    }
   }
 
   // Release engine-scoped resources (geo verifier timers/sockets). Called by
@@ -234,11 +243,12 @@ class ExecuteEngine {
       });
     }
     const derived = deriveProfile({ city: acc.city, fallbackTz: acc.tz, fallbackLocale: acc.locale });
-    if (derived.confident && (acc.tz !== derived.tz || acc.metro !== derived.city || acc.locale !== derived.locale)) {
-      this.bridge.upsertAccount({ email: acc.email, tz: derived.tz, locale: derived.locale, metro: derived.city });
+    const derivedMetro = derived.source === 'metro' ? derived.city : null;
+    if (derived.confident && (acc.tz !== derived.tz || acc.metro !== derivedMetro || acc.locale !== derived.locale)) {
+      this.bridge.upsertAccount({ email: acc.email, tz: derived.tz, locale: derived.locale, metro: derivedMetro });
       acc.tz = derived.tz;
       acc.locale = derived.locale;
-      acc.metro = derived.city;
+      acc.metro = derivedMetro;
     }
     return acc;
   }
@@ -345,10 +355,6 @@ class ExecuteEngine {
     return null;
   }
 
-  // Validation-only loader: unlike _loadAccount it allows a brand-new account
-  // with no city/tz/pinned proxy yet (the validate flow borrows a live proxy
-  // and derives geo from the Yelp profile). Blocked states and missing password
-  // are still rejected before any browser is opened.
   _loadAccountForValidation(email) {
     const acc = this.bridge.getAccount(email);
     if (!acc) return { error: { code: CODES.NO_ACCOUNT, message: 'account is not in the agent store' } };
@@ -378,10 +384,11 @@ class ExecuteEngine {
     return usage;
   }
 
-  _liveValidationProxies() {
-    if (!this.proxies || typeof this.proxies.alive !== 'function') return [];
+  _liveValidationProxies(poolArg = null) {
+    const pool = poolArg || this.proxies;
+    if (!pool || typeof pool.alive !== 'function') return [];
     let live = [];
-    try { live = this.proxies.alive() || []; } catch (e) { live = []; }
+    try { live = pool.alive() || []; } catch (e) { live = []; }
     const allowShared = !!(this.cfg && this.cfg.observer && this.cfg.observer.allowSharedGateway);
     if (allowShared || !live.length) return live;
     let hosts = new Set();
@@ -403,7 +410,11 @@ class ExecuteEngine {
     const pm = geo.city ? findMetro(geo.city) : null;
     const ps = geo.state ? stateAbbr(geo.state) : (pm ? pm.state : null);
     if (metro) {
-      if (pm && pm.city === metro.city) return 0;
+      const city = String(metro.city || '');
+      const base = city.split(',')[0].trim().toLowerCase();
+      const pCity = geo.city ? String(geo.city).trim().toLowerCase() : '';
+      if (pm && pm.city === city) return 0;
+      if (pCity && (pCity === city.toLowerCase() || pCity === base)) return 0;
       if (ps && ps === metro.state) return 1;
       if (ps && policy.sameRegion(metro.state, ps)) return 2;
       return 3;
@@ -411,28 +422,27 @@ class ExecuteEngine {
     return 0;
   }
 
-  // Borrow one live exit for an unpinned account: match the existing city/state
-  // when the account already has geo, otherwise any live proxy; never one that
-  // shares the observer gateway.
-  _borrowProxy(acc) {
-    const live = this._liveValidationProxies();
+  // Borrow one live exit round-robin for an unpinned account. A fixed login
+  // proxy is then used for every request of that account's validation session.
+  _borrowProxy(acc, poolArg = null) {
+    const pool = poolArg || this.proxies;
+    let live = this._liveValidationProxies(pool);
     if (!live.length) return null;
-    const usage = this._proxyUsage();
-    const metro = acc && acc.city ? findMetro(acc.city) : null;
-    const score = px => (this.proxies && typeof this.proxies.score === 'function' ? this.proxies.score(px) : 0);
-    const ranked = live.map(px => ({ px, rank: this._proxyRankForMetro(px, metro) }));
-    ranked.sort((a, b) => (a.rank - b.rank)
-      || ((usage.get(a.px.key) || 0) - (usage.get(b.px.key) || 0))
-      || (score(b.px) - score(a.px))
-      || String(a.px.key).localeCompare(String(b.px.key)));
-    return ranked[0].px;
+    if (acc && acc.city) {
+      const metro = findMetro(acc.city) || { city: acc.city, state: stateOfCity(acc.city) };
+      const matching = live.filter(px => this._proxyRankForMetro(px, metro) <= 2);
+      if (matching.length) live = matching;
+    }
+    const idx = this._borrowCounter++ % live.length;
+    return live[idx];
   }
 
   // Preferred auto-pin order: same metro/city > same state > state cluster.
-  // The borrowed login proxy wins ties when it already matches.
+  // Always selects from the main posting pool; the borrowed login proxy wins
+  // ties only when it also belongs to that pool.
   _pickPinProxy(metro, preferred) {
     if (!metro || !metro.city) return null;
-    const live = this._liveValidationProxies();
+    const live = this._liveValidationProxies(this.proxies);
     if (!live.length) return null;
     const usage = this._proxyUsage();
     const score = px => (this.proxies && typeof this.proxies.score === 'function' ? this.proxies.score(px) : 0);
@@ -468,23 +478,19 @@ class ExecuteEngine {
 
   _geoOutForAccount(acc, extraState = null) {
     const city = (acc && acc.city) || null;
-    const metro = city ? findMetro(city) : null;
+    const state = city ? stateOfCity(city) : null;
     return {
       city,
-      state: (metro && metro.state) || extraState || null,
+      state: state || extraState || null,
       tz: (acc && acc.tz) || null,
       mismatch: false,
     };
   }
 
-  // Apply home_address -> city/tz and auto-pin. Rules:
-  //  - no home_address: pinStatus 'no_home_address', existing geo untouched.
-  //  - address outside the 30-metro table / unparsable: 'unmapped_geo', never
-  //    fall back to New York, never pin a proxy; raw address is kept by saveProfile.
-  //  - city empty: write canonical metro city/tz and auto-pin a matching proxy.
-  //  - city exists and differs: keep it unless opts.syncGeo, report mismatch.
-  //  - pinned proxy dead/mismatched after geo move and no matching exit:
-  //    clear the stale pin, 'no_matching_proxy'.
+  // Apply home_address -> city/tz and auto-pin. 30-metro addresses map to the
+  // canonical metro; other valid US "City, ST" addresses keep city="City, ST"
+  // with metro=null and the state default tz; only an empty/unknown state is
+  // unmapped_geo (raw address stays in DB + sheet, never New York fallback).
   _syncValidationGeo(email, homeAddress, opts = {}, borrowedProxy = null) {
     const acc = this.bridge.getAccount(email) || { email };
     const raw = homeAddress ? String(homeAddress).trim() : '';
@@ -504,15 +510,14 @@ class ExecuteEngine {
       } else {
         const existingCity = acc.city || '';
         const existingMetro = existingCity ? findMetro(existingCity) : null;
-        const existingCanon = existingMetro ? existingMetro.city : (existingCity ? existingCity.trim().toLowerCase() : '');
-        mismatch = !!(existingCity && mapped.city && existingCanon !== mapped.city);
+        mismatch = !!(existingCity && mapped.city && !sameGeoCity(existingCity, mapped.city));
         const syncGeo = !!opts.syncGeo;
         const geoChanged = !existingCity || (syncGeo && mismatch);
         let effCity = existingCity || mapped.city;
         let effMetro = existingMetro || null;
         if (geoChanged) {
           patch.city = mapped.city;
-          patch.metro = mapped.city;
+          patch.metro = mapped.metro || null;
           patch.tz = mapped.tz;
           patch.locale = mapped.locale;
           effCity = mapped.city;
@@ -556,22 +561,21 @@ class ExecuteEngine {
       changed = true;
     }
     const finalAcc = this.bridge.getAccount(email) || acc;
-    const finalMetro = finalAcc.city ? findMetro(finalAcc.city) : null;
     return {
       pinStatus,
       changed,
       geo: {
         city: finalAcc.city || null,
-        state: (finalMetro && finalMetro.state) || extraState || (mapped && mapped.ok ? mapped.state : null) || null,
+        state: stateOfCity(finalAcc.city) || extraState || (mapped && mapped.ok ? mapped.state : null) || null,
         tz: finalAcc.tz || null,
         mismatch: !!mismatch,
       },
     };
   }
 
-  // Validation-only flow: login (or reuse a confirmed persistent profile) +
-  // profile enrich + geo/auto-pin. It never creates items/targets and never
-  // touches review_history or observer_checks.
+  // Validation-only flow: for each account exactly one browser and one proxy
+  // from the first page load through login, profile fetch and session capture.
+  // Never creates items/targets and never touches review_history/observer.
   async validateAccount(email, opts = {}) {
     const t0 = now();
     const emailStr = String(email || '').trim();
@@ -581,16 +585,20 @@ class ExecuteEngine {
     }
     const loaded = this._loadAccountForValidation(emailStr);
     if (loaded.error) {
-      const raw = this.bridge.getAccount(emailStr) || {};
+      const rawAcc = this.bridge.getAccount(emailStr) || {};
       return {
         email: emailStr, verdict: 'blocked', ok: false, code: loaded.error.code, reason: loaded.error.message,
-        authMode: null, pinStatus: 'skipped', geo: this._geoOutForAccount(raw), ms: now() - t0,
+        authMode: null, pinStatus: 'skipped', geo: this._geoOutForAccount(rawAcc), ms: now() - t0,
       };
     }
     const acc = loaded.acc;
     const forceCold = !!opts.forceCold;
+    const blockHeavyAssets = opts.blockHeavyAssets !== false;
+    const fastFail = opts.fastFail !== false;
+    const stagger = opts.stagger || { minMs: 800, maxMs: 1800 };
     let proxy = null;
     let borrowed = false;
+    let proxyPool = this.proxies;
     if (acc.sticky_proxy_id) {
       try {
         proxy = this._proxyFor(acc);
@@ -618,7 +626,8 @@ class ExecuteEngine {
         }
       }
     } else if (!this.offline) {
-      proxy = this._borrowProxy(acc);
+      const sourcePool = this.validateProxies || this.proxies;
+      proxy = this._borrowProxy(acc, sourcePool);
       if (!proxy) {
         return {
           email: emailStr, verdict: 'blocked', ok: false, code: CODES.PROXY_EXHAUSTED,
@@ -627,7 +636,23 @@ class ExecuteEngine {
         };
       }
       borrowed = true;
+      proxyPool = sourcePool;
     }
+    const reportProxy = (ok, code) => {
+      if (!proxy || this.offline || !proxyPool || typeof proxyPool.report !== 'function') return;
+      try { proxyPool.report(proxy, ok, code); } catch (e) { /* best effort */ }
+    };
+    let loginTz = acc.tz || null;
+    if (!loginTz && proxy) {
+      const pg = parseProxyGeo(proxy);
+      let ps = pg && pg.state ? stateAbbr(pg.state) : null;
+      if (!ps && pg && pg.city) {
+        const pm = findMetro(pg.city);
+        ps = pm ? pm.state : null;
+      }
+      loginTz = ps ? stateDefaultTz(ps) : null;
+    }
+    if (!loginTz) loginTz = (this.cfg.recon && this.cfg.recon.defaultTz) || 'America/Chicago';
 
     const emailHash = sha1(emailStr);
     const tmpRoot = this.cfg.tmpDir || path.join(this.cfg.dataDir || '.', 'tmp');
@@ -643,6 +668,13 @@ class ExecuteEngine {
     try { fs.mkdirSync(workDir, { recursive: true }); } catch (e) { /* Chrome creates it */ }
 
     let browser = null;
+    const localBrowsers = new Set();
+    const trackBrowser = (h) => {
+      if (!h) return;
+      browser = h;
+      localBrowsers.add(h);
+      this.validateBrowsers.add(h);
+    };
     let authMode = forceCold ? 'cold_temp' : (persistentExists ? 'reused' : 'cold_promoted');
     let valid = null;
     let failure = null;
@@ -650,16 +682,21 @@ class ExecuteEngine {
       const info = classifyError(e);
       return { verdict: info.retryable ? 'retryable' : 'error', ok: false, code: info.code, reason: info.message };
     };
+    const reportNetFailure = (code) => {
+      const mapped = code === CODES.RATE_LIMITED ? '429' : (code === CODES.PROXY_DEAD ? '403' : 'TIMEOUT');
+      reportProxy(false, mapped);
+    };
     const attemptLogin = async () => {
       const res = await withTimeout(
         this.adapter.login({
-          email: acc.email, pass: acc.pass, proxy, tz: acc.tz, locale: acc.locale,
+          email: acc.email, pass: acc.pass, proxy, tz: loginTz, locale: acc.locale,
           profileDir: workDir, keepBrowser: true, browser: browser || null,
+          blockHeavyAssets, fastFail, stagger,
         }),
         Number(this.cfg.timeouts.loginMs || 180000) + 5000,
         CODES.NETWORK_TIMEOUT,
       );
-      if (res && res.browser) { browser = res.browser; this.active = browser; }
+      if (res && res.browser) trackBrowser(res.browser);
       const row = (res && res.row) || {};
       const st = String(row.state || '');
       if (st === 'ok') {
@@ -670,7 +707,7 @@ class ExecuteEngine {
           email: acc.email, state: 'valid', session: ctxSession, cookieAt: now(), lastLoginAt: now(),
           lastIp: row.session.ip || acc.last_ip || null, profileDir: workDir,
         });
-        if (proxy && this.proxies) this.proxies.report(proxy, true, '200');
+        reportProxy(true, '200');
         this.bridge.clearLinkAttempts(acc.email);
         const profile = row.stats && typeof row.stats === 'object' && row.stats.s !== -1 ? row.stats : null;
         return { profile, homeAddress: row.homeAddress || null };
@@ -681,9 +718,27 @@ class ExecuteEngine {
         return { error: { verdict: 'invalid', ok: false, code: CODES.ACCOUNT_BANNED, detail: st, reason: `login rejected: ${st}` } };
       }
       if (st === 'link') {
+        // Yelp did not compare the password: exit suspect, never a verdict.
+        reportProxy(false, 'LINK');
         return { error: { verdict: 'link', ok: false, code: CODES.NEEDS_EMAIL, detail: 'link', reason: 'magic link required (email confirmation needed)' } };
       }
-      const retryable = ['tokfail', 'noise', 'block', 'unable', 'r429', 'nozss'].includes(st);
+      if (st === 'block') {
+        reportProxy(false, '403');
+        return { error: { verdict: 'retryable', ok: false, code: CODES.NETWORK_TIMEOUT, detail: 'block', reason: `login state: ${st}` } };
+      }
+      if (st === 'r429') {
+        reportProxy(false, '429');
+        return { error: { verdict: 'retryable', ok: false, code: CODES.NETWORK_TIMEOUT, detail: 'r429', reason: `login state: ${st}` } };
+      }
+      if (st === 'tokfail') {
+        reportProxy(false, 'TOKFAIL');
+        return { error: { verdict: 'retryable', ok: false, code: CODES.NETWORK_TIMEOUT, detail: 'tokfail', reason: `login state: ${st}` } };
+      }
+      if (st === 'unable') {
+        reportProxy(false, 'TOKFAIL');
+        return { error: { verdict: 'retryable', ok: false, code: CODES.NETWORK_TIMEOUT, detail: 'unable', reason: `login state: ${st}` } };
+      }
+      const retryable = ['noise', 'nozss'].includes(st);
       return {
         error: {
           verdict: retryable ? 'retryable' : 'failed', ok: false,
@@ -697,9 +752,10 @@ class ExecuteEngine {
       if (typeof this.adapter.openProfile === 'function') {
         const checkMs = Math.max(5000, Number(this.cfg.timeouts.profileCheckMs || 45000));
         const opening = this.adapter.openProfile({
-          proxy, tz: acc.tz, locale: acc.locale, profileDir: workDir,
+          proxy, tz: loginTz, locale: acc.locale, profileDir: workDir,
           ip: proxy && proxy.key, email: acc.email,
           timeoutMs: Math.max(5000, checkMs - 20000), readStats: true, seed: acc.email,
+          blockHeavyAssets, skipSessionCheck: !usePersistent, stagger,
         });
         let opened = null;
         try {
@@ -707,10 +763,10 @@ class ExecuteEngine {
         } catch (e) {
           opening.then(late => { try { if (late && late.browser) hygiene.closeBrowser(late.browser, { log: this.log }); } catch (x) { /* ignore */ } }).catch(() => {});
           failure = mapErr(e);
+          reportNetFailure(classifyError(e).code);
         }
         if (opened) {
-          browser = opened.browser || browser;
-          if (browser) this.active = browser;
+          trackBrowser(opened.browser || null);
           if (!forceCold && opened.loggedIn && hasCookies(opened.session)) {
             authMode = 'reused';
             const ctx = this._ctxFor({ proxy, acc, cookies: opened.session.cookies, userAgent: opened.session.ua });
@@ -719,24 +775,28 @@ class ExecuteEngine {
               email: acc.email, state: 'valid', session: ctx, cookieAt: now(),
               lastIp: opened.session.ip || acc.last_ip || null, profileDir: persistentDir,
             });
-            if (proxy && this.proxies) this.proxies.report(proxy, true, '200');
+            reportProxy(true, '200');
             this.bridge.clearLinkAttempts(acc.email);
             valid = {
               profile: opened.stats && typeof opened.stats === 'object' && opened.stats.s !== -1 ? opened.stats : null,
               homeAddress: opened.homeAddress || null,
             };
-          } else if (opened.loginRequired || forceCold || !opened.loggedIn) {
-            if (!opened.loginRequired && !opened.loggedIn && !forceCold) {
+          } else if (opened.loginRequired || forceCold || !opened.loggedIn || opened.skippedCheck) {
+            if (!opened.loginRequired && !opened.loggedIn && !forceCold && !opened.skippedCheck) {
               failure = { verdict: 'retryable', ok: false, code: CODES.NETWORK_TIMEOUT, reason: `profile check inconclusive: ${opened.reason || opened.url || 'unknown'}` };
             } else {
               try {
                 const res = await attemptLogin();
                 if (res.error) failure = res.error;
                 else {
-                  authMode = forceCold ? 'cold_temp' : 'cold_promoted';
+                  authMode = forceCold ? 'cold_temp' : (persistentExists ? 'cold_promoted' : 'cold_promoted');
                   valid = res;
                 }
-              } catch (e) { failure = mapErr(e); }
+              } catch (e) {
+                const info = classifyError(e);
+                reportNetFailure(info.code);
+                failure = mapErr(e);
+              }
             }
           } else {
             failure = { verdict: 'retryable', ok: false, code: CODES.NETWORK_TIMEOUT, reason: 'profile check returned no session' };
@@ -748,20 +808,28 @@ class ExecuteEngine {
           const res = await attemptLogin();
           if (res.error) failure = res.error;
           else valid = res;
-        } catch (e) { failure = mapErr(e); }
+        } catch (e) {
+          reportNetFailure(classifyError(e).code);
+          failure = mapErr(e);
+        }
       }
     } finally {
-      await this._closeBrowser(browser || this.active, null);
-      this.active = null;
-      browser = null;
+      for (const h of [...localBrowsers]) {
+        this.validateBrowsers.delete(h);
+        try { await hygiene.closeBrowser(h, { log: this.log }); } catch (e) { /* ignore */ }
+      }
+      if (usePersistent && persistentDir) {
+        try { hygiene.pruneProfileCache(persistentDir, { log: this.log }); } catch (e) { /* ignore */ }
+      }
     }
 
     if (valid) {
       let profilePromoted = false;
       let promoteError = null;
       if (workDir === tmpDir) {
-        if (!forceCold) {
+        if (!forceCold && !opts.noPromote) {
           try {
+            await hygiene.stripProfileCaches(tmpDir, { log: this.log });
             fs.mkdirSync(path.dirname(persistentDir), { recursive: true });
             await safeRename(tmpDir, persistentDir);
             profilePromoted = true;
@@ -782,9 +850,11 @@ class ExecuteEngine {
       if (profile || homeAddress) {
         saved = this.bridge.saveProfile(acc.email, { profile: profile || undefined, homeAddress: homeAddress || undefined });
       }
-      const geoRes = this._syncValidationGeo(acc.email, homeAddress, { syncGeo: !!opts.syncGeo }, borrowed ? proxy : null);
+      const pinPreferred = borrowed && proxyPool === this.proxies ? proxy : null;
+      const geoRes = this._syncValidationGeo(acc.email, homeAddress, { syncGeo: !!opts.syncGeo }, pinPreferred);
+      const needsSheetSync = !opts.noSheet && (saved.changed || geoRes.changed || !this.bridge.kvGet(`sheet:synced:${acc.email}`));
       let sheetSynced = false;
-      if (!opts.noSheet && (saved.changed || geoRes.changed || !this.bridge.kvGet(`sheet:synced:${acc.email}`))) {
+      if (needsSheetSync && !opts.deferSheet) {
         const sync = await this._syncAccountSheet(acc.email);
         sheetSynced = !!(sync && sync.updated > 0);
       }
@@ -802,7 +872,7 @@ class ExecuteEngine {
         email: emailStr, verdict: 'valid', ok: true, code: CODES.OK,
         authMode, pinStatus: geoRes.pinStatus, geo: geoRes.geo,
         profile: summary, homeAddress, profileChanged: !!saved.changed,
-        profilePromoted, promoteError, sheetSynced, geoChanged: !!geoRes.changed, ms: now() - t0,
+        profilePromoted, promoteError, sheetSynced, needsSheetSync, geoChanged: !!geoRes.changed, ms: now() - t0,
       };
     }
 

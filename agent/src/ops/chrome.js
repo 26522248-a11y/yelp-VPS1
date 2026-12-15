@@ -160,9 +160,9 @@ async function launchStagger(opts = {}) {
     releaseLock = await acquireFileLock(`${stateFile}.lock`, c.launchLockTtlMs);
     let last = 0;
     try { last = Number(JSON.parse(fs.readFileSync(stateFile, 'utf8')).lastLaunchAt || 0); } catch (e) { last = 0; }
-    const windowMs = Math.max(0, Number(c.launchWindowMs || 15000));
-    const min = Math.max(0, Number(c.launchMinMs || 2000));
-    const max = Math.max(min, Number(c.launchMaxMs || 5000));
+    const windowMs = Math.max(0, Number(opts.windowMs != null ? opts.windowMs : (c.launchWindowMs || 15000)));
+    const min = Math.max(0, Number(opts.minMs != null ? opts.minMs : (c.launchMinMs || 2000)));
+    const max = Math.max(min, Number(opts.maxMs != null ? opts.maxMs : (c.launchMaxMs || 5000)));
     let delay = 0;
     if (last && now() - last < windowMs) delay = min + Math.floor(Math.random() * (max - min + 1));
     if (delay > 0) {

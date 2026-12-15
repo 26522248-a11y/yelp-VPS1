@@ -8,7 +8,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
-const { now, withTimeout, pidAlive } = require('../core/util');
+const { now, withTimeout, pidAlive, safeRm } = require('../core/util');
 const { killTree } = require('./util');
 const { CODES } = require('../core/errors');
 
@@ -173,10 +173,47 @@ function pruneRuntimeFiles(cfg, opts = {}) {
   return { retainDays: days, logs, snapshots };
 }
 
+// Cache directories stripped from a validate temp profile before promoting it
+// to profiles/<sha1>. Cookies / Network / Local Storage / Session Storage /
+// Preferences / Local State are deliberately NOT in this list.
+const VALIDATE_CACHE_PATHS = [
+  path.join('Default', 'Cache'),
+  path.join('Default', 'Code Cache'),
+  path.join('Default', 'GPUCache'),
+  path.join('Default', 'DawnGraphiteCache'),
+  path.join('Default', 'DawnWebGPUCache'),
+  path.join('Default', 'Service Worker', 'CacheStorage'),
+  'GrShaderCache',
+  'GraphiteDawnCache',
+  'ShaderCache',
+  'BrowserMetrics',
+];
+
+async function stripProfileCaches(dir, opts = {}) {
+  const removed = [];
+  if (!dir) return { removed };
+  const root = path.resolve(dir);
+  for (const rel of VALIDATE_CACHE_PATHS) {
+    const target = path.resolve(root, rel);
+    if (!target.startsWith(root + path.sep)) continue;
+    try {
+      if (!fs.existsSync(target)) continue;
+      await safeRm(target, opts);
+      removed.push(rel);
+    } catch (e) {
+      if (opts.log && typeof opts.log.warn === 'function') {
+        opts.log.warn('strip_profile_cache_failed', { path: rel, err: String(e && e.message || e).slice(0, 120) });
+      }
+    }
+  }
+  return { removed };
+}
+
 module.exports = {
   CACHE_DIRS,
   LOCK_FILES,
   THROWAWAY_RE,
+  stripProfileCaches,
   killProcessTree,
   closeBrowser,
   isThrowawayProfile,

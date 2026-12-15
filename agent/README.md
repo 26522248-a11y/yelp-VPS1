@@ -90,9 +90,13 @@ node agent/bin/cli.js gen --alias <A> --count 3 --out targets.txt --json
 
 # validation only: login/reuse + enrich profile + auto geo/pin (không đăng bài)
 node agent/bin/cli.js validate --email <e> --json
-node agent/bin/cli.js validate --accounts inbox.txt --limit 5 --dry-run --json
-node agent/bin/cli.js validate --email <e> --force-cold --json   # lỗi password mới, không đụng profile cũ
+node agent/bin/cli.js validate --accounts inbox.txt --dry-run --json
+node agent/bin/cli.js validate --accounts inbox.txt --concurrency 2 --validate-proxies vp.txt --json
+node agent/bin/cli.js validate --accounts inbox.txt --recheck --json
+node agent/bin/cli.js validate --email <e> --force-cold --json   # kiểm tra password mới, không đụng profile cũ
 node agent/bin/cli.js validate --email <e> --sync-geo --json      # ghi đè city/tz theo home_address và repin
+node agent/bin/cli.js validate --email <e> --no-promote --no-sheet --json
+node agent/bin/cli.js validate --email <e> --full-assets --json   # tắt blockHeavyAssets khi cần debug
 
 # geo pin + observer
 node agent/bin/cli.js identity --action pin --auto-pin --json
@@ -148,9 +152,19 @@ node agent/bin/cli.js resume --json
 - Nội dung sinh **trước** khi seed, nên lỗi LLM = 0 Chrome, 0 request Yelp.
 - Observer `cookies = []` là bất biến và không dùng chung gateway hostname với pool đăng bài.
 - `validate`: profile `profiles/<sha1>` có sẵn → `openProfile` reuse (`authMode: reused`), hết hạn mới
-  login lại tại chỗ; profile chưa có → login trong `tmp/validate-<sha1>` rồi promote sang
-  `profiles/<sha1>` sau khi `closeBrowser()` xong (`cold_promoted`); `--force-cold` luôn dùng tmp
-  và xoá sạch (`cold_temp`). Nick chưa pin được mượn 1 proxy sống (khác gateway observer) rồi
-  tự pin theo `home_address` (metro > state > cluster; không có proxy khớp → `no_matching_proxy`;
-  địa chỉ ngoài 30 metro → `unmapped_geo`, giữ nguyên chuỗi gốc). `--sync-geo` mới ghi đè city/tz.
-- Sheet sync ghi **pass (cột B)** và **cookie string (cột K)** nguyên văn cùng profile + home address gốc.
+  login lại tại chỗ; profile chưa có → login trong `tmp/validate-<sha1>` (bỏ `checkProfileSession`) rồi
+  strip cache + promote sang `profiles/<sha1>` sau khi `closeBrowser()` xong (`cold_promoted`);
+  `--force-cold` luôn dùng tmp và xoá sạch (`cold_temp`); `--no-promote` xoá tmp sau enrich (0 đĩa).
+- Mỗi dòng validate = 1 browser = 1 proxy A từ đầu đến cuối; `--concurrency 1` single worker,
+  `2..10` multiple tuỳ chọn; `--validate-proxies` mượn login từ pool riêng nhưng auto-pin luôn
+  lấy từ pool chính; borrow round-robin `alive()` loại gateway observer; `--limit` tối đa 1000
+  (mặc định `--accounts` xử lý tới 500 dòng); `--recheck` bỏ qua `--skip-validated` (mặc định bật
+  cho `--accounts`: bỏ qua nick `valid/dead/banned/closed` đã có profile_json/home_address).
+- Geo 50 bang + DC: 30 metro giữ `city=metro.city`; địa chỉ `City, ST` ngoài metro lưu
+  `city="City, ST"`, `metro=null`, `tz=stateDefaultTz(ST)` (không bao giờ fallback New York);
+  chuỗi rỗng/không rõ bang → `no_home_address`/`unmapped_geo`, giữ nguyên `home_address` gốc.
+- `validate` bật `blockHeavyAssets` (chặn ảnh bphoto/font/media/tracker, **không** chặn core JS
+  Yelp/hCaptcha/DataDome; `--full-assets` tắt) và `fastFail` (r429/block không ngủ 60s); lỗi
+  block/r429/tokfail/timeout báo `proxies.report(false)` đúng pool đã cấp proxy.
+- Sheet sync của validate gom lô 25 nick, cache OAuth token (1 lần), 1 `values:batchUpdate`
+  + 1 `values:append`; ghi nguyên văn B=pass, K=cookie string, L=home address gốc.
