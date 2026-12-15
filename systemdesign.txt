@@ -855,8 +855,10 @@ File: `agent/src/engines/observer.js`
     (`configured (env|file)` / `not_configured (GQL fallback)`, không in key).
   - 429 -> giảm chunk = 1; lỗi -> row incomplete, không throw.
   - Ghi targets + targets.review_count (không hạ số đã có).
-  - `runDueChecks()`: lấy cohort đến hạn, worker pool <= min(exitCount,4), mỗi
-    worker verify 1 encid:
+  - `runDueChecks()`: group due row theo `business_alias`, gom unique `encid`, gọi
+    `verifyEncids(alias, encids)` MỘT lần/quán (không phải một lần/review); worker pool
+    <= min(exitCount,4). Kết quả ghi cho mọi cohort row của encid đó; feedback + notify
+    một lần/encid:
       - recommended -> bucket 'recommended'
       - filtered -> 'notRecommended'
       - removed -> 'removed'
@@ -998,12 +1000,12 @@ File: `agent/src/ops/sheetSync.js`
     khớp `client_email`; 403 khi gọi Sheets = spreadsheet chưa share cho
     `client_email` (cần quyền Editor). Gợi ý đều trỏ về `doctor --probe --json`.
 
-18.3. Ghi cột
-  C=name (profile_json.name), D=class, E=reviews, F=photos, G=friends, H=state,
-  I/J để nguyên (Đã đăng / Đã review map do người vận hành), K=Phiên không chạm,
-  L=Home address (header tự thêm).
+18.3. Ghi cột (tab `Tài khoản`)
+  B=password, C=name (profile_json.name), D=class, E=reviews, F=photos, G=friends,
+  H=state, I để trống (Đã đăng do người vận hành), J=review_count auto-update
+  (Đã review map), K=cookie string, L=Home address (header tự thêm).
   - Row khớp theo email ở cột A (case-insensitive).
-  - Email chưa có + `--append` -> append row mới.
+  - Email chưa có + `append` (validate/job) -> append row mới, CHỈ khi `state=valid`.
   - **Nới grid**: `ensureColumns()` đọc gridProperties; nếu columnCount < cần thiết
     -> `spreadsheets:batchUpdate appendDimension COLUMNS` rồi mới ghi (trước đây
     sheet 11 cột làm PUT L1 fail 400 "exceeds grid limits"). Tên tab được so sau
@@ -1013,7 +1015,16 @@ File: `agent/src/ops/sheetSync.js`
     khi tài khoản đã có `profile_synced_at` (đã sync ít nhất 1 lần); trước đó 0 bị
     coi là "chưa biết" để không xoá counter thật trên sheet.
 
-18.4. Kích hoạt
+18.4. Tab `Bài đăng`
+  - Tự tạo bằng `addSheet` nếu chưa có; header:
+    alias, account, rating, encid, trạng thái, posted_at, bucket, checked_at, link.
+  - 1 dòng/review (key = encid), update tại chỗ mỗi cohort; link =
+    `https://www.yelp.com/biz/<alias>?hrid=<encid>`.
+  - Sau job DONE (`created`/`already`) và sau mỗi observer check; lỗi chỉ warn.
+  - `trạng thái` = verdict (`created`/`already`) hoặc bucket xấu
+    (`notRecommended`/`removed`/`not_found`/`paged_out`).
+
+18.5. Kích hoạt
   - Mặc định sau mỗi enrich (trong `runJob` finally, sau khi Chrome đóng).
   - Fallback: account đã có profile nhưng chưa có kv `sheet:synced:<email>` -> thử
     lại ở job sau.
@@ -1041,18 +1052,22 @@ File: `agent/src/ops/sheetSync.js`
        7. _submitViaDom: star -> editor -> Post -> bắt response/navigation
        8. verdict created + encid -> items DONE, accounts.review_count+1,
           observer_checks +1/3/7/30d
-       9. finally: close Chrome -> sheetSync (name/reviews/address) -> clearSession
+       9. finally: close Chrome -> notify review_done/review_already (link+text)
+          -> sheetSync account + tab `Bài đăng` -> clearSession (opt-in)
 
 19.2. Kiểm tra review còn sống
   node agent/bin/cli.js observe --verify --limit 50 --json
-    -> Observer pool riêng, verifyEncids -> bucket recommended/notRecommended/
-       removed/not_found; lỗi mạng = defer (không đóng cohort)
+    -> Observer pool riêng, group theo alias, verifyEncids(alias, encids) một lần/quán
+       -> bucket recommended/notRecommended/removed/not_found; lỗi mạng = defer
+       (không đóng cohort). Chuyển sang notRecommended/removed lần đầu -> notify.
   node agent/bin/cli.js observe --report --json  -> survival % theo cohort
 
 19.3. Vận hành 24/7
   node agent/bin/daemon.js
     -> lock -> loop claim (concurrency 1) -> housekeeping 60s -> /health 127.0.0.1
   CLI khác (status/health) vẫn dùng được khi daemon chạy (read-only DB).
+  `validate` gặp daemon sống -> POST `/shutdown`, chờ tối đa 120s, tự spawn lại sau khi
+  xong (kể cả lỗi) và giữ lock riêng trong lúc validate.
 
 --------------------------------------------------------------------------------
 20. BẢN ĐỒ LỖI -> HÀNH ĐỘNG

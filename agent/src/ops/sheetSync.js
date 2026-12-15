@@ -1,5 +1,5 @@
 'use strict';
-// Google Sheets export for account profile snapshots.
+// Google Sheets export for account profile snapshots and the review-status tab.
 //
 // The operator's sheet is the live account inventory: email, password (from
 // accounts.pass), profile stats, state, session cookie string (column K) and
@@ -15,9 +15,12 @@ const path = require('path');
 const crypto = require('crypto');
 const { now, sleep } = require('../core/util');
 const { AppError, CODES } = require('../core/errors');
+const { reviewLink } = require('../core/reviewLink');
 
 const SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
 const DEFAULT_TAB = 'Tài khoản';
+const DEFAULT_REVIEW_TAB = 'Bài đăng';
+const REVIEW_HEADERS = ['alias', 'account', 'rating', 'encid', 'trạng thái', 'posted_at', 'bucket', 'checked_at', 'link'];
 const API = 'https://sheets.googleapis.com/v4/spreadsheets';
 
 function readJson(file) {
@@ -31,6 +34,7 @@ function loadSheetConfig(cfg) {
     spreadsheetId: (local && local.spreadsheetId) || process.env.SPREADSHEET_ID || null,
     credentialsFile: (local && local.credentialsFile) || process.env.GOOGLE_APPLICATION_CREDENTIALS || null,
     tab: s.tab || DEFAULT_TAB,
+    reviewTab: s.reviewTab || DEFAULT_REVIEW_TAB,
     autoSync: s.autoSync !== false,
     clearSessionAfterSync: Boolean(s.clearSessionAfterSync),
     configFile: s.configFile || null,
@@ -236,7 +240,7 @@ function cookieStringOf(session) {
 /**
  * @param {any} [opts]
  */
-async function syncAccounts({ cfg, bridge, emails = null, append = false, includeAddress = true, log = null, fetchImpl = fetch, tokenProvider = null } = {}) {
+async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyValid = false, includeAddress = true, log = null, fetchImpl = fetch, tokenProvider = null } = {}) {
   const conf = loadSheetConfig(cfg);
   if (!conf.spreadsheetId) throw new Error('sheet spreadsheetId is not configured (agent/data/sheet.json or SPREADSHEET_ID)');
   if (!tokenProvider && (!conf.credentialsFile || !fs.existsSync(conf.credentialsFile))) {
@@ -312,7 +316,12 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, includ
 
     const rowIndex = rowOf.get(key);
     if (!rowIndex) {
-      if (!append) { skipped++; missing.push(email); continue; }
+      // `onlyValid` is used by the job/enrich path: a row is only added for an
+      // account whose password has already been proven (state=valid). A dead
+      // account must never be appended to the operator's inventory.
+      if (!append || (onlyValid && !/^valid$/i.test(String(acc.state || '')))) {
+        skipped++; missing.push(email); continue;
+      }
       const row = [];
       row[0] = email;
       // The operator asked for the full inventory in the sheet: password and
@@ -350,6 +359,7 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, includ
     put('F', photos);
     put('G', friends);
     put('H', state);
+    put('J', acc.review_count);
     put('K', cookie);
     if (addrLetter) put(addrLetter, addr);
     // Only a row that actually produced at least one cell counts as synced.
@@ -382,6 +392,9 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, includ
       method: 'POST', body: { values: [row] }, fetchImpl,
     });
   }
+  // Mirror the batch path: only mark after every write succeeded, so a failed
+  // sync is retried by the next validate/enrich run without opening Chrome.
+  if (synced.length) markSheetSynced(bridge, synced, now());
   if (log) log.info('sheet_sync', { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, at: new Date(now()).toISOString() });
   return { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, missing, synced };
 }
@@ -547,6 +560,7 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
     put('F', photos);
     put('G', friends);
     put('H', state);
+    put('J', acc.review_count);
     put('K', cookie);
     if (addrLetter) put(addrLetter, addr);
     if (data.length > before) { updated++; synced.push(email); }
@@ -578,6 +592,151 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
   return { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, missing, synced, requests };
 }
 
+// Create the review tab on first use. The account tab is operator-owned and
+// must never be reshaped; review history gets its own tab so adding these
+// columns cannot disturb the A-L account layout.
+async function ensureNamedTab({ token, spreadsheetId, tab, headers, fetchImpl = fetch }) {
+  const meta = await sheetRequest({
+    token, spreadsheetId, fetchImpl,
+    pathname: '?fields=sheets(properties(sheetId,title,gridProperties(columnCount,rowCount)))',
+  });
+  const sheets = (meta && meta.sheets) || [];
+  const want = normalizeTabTitle(tab);
+  let created = false;
+  if (!sheets.find(s => s.properties && normalizeTabTitle(s.properties.title) === want)) {
+    await sheetRequest({
+      token, spreadsheetId, fetchImpl,
+      pathname: ':batchUpdate',
+      method: 'POST',
+      body: {
+        requests: [{
+          addSheet: {
+            properties: {
+              title: tab,
+              gridProperties: { columnCount: Math.max(headers.length, 9), rowCount: 5000 },
+            },
+          },
+        }],
+      },
+    });
+    created = true;
+  }
+  let expanded = 0;
+  try {
+    const grid = await ensureColumns({ token, spreadsheetId, tab, minColumns: headers.length, fetchImpl });
+    expanded = Number(grid && grid.expanded || 0);
+  } catch (e) { /* header write below still fails loud if the tab is unusable */ }
+  const q = `'${String(tab).replace(/'/g, "''")}'`;
+  const last = columnLetter(headers.length - 1);
+  const head = await sheetRequest({
+    token, spreadsheetId, fetchImpl,
+    pathname: `/values/${encodeURIComponent(`${q}!A1:${last}1`)}`,
+  });
+  const existing = (head.values && head.values[0]) || [];
+  if (!existing.some(v => String(v == null ? '' : v).trim())) {
+    await sheetRequest({
+      token, spreadsheetId, fetchImpl,
+      pathname: `/values/${encodeURIComponent(`${q}!A1`)}?valueInputOption=RAW`,
+      method: 'PUT',
+      body: { values: [headers] },
+    });
+  }
+  return { created, expanded, tab: want };
+}
+
+// One row per review (key = encid). Existing rows are updated in place so the
+// tab stays a status board, not an ever-growing append-only log. `rows` may
+// carry a fresh bucket/checkedAt from an observer pass; otherwise the permanent
+// review_history row supplies the latest state.
+/**
+ * @param {any} [opts]
+ */
+async function syncReviewRows({ cfg, bridge, encids = [], rows = null, log = null, fetchImpl = fetch, tokenProvider = null } = {}) {
+  const conf = loadSheetConfig(cfg);
+  if (!conf.spreadsheetId) throw new Error('sheet spreadsheetId is not configured (agent/data/sheet.json or SPREADSHEET_ID)');
+  if (!tokenProvider && (!conf.credentialsFile || !fs.existsSync(conf.credentialsFile))) {
+    throw new Error(`sheet credentials file not found: ${conf.credentialsFile || '(unset)'}`);
+  }
+  const wanted = new Map();
+  for (const encid of (encids || [])) {
+    const e = String(encid || '').trim();
+    if (e) wanted.set(e, {});
+  }
+  for (const row of (rows || [])) {
+    const e = String(row && row.encid || '').trim();
+    if (e) wanted.set(e, { bucket: row.bucket || null, checkedAt: row.checkedAt || null });
+  }
+  if (!wanted.size) return { updated: 0, appended: 0, skipped: 0, tab: conf.reviewTab };
+
+  const retryFetch = makeRetryingFetch(fetchImpl);
+  const token = tokenProvider ? await tokenProvider(conf) : await getAccessToken(conf, retryFetch);
+  const tab = String(conf.reviewTab || DEFAULT_REVIEW_TAB);
+  const q = `'${tab.replace(/'/g, "''")}'`;
+  await ensureNamedTab({ token, spreadsheetId: conf.spreadsheetId, tab, headers: REVIEW_HEADERS, fetchImpl: retryFetch });
+
+  const last = columnLetter(REVIEW_HEADERS.length - 1);
+  const rowsRes = await sheetRequest({
+    token, spreadsheetId: conf.spreadsheetId, fetchImpl: retryFetch,
+    pathname: `/values/${encodeURIComponent(`${q}!A2:${last}`)}`,
+  });
+  const existing = new Map();
+  for (const [i, row] of (rowsRes.values || []).entries()) {
+    const encid = String((row && row[3]) || '').trim();
+    if (encid) existing.set(encid, { rowIndex: i + 2, values: row || [] });
+  }
+
+  const data = [];
+  const appendRows = [];
+  let updated = 0;
+  let skipped = 0;
+  for (const encid of wanted.keys()) {
+    const h = bridge.db.prepare('SELECT * FROM review_history WHERE encid=? ORDER BY posted_at DESC LIMIT 1').get(encid);
+    if (!h) { skipped++; continue; }
+    const extra = wanted.get(encid) || {};
+    const prior = existing.get(encid);
+    const priorValues = prior ? prior.values : [];
+    // A DONE sync must not erase a later observer result: preserve checked_at
+    // when this call has no fresh cohort timestamp, and fall back to the prior
+    // bucket if history does not carry one.
+    const bucket = String(extra.bucket || h.latest_bucket || priorValues[6] || '');
+    const status = bucket && bucket !== 'recommended' ? bucket : (h.verdict || priorValues[4] || 'created');
+    const postedAt = Number(h.posted_at) ? new Date(Number(h.posted_at)).toISOString() : (priorValues[5] || '');
+    const checkedAt = Number(extra.checkedAt)
+      ? new Date(Number(extra.checkedAt)).toISOString()
+      : (priorValues[7] || '');
+    const row = [
+      h.target, h.account, h.rating == null ? '' : h.rating, encid, status,
+      postedAt, bucket, checkedAt, reviewLink(h.target, encid),
+    ];
+    if (prior) data.push({ range: `${q}!A${prior.rowIndex}:${last}${prior.rowIndex}`, values: [row] });
+    else appendRows.push(row);
+    updated++;
+  }
+
+  if (data.length) {
+    await sheetRequest({
+      token, spreadsheetId: conf.spreadsheetId,
+      pathname: '/values:batchUpdate',
+      method: 'POST',
+      body: { valueInputOption: 'RAW', data },
+      fetchImpl: retryFetch,
+    });
+  }
+  if (appendRows.length) {
+    await sheetRequest({
+      token, spreadsheetId: conf.spreadsheetId,
+      pathname: `/values/${encodeURIComponent(`${q}!A1`)}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      method: 'POST',
+      body: { values: appendRows },
+      fetchImpl: retryFetch,
+    });
+  }
+  if (log) log.info('review_sheet_sync', { updated, appended: appendRows.length, skipped, tab, at: new Date(now()).toISOString() });
+  return { updated, appended: appendRows.length, skipped, tab };
+}
+
 module.exports = {
-  SCOPE, DEFAULT_TAB, loadSheetConfig, getAccessToken, clearTokenCache, columnLetter, ensureColumns, normalizeTabTitle, syncAccounts, syncAccountsBatch, buildAddress, cookieStringOf, markSheetSynced, makeRetryingFetch,
+  SCOPE, DEFAULT_TAB, DEFAULT_REVIEW_TAB, REVIEW_HEADERS,
+  loadSheetConfig, getAccessToken, clearTokenCache, columnLetter, ensureColumns, ensureNamedTab, normalizeTabTitle,
+  syncAccounts, syncAccountsBatch, syncReviewRows, buildAddress, cookieStringOf, markSheetSynced, makeRetryingFetch,
 };

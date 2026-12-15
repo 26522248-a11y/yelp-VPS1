@@ -21,6 +21,7 @@ const { createExitGeo } = require('../net/exitGeo');
 const { authContext } = require('../net/proxyUrl');
 const { sampleTimeVisited, hoursFromText } = require('../content/timing');
 const hygiene = require('../ops/hygiene');
+const { reviewDone, reviewAlready } = require('../ops/notify');
 const policy = require('../core/policy');
 
 const VALID_VERDICTS = new Set(['created', 'already', 'needs_email', 'create_error', 'blocked']);
@@ -55,6 +56,7 @@ class ExecuteEngine {
     this.validateBrowsers = new Set();
     this.validateProxies = opts.validateProxies || null;
     this._borrowCounter = 0;
+    this._pendingReviewEvent = null;
     this.stopped = false;
     // Reconcile guard toggle. Default is the config value; `--no-guard` (or
     // --guard=false) forces a straight login -> review -> observe flow.
@@ -977,7 +979,10 @@ class ExecuteEngine {
     try {
       const sheetSync = require('../ops/sheetSync');
       const res = await withTimeout(
-        sheetSync.syncAccounts({ cfg: this.cfg, bridge: this.bridge, emails: [email], log: this.log }),
+        sheetSync.syncAccounts({
+          cfg: this.cfg, bridge: this.bridge, emails: [email],
+          append: true, onlyValid: true, log: this.log,
+        }),
         15000,
         CODES.TIMEOUT,
       );
@@ -992,6 +997,29 @@ class ExecuteEngine {
       return res;
     } catch (e) {
       this.log.warn('account_sheet_sync_failed', { email, err: truncate(e && e.message, 160) });
+      return null;
+    }
+  }
+
+  // Review status tab: one row per encid, created on first use, updated in
+  // place on later observer checks. Fire-and-forget is not enough for the CLI
+  // (the process may exit); the finally block awaits this bounded write.
+  async _syncReviewSheet(encid) {
+    const s = this.cfg.sheet || {};
+    if (!s.autoSync || this.offline || !encid) return null;
+    try {
+      const sheetSync = require('../ops/sheetSync');
+      const res = await withTimeout(
+        sheetSync.syncReviewRows({
+          cfg: this.cfg, bridge: this.bridge, rows: [{ encid }], log: this.log,
+        }),
+        15000,
+        CODES.TIMEOUT,
+      );
+      this.log.info('review_sheet_sync', { encid, updated: res && res.updated, appended: res && res.appended });
+      return res;
+    } catch (e) {
+      this.log.warn('review_sheet_sync_failed', { encid, err: truncate(e && e.message, 160) });
       return null;
     }
   }
@@ -1082,6 +1110,19 @@ class ExecuteEngine {
     this.bridge.complete(item.id, result);
     this.bridge.touchAccountAction(item.account);
     if (encid) this._scheduleObserver(item, encid);
+    const payload = item.payload || {};
+    const target = this.bridge.getTarget(item.target) || {};
+    this._pendingReviewEvent = {
+      id: item.id,
+      verdict: 'already',
+      alias: item.target || payload.alias || '',
+      name: target.name || '',
+      account: item.account,
+      rating: payload.rating == null ? null : Number(payload.rating),
+      text: payload.text || '',
+      encid,
+      at: new Date(now()).toISOString(),
+    };
     this.log.info('execute_already_reconciled', { id: item.id, account: item.account, alias: item.target, encid, via });
     return { id: item.id, state: 'DONE', code: CODES.OK, verdict: 'already', mutated: !!mutated, via };
   }
@@ -1096,6 +1137,8 @@ class ExecuteEngine {
     let visitTs = null;
     let profileDir = null;
     let sheetSyncEmail = null;
+    let reviewEvent = null;
+    this._pendingReviewEvent = null;
     try {
       const payload = item.payload || {};
       const alias = payload.alias || item.target;
@@ -1272,6 +1315,17 @@ class ExecuteEngine {
             ...dims,
           });
           this.bridge.touchAccountAction(item.account);
+          reviewEvent = {
+            id: item.id,
+            verdict: 'already',
+            alias,
+            name: target.name || '',
+            account: item.account,
+            rating: Number(job.rating) || null,
+            text,
+            encid: null,
+            at: new Date(now()).toISOString(),
+          };
           this.log.info('execute_already_update', { id: item.id, account: item.account, code: res.code || null });
           return { id: item.id, state: 'DONE', code: CODES.OK, verdict: 'already', ms: now() - t0, mutated };
         }
@@ -1292,6 +1346,17 @@ class ExecuteEngine {
         this.bridge.touchAccountAction(item.account);
         this._scheduleObserver(item, res.encid);
         this._reportProxy(ctx, true, String(res.status));
+        reviewEvent = {
+          id: item.id,
+          verdict: res.verdict,
+          alias,
+          name: target.name || '',
+          account: item.account,
+          rating: Number(job.rating) || null,
+          text,
+          encid: res.encid,
+          at: new Date(now()).toISOString(),
+        };
         this.log.info('execute_done', { id: item.id, account: item.account, alias, verdict: res.verdict, encid: res.encid });
         return { id: item.id, state: 'DONE', code: CODES.OK, verdict: res.verdict, ms: now() - t0, mutated };
       }
@@ -1396,6 +1461,22 @@ class ExecuteEngine {
       // `browser` may be null when _login failed after _openSession had already
       // opened one; this.active still points at it, so never leak that Chrome.
       await this._closeBrowser(browser || this.active, profileDir);
+      // Telegram and the review-status sheet are deliberately written after
+      // Chrome is closed: a slow API must never keep a browser session alive.
+      // The notification branch covers both created and already-reconciled
+      // reviews; a failure is logged, never allowed to change the job state.
+      const reviewNotify = reviewEvent || this._pendingReviewEvent;
+      this._pendingReviewEvent = null;
+      if (reviewNotify && !this.offline) {
+        const notifyFn = reviewNotify.verdict === 'created' ? reviewDone : reviewAlready;
+        const tasks = [
+          withTimeout(notifyFn(this.cfg, reviewNotify), 8000, CODES.TIMEOUT).catch(e => {
+            this.log.warn('review_notify_failed', { id: item.id, err: truncate(e && e.message, 160) });
+          }),
+        ];
+        if (reviewNotify.encid) tasks.push(this._syncReviewSheet(reviewNotify.encid));
+        await Promise.allSettled(tasks);
+      }
       // Auto sheet sync happens only after the job is done and Chrome is closed.
       // A profile captured earlier but never pushed (grid error, timeout, crash)
       // is retried here instead of waiting for a manual `profiles --sync-sheet`.

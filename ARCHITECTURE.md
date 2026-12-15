@@ -49,7 +49,8 @@ agent/bin/cli.js run --limit 1
                                   → _selectStar (CDP mouse) → gõ text → Post
                                   → _networkTap bắt CreateReview / redirect
           → src/ops/hygiene.js    close 3s → taskkill /T /F, prune cache profile
-          → src/ops/sheetSync.js  (sau khi Chrome đóng) đẩy profile snapshot lên Sheet
+          → src/ops/notify.js     (sau khi Chrome đóng) review_done/review_already + link/text
+          → src/ops/sheetSync.js  profile snapshot + tab `Bài đăng` (1 dòng/encid)
       → src/state/bridge.js       DONE + review_history + scheduleObserverChecks(1/3/7/30)
   → src/engines/observer.js       (sau cohort) đọc bucket ẩn danh, cookies = []
 ```
@@ -96,8 +97,11 @@ agent/bin/cli.js run --limit 1
 - `enrichMany`: cache-hit 0 request; miss thì 1 batch resolve + 1 batch feed cho mỗi chunk
   5–8 alias (`observer.batchSize`, mặc định 6), keep-alive theo exit; 429/lỗi cục bộ hạ
   chunk về 1 trên exit khác.
-- `runDueChecks`: tối đa `min(số exit, 4)` worker; bucket `unknown` không ghi `checked_at`;
-  báo cáo kèm `coveragePct` (tỉ lệ encid thực sự đọc được) thay vì im lặng coi là sống.
+- `runDueChecks`: group due row theo `business_alias`, gom unique `encid`, gọi
+  `verifyEncids(alias, encids)` một lần/quán; tối đa `min(số exit, 4)` worker. Kết quả
+  ghi cho mọi cohort row, feedback/notify một lần/encid; bucket `unknown` không ghi
+  `checked_at`; báo cáo kèm `coveragePct` thay vì im lặng coi là sống.
+- Chuyển lần đầu sang `notRecommended`/`removed` -> Telegram `review_nr`/`review_removed`.
 - `cookies = []` là bất biến.
 
 ## 7. Log, backup, phục hồi
@@ -139,7 +143,10 @@ thắng auto; prompt 4★ bắt buộc một nitpick. Nội dung sinh **trước
 ## 11. Sheet export
 
 `src/ops/sheetSync.js` ký JWT RS256 từ service-account key (giữ Buffer thô trước `b64url`)
-→ OAuth token. Sau mỗi enrich, engine đẩy profile snapshot (C=name, D=class, E=reviews,
-F=photos, G=friends, H=state, L=home address) một lần sau khi Chrome đóng; lỗi auth trả
-`CONFIG_ERROR` kèm `hint` (key thu hồi / spreadsheet chưa share cho `client_email`).
-Cookies không bao giờ gửi lên Sheet.
+→ OAuth token. Sau mỗi enrich, engine đẩy profile snapshot (B=password, C=name, D=class,
+E=reviews, F=photos, G=friends, H=state, J=review_count auto, K=cookie, L=home address)
+một lần sau khi Chrome đóng; lỗi auth trả `CONFIG_ERROR` kèm `hint` (key thu hồi /
+spreadsheet chưa share cho `client_email`). Nick `state=valid` chưa có dòng được tự
+append; tab `Bài đăng` tự tạo, 1 dòng/review (encid) và update bucket/link sau observer.
+Telegram review events (`review_done`/`review_already`/`review_nr`/`review_removed`) được
+gửi sau khi Chrome đóng.

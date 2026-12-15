@@ -283,6 +283,7 @@ class AgentDaemon {
       cfg: this.cfg, engine: this.engine, bridge: this.bridge, log: this.log,
       port: this.cfg.daemon.port,
       token: this.controlToken,
+      shutdown: () => this.stop('control-shutdown'),
     });
     this._alert('daemon_started', { code: 'OK', summary: { pid: process.pid, port: this.cfg.daemon.port, dataDir: this.cfg.dataDir } });
     const runPromise = this.engine.run();

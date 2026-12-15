@@ -15,7 +15,8 @@ const { AppError, CODES } = require('../core/errors');
 const { ProxyPool } = require('../state/proxies');
 const { proxyToUrl } = require('../net/proxyUrl');
 const { createYelpAdapter } = require('../adapters/yelp');
-const { now } = require('../core/util');
+const { reviewNr, reviewRemoved } = require('../ops/notify');
+const { now, withTimeout } = require('../core/util');
 const { findMetro, stateName, stateAbbr } = require('../core/geo');
 const BAD_BUCKETS = new Set(['notRecommended', 'removed']);
 
@@ -766,6 +767,38 @@ class Observer {
     });
   }
 
+  // Review text/rating for the owner alert. The permanent review_history row
+  // only stores a hash, so the payload is read from the item while it still
+  // exists; an archived item simply produces a notification without the body.
+  _reviewMeta(row) {
+    try {
+      const item = row && row.item_id ? this.bridge.get(row.item_id) : null;
+      const payload = (item && item.payload) || {};
+      return {
+        text: payload.text ? String(payload.text) : '',
+        rating: payload.rating == null ? null : Number(payload.rating),
+      };
+    } catch (e) { return { text: '', rating: null }; }
+  }
+
+  async _syncReviewRows(rows) {
+    if (!this.cfg || !this.cfg.sheet || this.cfg.sheet.autoSync === false) return null;
+    try {
+      const sheetSync = require('../ops/sheetSync');
+      return await withTimeout(
+        sheetSync.syncReviewRows({
+          cfg: this.cfg, bridge: this.bridge, log: this.log,
+          rows: (rows || []).map(r => ({ encid: r.encid, bucket: r.bucket, checkedAt: r.checkedAt })),
+        }),
+        15000,
+        CODES.TIMEOUT,
+      );
+    } catch (e) {
+      this.log.warn('observer_sheet_sync_failed', { err: String(e && e.message || e).slice(0, 160) });
+      return null;
+    }
+  }
+
   // Closed loop: cohort result -> review_history -> account health. One review
   // is one signal even when its +1d and +3d cohorts both come back bad: the
   // window uses distinct targets, not cohort rows.
@@ -815,6 +848,30 @@ class Observer {
       this.bridge.upsertAccount({ email: h.account, state: 'quarantined', quarantinedAt: now() });
       this.log.warn('account_quarantined', { account: h.account, distinctNr, buckets: BAD_BUCKETS.has(String(bucket)) ? [bucket] : [] });
     }
+    // Owner-facing alert only on the transition into a bad bucket. The same
+    // review is re-checked at +1/+3/+7/+30 days; without the prevBucket guard
+    // the bot would repeat the same bad news on every cohort.
+    const meta = this._reviewMeta(row);
+    const target = this.bridge.getTarget(h.target) || {};
+    const info = {
+      alias: h.target,
+      name: target.name || '',
+      account: h.account,
+      encid: row.review_encid,
+      rating: meta.rating,
+      text: meta.text,
+      bucket,
+      prevBucket: prevBucket || null,
+      at: new Date(now()).toISOString(),
+    };
+    const notify = bucket === 'notRecommended' && prevBucket !== 'notRecommended'
+      ? reviewNr
+      : (bucket === 'removed' && prevBucket !== 'removed' ? reviewRemoved : null);
+    if (!notify) return null;
+    return withTimeout(notify(this.cfg, info), 5000, CODES.TIMEOUT).catch(e => {
+      this.log.warn('review_bucket_notify_failed', { encid: row.review_encid, bucket, err: String(e && e.message || e).slice(0, 160) });
+      return null;
+    });
   }
 
   // Cohort verification. Bounded concurrency across observer exits; each worker
@@ -824,49 +881,77 @@ class Observer {
     this.init();
     const due = this.bridge.dueObserverChecks(limit);
     const out = { checked: 0, buckets: {}, errors: 0, deferred: 0, feedErrors: 0 };
-    const limitWorkers = Math.min(this._exitCount(), 4);
-    await this._workerPool(due, limitWorkers, async (row, index, slot) => {
+    if (!due.length) return out;
+
+    // One verify call per business, not per review/cohort. A business with 10
+    // reviews due at the same time is one filtered GQL query + one feed walk
+    // for 10 encids, instead of 10 independent walks. The same encid can have
+    // several due cohorts (+1/+3/+7/+30); it is verified once and the result is
+    // written to every due row.
+    const groups = new Map();
+    for (const row of due) {
+      const alias = String(row.business_alias || '');
+      if (!groups.has(alias)) groups.set(alias, []);
+      groups.get(alias).push(row);
+    }
+    const entries = [...groups.entries()];
+    const limitWorkers = Math.min(this._exitCount(), 4, entries.length);
+    const allChecked = [];
+    await this._workerPool(entries, limitWorkers, async ([alias, rows], index, slot) => {
       await new Promise(r => setTimeout(r, 100 + Math.floor(Math.random() * 200)));
-      let bucket = null;
-      let raw = null;
-      let retryable = false;
+      const encids = [...new Set(rows.map(r => String(r.review_encid)))];
+      let list = [];
+      let verifyError = null;
       try {
-        const list = await this.verifyEncids(row.business_alias, [row.review_encid], { exitIndex: slot });
-        const hit = (Array.isArray(list) ? list : []).find(x => x && x.encid === row.review_encid);
-        if (hit) {
-          raw = hit.state;
-          if (hit.state === 'unknown') {
-            retryable = true;
-          } else {
-            bucket = hit.state === 'recommended' ? 'recommended'
-              : hit.state === 'filtered' ? 'notRecommended'
-                : hit.state === 'removed' ? 'removed'
-                  : hit.state === 'paged_out' ? 'paged_out'
-                    : 'not_found';
-          }
-        } else {
-          retryable = true;
-        }
+        list = await this.verifyEncids(alias, encids, { exitIndex: slot });
       } catch (e) {
-        out.errors++;
-        retryable = true;
-        raw = String(e.message || e).slice(0, 160);
+        verifyError = String(e && e.message || e).slice(0, 160);
+        out.errors += rows.length;
       }
-      if (retryable) {
-        // Do not set checked_at: the next observe --verify must retry this
-        // cohort. A feed/network failure is not evidence the review is gone.
-        out.deferred++;
-        out.feedErrors++;
-        this.log.warn('observer_cohort_deferred', {
-          row: row.id, alias: row.business_alias, cohort: row.cohort_day, reason: raw || 'unknown', slot,
-        });
-        return;
+      const stateOf = new Map();
+      for (const item of (Array.isArray(list) ? list : [])) {
+        if (item && item.encid) stateOf.set(String(item.encid), item.state);
       }
-      this.bridge.completeObserverCheck(row.id, { bucket, rawStatus: raw });
-      try { this._applyFeedback(row, bucket); } catch (e) { /* feedback must never fail a cohort */ }
-      out.checked++;
-      out.buckets[bucket] = (out.buckets[bucket] || 0) + 1;
+      const checkedRows = [];
+      for (const row of rows) {
+        const raw = stateOf.get(String(row.review_encid));
+        if (!raw || raw === 'unknown') {
+          // Do not set checked_at: the next pass must retry this cohort. A
+          // feed/network failure is not evidence the review is gone.
+          out.deferred++;
+          out.feedErrors++;
+          this.log.warn('observer_cohort_deferred', {
+            row: row.id, alias, cohort: row.cohort_day, reason: raw || verifyError || 'unknown', slot,
+          });
+          continue;
+        }
+        const bucket = raw === 'recommended' ? 'recommended'
+          : raw === 'filtered' ? 'notRecommended'
+            : raw === 'removed' ? 'removed'
+              : raw === 'paged_out' ? 'paged_out'
+                : 'not_found';
+        this.bridge.completeObserverCheck(row.id, { bucket, rawStatus: raw });
+        checkedRows.push({ encid: row.review_encid, bucket, checkedAt: now(), row });
+        out.checked++;
+        out.buckets[bucket] = (out.buckets[bucket] || 0) + 1;
+      }
+
+      // review_history/account feedback and owner alerts once per review, not
+      // once per cohort row.
+      const seen = new Set();
+      for (const item of checkedRows) {
+        const key = String(item.encid);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        try {
+          const feedback = this._applyFeedback(item.row, item.bucket);
+          if (feedback) await feedback;
+        } catch (e) { /* feedback/notification must never fail a cohort */ }
+      }
+      allChecked.push(...checkedRows);
     });
+    // One sheet call for the whole pass, not one per business/worker.
+    if (allChecked.length) await this._syncReviewRows(allChecked);
     return out;
   }
 

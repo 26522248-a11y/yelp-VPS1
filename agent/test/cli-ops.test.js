@@ -609,6 +609,32 @@ test('control plane exposes only GET /health', async () => {
 });
 
 
+test('control POST /shutdown is token-gated and invokes the daemon stop callback', async () => {
+  const { startControl } = require('../src/ops/control');
+  const dir = tmpDir('control-shutdown');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  let control = null;
+  let stopped = 0;
+  try {
+    control = await startControl({
+      cfg: { daemon: { port: 0 } }, engine: { paused: false }, bridge,
+      log: { info() {}, warn() {}, error() {}, debug() {} }, token: 'tok', port: 0,
+      shutdown: () => { stopped++; },
+    });
+    const base = 'http://127.0.0.1:' + control.port;
+    assert.equal((await fetch(base + '/shutdown', { method: 'POST' })).status, 401);
+    const res = await fetch(base + '/shutdown', { method: 'POST', headers: { 'x-control-token': 'tok' } });
+    assert.equal(res.status, 202);
+    assert.equal((await res.json()).stopping, true);
+    await sleep(20);
+    assert.equal(stopped, 1);
+    assert.equal((await fetch(base + '/shutdown', { headers: { 'x-control-token': 'tok' } })).status, 405);
+  } finally {
+    if (control) await control.close();
+    bridge.close();
+  }
+});
+
 test('a stale runner.pid is removed, a live one is kept', () => {
   const { cleanStalePidFile, pidAlive } = require('../src/ops/daemon');
   const dir = tmpDir('pid-clean');

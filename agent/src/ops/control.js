@@ -23,12 +23,22 @@ function startControl(opts) {
 
   const server = http.createServer((req, res) => {
     try {
-      if (req.method !== 'GET') return send(res, 405, { ok: false, error: 'method_not_allowed' });
       if (token) {
         const provided = String(req.headers['x-control-token'] || req.headers['x-agent-token'] || '');
         if (provided !== token) return send(res, 401, { ok: false, error: 'unauthorized' });
       }
       const u = new URL(req.url || '/', 'http://127.0.0.1');
+      // `validate` stops the daemon temporarily, then starts it again. The
+      // endpoint is loopback-only and token-gated; the response is sent before
+      // the shutdown begins so the caller never sees a dropped socket.
+      if (u.pathname === '/shutdown') {
+        if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'method_not_allowed' });
+        if (typeof opts.shutdown !== 'function') return send(res, 404, { ok: false, error: 'not_found' });
+        send(res, 202, { ok: true, stopping: true, pid: process.pid });
+        setImmediate(() => { try { Promise.resolve(opts.shutdown()).catch(() => {}); } catch (e) { /* ignore */ } });
+        return;
+      }
+      if (req.method !== 'GET') return send(res, 405, { ok: false, error: 'method_not_allowed' });
       if (u.pathname === '/health') {
         return send(res, 200, {
           ok: true,

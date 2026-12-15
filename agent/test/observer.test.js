@@ -237,7 +237,7 @@ test('observer runDueChecks runs bounded workers and keeps unknown retryable', a
       active--;
       return [{ encid: 'E', state: 'unknown' }];
     };
-    for (let i = 0; i < 6; i++) bridge.scheduleObserverChecks(`it-${i}`, 'biz-x', `E${i}`, [1], 'test');
+    for (let i = 0; i < 6; i++) bridge.scheduleObserverChecks(`it-${i}`, `biz-${i}`, `E${i}`, [1], 'test');
     bridge.db.prepare('UPDATE observer_checks SET due_at=0').run();
     const out = await o.runDueChecks(10);
     assert.equal(out.checked, 0);
@@ -247,6 +247,41 @@ test('observer runDueChecks runs bounded workers and keeps unknown retryable', a
   } finally { bridge.close(); }
 });
 
+
+test('observer runDueChecks verifies one alias once for all due reviews/cohorts', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer-batch');
+  const posting = path.join(dir, 'posting.txt');
+  const observing = path.join(dir, 'observer.txt');
+  fs.writeFileSync(posting, '127.0.0.1:9000\n');
+  fs.writeFileSync(observing, '127.0.0.1:9100\n');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const adapter = { resolve: async () => ({ biz: 'BIZ-X' }), verify: async () => [], close() {} };
+  const proxies = { all: () => [{ host: '127.0.0.1', port: 9100 }], pick: () => ({ host: '127.0.0.1', port: 9100, kind: 'http', key: 'k' }) };
+  const cfg = { proxiesFile: posting, observer: { proxyPoolPath: observing }, recon: { proxyTtlSec: 60 }, timeouts: { resolveMs: 1000 } };
+  const calls = [];
+  try {
+    const o = new Observer({ cfg, bridge, adapter, proxies });
+    o.verifyEncids = async (alias, encids) => {
+      calls.push({ alias, encids: encids.slice() });
+      return encids.map(encid => ({ encid, state: 'recommended' }));
+    };
+    // Four reviews (E1..E4), two of them with two due cohorts.
+    bridge.scheduleObserverChecks('it-1', 'biz-x', 'E1', [1, 3], 'test');
+    bridge.scheduleObserverChecks('it-2', 'biz-x', 'E2', [1], 'test');
+    bridge.scheduleObserverChecks('it-3', 'biz-x', 'E3', [1], 'test');
+    bridge.scheduleObserverChecks('it-4', 'biz-x', 'E4', [1], 'test');
+    bridge.db.prepare('UPDATE observer_checks SET due_at=0').run();
+    const out = await o.runDueChecks(20);
+    assert.equal(calls.length, 1, 'one verify call for the whole alias');
+    assert.equal(calls[0].alias, 'biz-x');
+    assert.deepEqual([...calls[0].encids].sort(), ['E1', 'E2', 'E3', 'E4']);
+    assert.equal(out.checked, 5, 'every due cohort is closed from the same result');
+    assert.equal(out.deferred, 0);
+    assert.equal(out.buckets.recommended, 5);
+    assert.equal(bridge.db.prepare('SELECT COUNT(*) n FROM observer_checks WHERE checked_at IS NULL').get().n, 0);
+  } finally { bridge.close(); }
+});
 
 test('observer verify classifies recommended/filtered/removed/not_found and unknown on feed failure', async () => {
   const { Observer } = require('../src/engines/observer');

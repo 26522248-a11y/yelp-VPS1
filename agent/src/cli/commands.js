@@ -4,9 +4,10 @@
 
 const fs = require('fs');
 const path = require('path');
+const { spawn } = require('child_process');
 const { AppError, CODES, EXIT, decideExit, hintFor } = require('../core/errors');
-const { now, clampInt, formatBytes, truncate, atomicWrite, parseJson } = require('../core/util');
-const { readLock, isStale } = require('../core/lock');
+const { now, clampInt, formatBytes, truncate, atomicWrite, parseJson, sleep } = require('../core/util');
+const { RunLock, readLock, isStale } = require('../core/lock');
 const { ProxyPool, requireProxies } = require('../state/proxies');
 const { killOrphanChromes, pruneProfiles } = require('../ops/chrome');
 const { Seeder, inlineTarget, parseTargetsFile } = require('../state/seed');
@@ -91,6 +92,57 @@ async function controlRequest(cfg, path, method = 'GET') {
   } catch (e) {
     return null;
   }
+}
+
+const REPO_ROOT = path.resolve(__dirname, '..', '..', '..');
+
+// `validate` owns the database/profiles for its whole run. If the daemon is
+// alive it must be stopped first, then brought back in the caller's finally.
+async function stopDaemonForValidate(cfg) {
+  const health = await controlRequest(cfg, '/health');
+  if (!health || !health.ok) return { wasUp: false, stopped: false };
+  const ack = await controlRequest(cfg, '/shutdown', 'POST');
+  if (!ack || !ack.ok) {
+    throw new AppError(CODES.LOCKED, 'daemon is running and did not accept /shutdown', {
+      hint: 'Stop the daemon/service manually, then rerun validate.',
+    });
+  }
+  // The daemon may finish an in-flight job first (shutdownGraceSec = 90s).
+  const deadline = Date.now() + 120000;
+  while (Date.now() < deadline) {
+    const h = await controlRequest(cfg, '/health');
+    if (!h || !h.ok) return { wasUp: true, stopped: true, pid: health.pid };
+    await sleep(250);
+  }
+  throw new AppError(CODES.LOCKED, 'daemon did not stop within 120s', {
+    hint: 'A service manager may be restarting it; disable auto-restart or stop the service, then rerun validate.',
+  });
+}
+
+async function restartDaemonForValidate(cfg) {
+  try {
+    const env = /** @type {NodeJS.ProcessEnv} */ ({ ...process.env, AGENT_DATA: cfg.dataDir });
+    if (cfg.configPath) env.AGENT_CONFIG = cfg.configPath;
+    if (cfg.proxiesFile) env.AGENT_PROXIES = cfg.proxiesFile;
+    if (cfg.offline) env.AGENT_OFFLINE = '1';
+    const child = spawn(process.execPath, [path.join(REPO_ROOT, 'agent', 'bin', 'daemon.js')], {
+      cwd: REPO_ROOT,
+      env,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+  } catch (e) {
+    return { ok: false, error: `spawn failed: ${String(e && e.message || e).slice(0, 160)}` };
+  }
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    const h = await controlRequest(cfg, '/health');
+    if (h && h.ok) return { ok: true, pid: h.pid };
+    await sleep(250);
+  }
+  return { ok: false, error: 'daemon did not come back within 30s' };
 }
 
 function statusData(ctx) {
@@ -945,12 +997,6 @@ async function cmdValidate(ctx) {
     };
   }
 
-  const daemon = await controlRequest(ctx.cfg, '/health');
-  if (daemon && daemon.ok) {
-    throw new AppError(CODES.LOCKED, 'daemon is running; stop it before validate', {
-      hint: 'Stop the daemon/service first; status/health remain available.',
-    });
-  }
   const paused = readPause(ctx.cfg);
   if (paused.active) {
     return {
@@ -961,6 +1007,43 @@ async function cmdValidate(ctx) {
     };
   }
 
+  // Validation owns Chrome/profiles for the whole run, so a live daemon is
+  // stopped first and restarted after the run (including on errors).
+  let daemonWasUp = false;
+  let daemonRestart = null;
+  let validateLock = null;
+  const daemonHealth = await controlRequest(ctx.cfg, '/health');
+  if (daemonHealth && daemonHealth.ok) {
+    daemonWasUp = true;
+    try {
+      await stopDaemonForValidate(ctx.cfg);
+    } catch (e) {
+      const down = await controlRequest(ctx.cfg, '/health');
+      if (!down || !down.ok) await restartDaemonForValidate(ctx.cfg);
+      throw e;
+    }
+  }
+  // The context skipped its lock for validate (it would collide with the
+  // daemon). Take the single-writer lock only after the daemon is down, and
+  // release it before restarting the daemon or the daemon cannot acquire it.
+  try {
+    validateLock = new RunLock(ctx.cfg.lockFile, {
+      cmd: 'validate', owner: `pid:${process.pid}`,
+      ttlMs: Math.max(120000, Number(ctx.cfg.timeouts.maxCommandMs || 7200000) + 120000),
+    }).acquire();
+    // A hard timeout/signal must not leave the daemon blocked by a validate
+    // lock. Cleanup runs before forceExit; normal completion releases it early
+    // and the second release below is a harmless no-op.
+    if (ctx.cleanup && typeof ctx.cleanup.add === 'function') {
+      const held = validateLock;
+      ctx.cleanup.add('validate-lock', () => { try { held.release(); } catch (e) { /* already released */ } });
+    }
+  } catch (e) {
+    if (daemonWasUp) await restartDaemonForValidate(ctx.cfg);
+    throw e;
+  }
+
+  try {
   let imported = 0;
   if (fileRows.length) {
     const wanted = new Set(emails);
@@ -1069,24 +1152,39 @@ async function cmdValidate(ctx) {
     try { await drainSheet(true); } catch (e) { /* sheet errors are non-fatal */ }
     try { engine.close(); } catch (e) { /* ignore */ }
   }
+  if (validateLock) { try { validateLock.release(); } catch (e) { /* ignore */ } validateLock = null; }
+  if (daemonWasUp) daemonRestart = await restartDaemonForValidate(ctx.cfg);
+  const restartFailed = !!(daemonWasUp && daemonRestart && daemonRestart.ok === false);
   const rows = results.filter(Boolean).map(res => {
     res.email = mask(res.email);
     res.homeAddress = reveal ? (res.homeAddress || null) : (res.homeAddress ? '[hidden]' : null);
     return res;
   });
   return {
-    ok: true, code: CODES.OK, exit: EXIT.OK,
+    ok: !restartFailed,
+    code: restartFailed ? CODES.LOCKED : CODES.OK,
+    exit: restartFailed ? EXIT.TRANSIENT : EXIT.OK,
     summary: {
       mode: 'validate', total: rows.length, ...counts, imported, skippedAlreadyValidated,
       resyncedSheet, sheetSyncFailed: sheetState.failedAccounts,
       concurrency, sheetSync: sheetState,
+      daemonStopped: daemonWasUp ? 'yes' : 'no',
+      daemonRestarted: daemonWasUp ? (daemonRestart && daemonRestart.ok ? 'yes' : 'no') : 'no',
+      ...(daemonRestart && daemonRestart.ok === false ? { daemonRestartError: daemonRestart.error } : {}),
     },
     data: {
       rows, counts, imported, limit, concurrency, skippedAlreadyValidated,
       resyncedSheet, sheetSyncFailed: sheetState.failedAccounts, sheetSync: sheetState,
+      daemonStopped: daemonWasUp,
+      daemonRestart,
     },
     next: ['node agent/bin/cli.js profiles --json', 'node agent/bin/cli.js status --json'],
   };
+  } catch (e) {
+    if (validateLock) { try { validateLock.release(); } catch (x) { /* ignore */ } validateLock = null; }
+    if (daemonWasUp) await restartDaemonForValidate(ctx.cfg);
+    throw e;
+  }
 }
 
 async function cmdRun(ctx) {
@@ -1843,7 +1941,9 @@ const REGISTRY = {
     lock: true,
     lockWhen: p => (p.flags.action || 'status') !== 'status' && !p.flags.dryRun,
   },
-  validate: { run: cmdValidate, lock: true, lockUnlessDryRun: true },
+  // validate stops the daemon (which owns the lock), then takes its own lock;
+  // the context must not acquire it before cmdValidate runs.
+  validate: { run: cmdValidate, lock: false },
   run: { run: cmdRun, lock: false },
   profiles: { run: cmdProfiles, lock: false },
   post: { run: cmdPost, lock: false },

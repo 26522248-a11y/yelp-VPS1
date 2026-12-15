@@ -66,7 +66,7 @@ agent/
       control.js           HTTP control plane 127.0.0.1:4789 + token
       daemon.js            lifecycle, telemetry, maintenance, disk guard
       maintenance.js       log gzip/cap, backup prune
-      sheetSync.js         đẩy profile snapshot lên Google Sheets (JWT RS256)
+      sheetSync.js         profile snapshot + tab `Bài đăng` (JWT RS256)
       preview.js           xem trước dữ liệu sẽ ghi
       notify.js            webhook/Telegram alert (dedupe)
       util.js              spawn/capture/kill tree/JSONL
@@ -89,6 +89,7 @@ node agent/bin/cli.js batch --accounts inbox.txt --targets maps.txt --limit 3 --
 node agent/bin/cli.js gen --alias <A> --count 3 --out targets.txt --json
 
 # validation only: login/reuse + enrich profile + auto geo/pin (không đăng bài)
+# daemon đang chạy -> validate tự stop daemon, chạy xong tự bật lại
 node agent/bin/cli.js validate --email <e> --json
 node agent/bin/cli.js validate --accounts inbox.txt --dry-run --json
 node agent/bin/cli.js validate --accounts inbox.txt --concurrency 2 --validate-proxies vp.txt --json
@@ -168,6 +169,13 @@ node agent/bin/cli.js resume --json
   block/r429/tokfail/timeout báo `proxies.report(false)` đúng pool đã cấp proxy.
 - Sheet sync của validate gom lô 25 nick, cache OAuth token (1 lần), 1 `values:batchUpdate`
   + 1 `values:append`; ghi nguyên văn B=pass, K=cookie string, L=home address gốc.
+- Tab `Bài đăng` tự tạo: 1 dòng/review (key=encid), cột
+  `alias/account/rating/encid/trạng thái/posted_at/bucket/checked_at/link`; update tại chỗ
+  sau job và sau mỗi observer check. Cột J (`Đã review map`) auto-update.
+- Telegram: `review_done`, `review_already`, `review_nr`, `review_removed`; có link Yelp +
+  text review; `alerting.reviewOnly: true` chỉ cho event review đi qua bot.
+- Observer `runDueChecks` gom due row theo `business_alias`, verify một lần/quán bằng
+  `verifyEncids(alias, encids)` (không phải một lần/review).
 - `syncAccountsBatch` retry tối đa 3 lần cho 429/5xx/timeout; sau khi ghi thành công đánh dấu
   `profile_json.sheetSyncedAt`; `validate --accounts` với `--skip-validated` sẽ tự đồng bộ bù
   các nick `valid` thiếu dấu này mà không mở Chrome (`resyncedSheet`), lỗi còn lại báo

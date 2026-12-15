@@ -49,7 +49,8 @@
   `--dry-run` trước đó.
 - FR-1.5 Các lệnh read-only (`status`, `inspect`, `health`, `snapshot`) KHÔNG cần lock;
   `seed`/`gen`/`identity`/`observe`/`profiles` không giữ WorkerLock của daemon;
-  `run`/`post`/`batch`/`daemon`/`clean --vacuum` có giữ.
+  `run`/`post`/`batch`/`daemon`/`clean --vacuum` có giữ. `validate` không lấy lock qua
+  context: nó stop daemon trước, rồi tự lấy lock riêng trong lúc chạy.
 - FR-1.6 `--offline` dùng adapter giả lập, không mở mạng/Chrome.
 - FR-1.7 Sai kiểu/khoá lạ trong `config.yaml` PHẢI bị từ chối ngay khi boot (strict schema).
   Thứ tự ưu tiên cấu hình: `DEFAULTS (config.js) < config.yaml < env < CLI flags`.
@@ -197,10 +198,14 @@
 - FR-9.3 `enrichMany`: cache-hit = 0 request; miss thì batch resolve + batch feed cho mỗi
   chunk 5–8 alias (`observer.batchSize`, mặc định 6), keep-alive theo exit, tối đa
   `min(số exit, 5)` worker; 429/lỗi cục bộ hạ chunk về 1 trên exit khác.
-- FR-9.4 `runDueChecks`: tối đa `min(số exit, 4)` worker; bucket `unknown` không ghi
-  `checked_at` và báo cáo PHẢI kèm `coveragePct` thay vì im lặng coi là còn sống.
-  `notRecommendedReviews` phân trang tối đa 4 trang; hết trang mà còn `hasNextPage`
-  → `paged_out`, không bao giờ kết luận sai `not_found`.
+- FR-9.4 `runDueChecks`: group due row theo `business_alias`, gom unique `encid`, gọi
+  `verifyEncids(alias, encids)` **một lần/quán** (không phải một lần/review/cohort);
+  tối đa `min(số exit, 4)` worker; bucket `unknown` không ghi `checked_at` và báo cáo
+  PHẢI kèm `coveragePct` thay vì im lặng coi là còn sống. `notRecommendedReviews` phân
+  trang tối đa 4 trang; hết trang mà còn `hasNextPage` → `paged_out`, không bao giờ
+  kết luận sai `not_found`.
+- FR-9.6 Chuyển bucket lần đầu sang `notRecommended` / `removed` -> gửi Telegram
+  `review_nr` / `review_removed`; cùng một review không lặp lại ở các cohort sau.
 - FR-9.5 Key Fusion tuỳ chọn: env `YELP_FUSION_API_KEY` thắng, else
   `agent/data/fusion.json`; không có key thì dùng public GQL.
 
@@ -209,17 +214,26 @@
 - FR-10.1 Sau mỗi lần enrich/lấy profile, engine tự đẩy snapshot lên Sheet một lần
   **sau khi Chrome đóng** (`sheet.autoSync`, mặc định true); lỗi chỉ warn và thử lại ở
   job sau. Không cần gọi tay; `profiles --sync-sheet` chỉ để backfill.
-- FR-10.2 Cột ghi: C=name, D=class, E=reviews, F=photos, G=friends, H=state,
+- FR-10.2 Cột ghi tab `Tài khoản`: B=password, C=name, D=class, E=reviews, F=photos,
+  G=friends, H=state, I để trống, J=review_count auto-update, K=cookie string,
   L=home address (header tự thêm, tự nới grid 11 → 12 cột trước khi ghi).
-  Row khớp theo email cột A (case-insensitive); chỉ `--append` mới thêm row mới.
+  Row khớp theo email cột A (case-insensitive); nick `state=valid` chưa có dòng được
+  tự append; email đã có thì update tại chỗ, không tạo dòng trùng.
 - FR-10.3 Số `0` là dữ liệu thật: chỉ bỏ qua `null`/`undefined`/`''`; row chưa bao giờ
   sync hợp lệ thì không ghi đè counter đang có trên Sheet.
 - FR-10.4 Auth bằng JWT RS256 từ service-account key: chữ ký PHẢI giữ Buffer thô trước
   `b64url()` (base64 string hoá trước sẽ bị re-encode thành UTF-8 → "Invalid JWT Signature").
 - FR-10.5 Lỗi auth là `CONFIG_ERROR` kèm `hint`: key thu hồi/không khớp `client_email`
   (`invalid_grant`/`invalid jwt`), hoặc 403 = spreadsheet chưa share cho service account.
-- FR-10.6 Cookies KHÔNG bao giờ gửi lên Sheet. `sheet.clearSessionAfterSync` (mặc định
-  false) bật mới xoá `accounts.session_json` sau khi sync thành công; `profile_dir` luôn giữ.
+- FR-10.6 Cookie string được ghi vào cột K (theo yêu cầu vận hành); password ghi cột B.
+  `sheet.clearSessionAfterSync` (mặc định false) bật mới xoá `accounts.session_json`
+  sau khi sync thành công; `profile_dir` luôn giữ.
+- FR-10.7 Tab `Bài đăng` tự tạo: 1 dòng/review (key = encid), cột
+  `alias, account, rating, encid, trạng thái, posted_at, bucket, checked_at, link`;
+  update tại chỗ sau job và sau mỗi observer check.
+- FR-10.8 Telegram review events: `review_done`, `review_already`, `review_nr`,
+  `review_removed`; có link Yelp + text review; `alerting.reviewOnly: true` chặn alert
+  hạ tầng.
 
 ### FR-11. Proxy pool và SocksNode
 
@@ -253,10 +267,13 @@
 - FR-13.1 `agent/bin/daemon.js` chạy 1 vòng tuần tự trên cùng engine như CLI,
   concurrency đăng bài = 1; observer có timer riêng và bị mutex với trạng thái paused/stopping.
 - FR-13.2 Control plane HTTP `127.0.0.1:4789` (`daemon.host`/`daemon.port`) + token:
-  `GET /health` only. Disk guard: free < `daemon.minFreeGb` (2.0) → pause +
+  `GET /health` và `POST /shutdown` (graceful stop). Disk guard: free < `daemon.minFreeGb` (2.0) → pause +
   `PAUSED_NEEDS_HUMAN` (`ENOSPC_GUARD`).
 - FR-13.3 `pause`/`resume` dùng kv `PAUSED`; `pause --reason "loop breaker"` khi tự sửa
   lỗi chạm trần (tối đa 2 lần/giờ cho cùng một mã lỗi).
+- FR-13.4 `validate` khi daemon sống: POST `/shutdown`, chờ tối đa 120s, giữ lock riêng,
+  chạy xong (kể cả lỗi) tự spawn lại daemon và chờ `/health`; restart fail -> exit 2 +
+  `daemonRestartError`.
 
 ### FR-14. Log, backup, clean và phục hồi
 

@@ -161,12 +161,14 @@ agent:
 
   sheet:
     tab: Tài khoản
+    reviewTab: Bài đăng             # one row per review: status/bucket/posted_at/link
     autoSync: true                  # sync profile snapshot after the job, once Chrome is closed
     clearSessionAfterSync: false    # keep cookies after a sheet write (opt-in to clear)
     configFile: agent/data/sheet.json   # gitignored: spreadsheetId + credentialsFile (or env)
 
   alerting:
     enabled: true                   # token/chat via env or agent/data/notify.json (gitignored)
+    reviewOnly: true                # bot only carries review_done/review_nr (no infra alerts)
     webhookEnv: AGENT_WEBHOOK_URL
     telegramTokenEnv: AGENT_TELEGRAM_BOT_TOKEN
     telegramChatEnv: AGENT_TELEGRAM_CHAT_ID

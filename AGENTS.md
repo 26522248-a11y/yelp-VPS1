@@ -103,7 +103,7 @@ gọi LLM (đánh dấu `gen: deferred` để giữ bất biến 0 mạng).
 | `seed --alias A --text B` | job lẻ | không cần targets file |
 | `post --alias A --rating 5 --text B [--accounts f] [--dry-run]` | seed + chạy 1 bài | 1 chạm; `--text auto` = LLM viết |
 | `gen --alias A --count N [--out F] [--hint "..."]` | sinh N review theo 4 persona | không Chrome/DB; cần `LLM_API_KEY`; `--out` ghi `alias\|1\|rating\|text` |
-| `validate [--email e \| --accounts f] [--limit N≤1000] [--concurrency 1..10] [--validate-proxies f] [--dry-run] [--no-sheet] [--force-cold] [--sync-geo] [--recheck] [--no-promote] [--full-assets]` | chỉ credential validation: login/reuse + enrich profile + auto geo/pin (50 bang + DC) | 1 dòng = 1 browser = 1 proxy A; mặc định `--accounts` 500 dòng, concurrency 1 (single); `--skip-validated` mặc định bật, `--recheck` để chạy lại; nick mới promote `tmp/validate-<sha1>` (strip cache) → `profiles/<sha1>`, `--no-promote` xoá tmp; `City, ST` ngoài metro lưu tz bang, không fallback NY; sheet batch 25 + cache OAuth; mask email/address mặc định (`--reveal`); tôn trọng pause/lock/infra gate |
+| `validate [--email e \| --accounts f] [--limit N≤1000] [--concurrency 1..10] [--validate-proxies f] [--dry-run] [--no-sheet] [--force-cold] [--sync-geo] [--recheck] [--no-promote] [--full-assets]` | chỉ credential validation: login/reuse + enrich profile + auto geo/pin (50 bang + DC) | 1 dòng = 1 browser = 1 proxy A; mặc định `--accounts` 500 dòng, concurrency 1 (single); `--skip-validated` mặc định bật, `--recheck` để chạy lại; nick mới promote `tmp/validate-<sha1>` (strip cache) → `profiles/<sha1>`, `--no-promote` xoá tmp; `City, ST` ngoài metro lưu tz bang, không fallback NY; sheet batch 25 + cache OAuth; mask email/address mặc định (`--reveal`); tôn trọng pause/lock/infra gate; daemon đang sống → tự POST `/shutdown`, chạy xong tự spawn lại (kể cả lỗi) |
 | `batch --accounts f --targets f [--limit N] [--text auto] [--dry-run]` | seed + chạy batch | 1 chạm |
 | `run --limit N [--dry-run]` | chạy item `PENDING` | engine duy nhất |
 | `inspect --id <id>` / `--snapshot` | soi item / drift | có event JSONL |
@@ -114,7 +114,7 @@ gọi LLM (đánh dấu `gen: deferred` để giữ bất biến 0 mạng).
 | `pause --reason "..."` / `resume` | dừng/tiếp | kv `PAUSED` |
 | `identity --action pin/import` | ghim geo/proxy trên bảng accounts | `--auto-pin`, `--repin` |
 | `import-done --from-stage <dir>` | import lịch sử v4 | ghi `DONE` |
-| `profiles [--sync-sheet]` | snapshot profile + home address; `--sync-sheet` đẩy lên sheet (không cookie) | `--append` chỉ dùng khi chạy tay; **engine tự đẩy sau mỗi lần enrich** |
+| `profiles [--sync-sheet]` | snapshot profile + home address; `--sync-sheet` đẩy lên sheet (B=pass, K=cookie, L=address) | `--append` cho dòng mới; **engine tự append nick `state=valid` còn thiếu + đẩy sau mỗi lần enrich** |
 | `daemon.js` | worker 24/7 | 1 SQLite, 1 vòng tuần tự |
 | `health --json` | health daemon | fallback SQLite |
 | `npm test` | test offline | phải xanh trước commit |
@@ -227,6 +227,14 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
   prompt 4★ buộc một nitpick.
 - `policy.activeHours` (8.5-22 theo tz account) + `--ignore-active-hours`; magic-link vẫn
   tối đa 10 lần xoay exit cùng geo. Backup mặc định `<db>.backup-<ts>.db`.
+- Observer cohort: `runDueChecks` group due rows theo `business_alias`, gom unique `encid`,
+  gọi `verifyEncids(alias, encids)` **một lần/quán** (không phải một lần/review); kết quả
+  ghi cho mọi cohort row, feedback/notify một lần/encid. Worker tối đa `min(exit,4)`.
+- Sheet: tab `Tài khoản` giữ A-L; tab `Bài đăng` tự tạo, 1 dòng/encid (alias/account/
+  rating/encid/trạng thái/posted_at/bucket/checked_at/link), update tại chỗ mỗi cohort.
+  J (`Đã review map`) auto-update; I để người vận hành.
+- Telegram: `review_done`, `review_already`, `review_nr`, `review_removed`; có link Yelp +
+  text review; `alerting.reviewOnly: true` chặn alert hạ tầng.
 
 ## 9. Model routing
 

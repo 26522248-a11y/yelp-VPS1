@@ -69,9 +69,14 @@ async function post(url, body, headers = {}, timeoutMs = 10000) {
 
 async function send(cfg, event, payload = {}) {
   if (!cfg || !cfg.alerting || !cfg.alerting.enabled) return { skipped: 'disabled' };
+  // Optional hard filter for an owner who wants the bot to carry review events
+  // only. Infra/safety alerts stay available by leaving this false.
+  if (cfg.alerting.reviewOnly && !/^review_/.test(String(event))) return { skipped: 'review_only' };
   const key = `${event}:${payload.key || payload.code || payload.reason || ''}`;
   if (deduped(cfg, key)) return { skipped: 'dedupe' };
-  const text = `[agent] ${event}${payload.code ? ` code=${payload.code}` : ''}: ${truncate(JSON.stringify(payload), 1200)}`;
+  const text = payload.text
+    ? truncate(String(payload.text), 3000)
+    : `[agent] ${event}${payload.code ? ` code=${payload.code}` : ''}: ${truncate(JSON.stringify(payload), 1200)}`;
   const file = readCreds(cfg);
   const out = { webhook: false, telegram: false };
   const webhook = readEnv(cfg.alerting.webhookEnv) || file.webhook || '';
@@ -98,4 +103,92 @@ async function send(cfg, event, payload = {}) {
   return out;
 }
 
-module.exports = { send };
+const { reviewLink } = require('../core/reviewLink');
+
+function fmtWhen(at) {
+  const d = at ? new Date(at) : new Date();
+  if (Number.isNaN(d.getTime())) return String(at || '');
+  return `${d.toISOString().replace('T', ' ').slice(0, 16)} UTC`;
+}
+
+function reviewLabel(info) {
+  const name = info && info.name ? String(info.name) : '';
+  const alias = info && info.alias ? String(info.alias) : '';
+  return name ? `${name} (${alias})` : alias;
+}
+
+// Shared body: identity first, then the permalink and the review text. Text is
+// collapsed to one paragraph and capped so a 400-word review cannot push the
+// message past Telegram's practical reading size.
+function reviewBody(info, lines) {
+  const where = reviewLabel(info);
+  if (where) lines.push(`Quán: ${where}`);
+  if (info.account) lines.push(`Account: ${info.account}`);
+  if (info.rating != null && info.rating !== '') lines.push(`Rating: ${info.rating}★`);
+  if (info.encid) lines.push(`Review ID: ${info.encid}`);
+  if (info.at) lines.push(`Lúc: ${fmtWhen(info.at)}`);
+  const link = info.link || reviewLink(info.alias, info.encid);
+  if (link) lines.push(`Link: ${link}`);
+  const text = info.text ? String(info.text).replace(/\s+/g, ' ').trim() : '';
+  if (text) lines.push('', 'Nội dung:', truncate(text, 2000));
+  return lines.join('\n');
+}
+
+function reviewDoneText(info = {}) {
+  return reviewBody(info, ['✅ REVIEW ĐÃ ĐĂNG']);
+}
+
+function reviewAlreadyText(info = {}) {
+  return reviewBody(info, ['ℹ️ REVIEW ĐÃ CÓ (ALREADY)']);
+}
+
+function reviewNrText(info = {}) {
+  const lines = ['⚠️ REVIEW BỊ ĐẨY NR'];
+  if (info.bucket) lines.push(`Bucket: ${info.bucket}`);
+  if (info.prevBucket) lines.push(`Trước đó: ${info.prevBucket}`);
+  return reviewBody(info, lines);
+}
+
+function reviewRemovedText(info = {}) {
+  const lines = ['🗑️ REVIEW BỊ XOÁ'];
+  if (info.bucket) lines.push(`Bucket: ${info.bucket}`);
+  if (info.prevBucket) lines.push(`Trước đó: ${info.prevBucket}`);
+  return reviewBody(info, lines);
+}
+
+function reviewDone(cfg, info = {}) {
+  return send(cfg, 'review_done', {
+    ...info,
+    key: `review_done:${info.encid || info.id || info.alias || info.account || ''}`,
+    text: reviewDoneText(info),
+  });
+}
+
+function reviewAlready(cfg, info = {}) {
+  return send(cfg, 'review_already', {
+    ...info,
+    key: `review_already:${info.encid || info.id || info.alias || info.account || ''}`,
+    text: reviewAlreadyText(info),
+  });
+}
+
+function reviewNr(cfg, info = {}) {
+  return send(cfg, 'review_nr', {
+    ...info,
+    key: `review_nr:${info.encid || info.alias || info.account || ''}`,
+    text: reviewNrText(info),
+  });
+}
+
+function reviewRemoved(cfg, info = {}) {
+  return send(cfg, 'review_removed', {
+    ...info,
+    key: `review_removed:${info.encid || info.alias || info.account || ''}`,
+    text: reviewRemovedText(info),
+  });
+}
+
+module.exports = {
+  send, reviewDone, reviewAlready, reviewNr, reviewRemoved,
+  reviewDoneText, reviewAlreadyText, reviewNrText, reviewRemovedText, reviewLink,
+};

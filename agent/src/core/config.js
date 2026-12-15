@@ -180,6 +180,7 @@ const DEFAULTS = {
   // agent/data/sheet.json (gitignored); this section only holds behaviour.
   sheet: {
     tab: 'Tài khoản',
+    reviewTab: 'Bài đăng',
     autoSync: true,
     // Keep the cookie jar after a sheet sync: clearing it forces a fresh login
     // on the next job (and a fresh login is the most suspicious moment).
@@ -188,6 +189,9 @@ const DEFAULTS = {
   },
   alerting: {
     enabled: false,
+    // When true, only `review_*` events reach the bot. Infrastructure alerts
+    // (daemon_started, disk_low, cli_error) are suppressed.
+    reviewOnly: false,
     webhookEnv: 'AGENT_WEBHOOK_URL',
     telegramTokenEnv: 'AGENT_TELEGRAM_BOT_TOKEN',
     telegramChatEnv: 'AGENT_TELEGRAM_CHAT_ID',
@@ -293,8 +297,8 @@ const SCHEMA = {
   },
   socksnode: { baseUrl: D.str, cooldownSec: D.num },
   daemon: { host: D.str, port: D.num, minFreeGb: D.num },
-  sheet: { tab: D.str, autoSync: D.bool, clearSessionAfterSync: D.bool, configFile: D.strNull },
-  alerting: { enabled: D.bool, webhookEnv: D.str, telegramTokenEnv: D.str, telegramChatEnv: D.str, dedupeSec: D.num },
+  sheet: { tab: D.str, reviewTab: D.str, autoSync: D.bool, clearSessionAfterSync: D.bool, configFile: D.strNull },
+  alerting: { enabled: D.bool, reviewOnly: D.bool, webhookEnv: D.str, telegramTokenEnv: D.str, telegramChatEnv: D.str, dedupeSec: D.num },
 };
 
 const TOP_SECTIONS = new Set(['agent', 'runner', 'telemetry']);

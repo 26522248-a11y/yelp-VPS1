@@ -61,6 +61,7 @@ node agent/bin/cli.js gen --alias <A> --count 3 --out targets.txt --json
 node agent/bin/cli.js batch --accounts inbox.txt --targets targets.txt --limit 3 --json
 
 # validation only: login/reuse profile + enrich account (không tạo item, không đăng bài)
+# daemon đang chạy -> validate tự stop daemon, chạy xong tự bật lại (kể cả khi lỗi)
 # 1 account = 1 browser = 1 proxy A suốt phiên; geo 50 bang + DC (City, ST + tz mặc định bang)
 # tự enrich home_address -> city/metro/tz + auto-pin proxy khớp vùng (metro > state > cluster)
 # profile mới login trong tmp/validate-<sha1> (bỏ checkProfileSession) rồi promote sang profiles/<sha1>
@@ -128,6 +129,39 @@ Mỗi lần login, engine lưu tên/bạn bè/review/ảnh + home address vào `
 đẩy các cột B (mật khẩu), C/D/E/F/G/H, K (cookie string) + `Home address` (nguyên văn, kể cả
 khi không parse được geo) lên Google Sheet. Sync thành công + `sheet.clearSessionAfterSync`
 → xoá `accounts.session_json` (giữ profile_dir).
+
+**Tài khoản valid mới:** `validate` (và lần enrich đầu tiên của job) tự append một dòng mới
+vào tab `Tài khoản` nếu email chưa có, đúng format A-L hiện tại: A=email, B=password,
+C=tên profile, D=class, E=reviews, F=photos, G=friends, H=state, I để trống cho người
+vận hành, J=review_count (Đã review map), K=cookie string, L=home address. Chỉ
+`state=valid` mới được append; email đã có thì update tại chỗ, không tạo dòng trùng.
+J được auto-update mỗi lần account được sync (chỉ tăng khi bài `created`).
+
+**Tab `Bài đăng`:** tự tạo lần đầu, một dòng/review (key = `encid`), update tại chỗ mỗi lần
+observer check. Cột: `alias, account, rating, encid, trạng thái, posted_at, bucket,
+checked_at, link`. `trạng thái` = `created`/`already` hoặc bucket xấu (`notRecommended`,
+`removed`) khi observer phát hiện. Link là permalink Yelp dạng
+`https://www.yelp.com/biz/<alias>?hrid=<encid>`.
+
+## Telegram báo bài
+
+Bot gửi 4 sự kiện review: `review_done` (bài vừa tạo xong), `review_already` (bài đã có
+từ trước), `review_nr` (lần đầu bài vào `notRecommended`) và `review_removed` (lần đầu bài
+bị xoá). Các cohort +3/+7/+30 không lặp lại tin NR/removed. Mỗi tin có link Yelp + nội dung
+review (nếu item còn trong DB). Cấu hình token/chat trong `agent/data/notify.json`
+(gitignored) hoặc env:
+
+```json
+{"token":"<bot-token>","chatId":"<chat-id>"}
+```
+
+```powershell
+$env:AGENT_TELEGRAM_BOT_TOKEN = "<token>"
+$env:AGENT_TELEGRAM_CHAT_ID   = "<chat-id>"
+```
+
+`alerting.reviewOnly: true` trong `config.yaml` sẽ chặn mọi alert hạ tầng
+(`daemon_started`, `disk_low`, `cli_error`) và chỉ để các sự kiện `review_*` đi qua bot.
 
 Đây là **mặc định**: mỗi lần enrich xong là một lần đẩy sheet, không cần gọi tay. Nếu lần
 đẩy trước fail (mất mạng, timeout) thì job sau của cùng account sẽ thử lại; `profiles
