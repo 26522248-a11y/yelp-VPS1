@@ -154,15 +154,19 @@ class ExecuteEngine {
     try { this.proxies.report(current, false, 'LINK'); } catch (e) { /* health is best effort */ }
   }
 
-  async _rotateLoginExit(acc, current) {
+  async _rotateLoginExit(acc, current, opts = {}) {
     if (this.offline || !this.proxies) return null;
+    const report = () => { if (!opts || opts.report !== false) this._reportLinkRotation(current); };
     const city = acc.metro || (acc.city ? (findMetro(acc.city) || {}).city : null);
     if (!city) return null;
     const metro = /** @type {any} */ (findMetro(acc.city) || {});
-    const state = stateName(metro.state);
+    // Non-metro cities ("Youngstown, OH") still have a state through stateOfCity;
+    // without it a magic-link rotation could never look outside the metro table.
+    const stateCode = stateOfCity(acc.city) || metro.state || null;
+    const state = stateName(stateCode) || (metro.state ? String(metro.state).toLowerCase() : null);
+    const tried = new Set();
     if (state && typeof this.proxies.pickSameGeo === 'function') {
       const verify = !!(this.exitGeo && (!this.cfg.recon || this.cfg.recon.verifyExitGeoOnRotate !== false));
-      const tried = new Set();
       let fallback = null;
       // Walk the same-state exits: verified one wins, otherwise fall back to the
       // first same-state credential we saw (username/meta already proves state).
@@ -172,14 +176,14 @@ class ExecuteEngine {
         tried.add(px.key);
         if (!verify) {
           const pinned = this._pinLoginExit(acc, px);
-          if (pinned) { this._reportLinkRotation(current); return pinned; }
+          if (pinned) { report(); return pinned; }
           continue;
         }
-        const ok = await this.exitGeo.verify(px, { state: metro.state, tz: acc.tz });
+        const ok = await this.exitGeo.verify(px, { state: stateCode || metro.state, tz: acc.tz });
         this.log.info('login_link_exit_geo', { account: acc.email, exit: px.key, ok });
         if (ok) {
           const pinned = this._pinLoginExit(acc, px);
-          if (pinned) { this._reportLinkRotation(current); return pinned; }
+          if (pinned) { report(); return pinned; }
         }
         if (!fallback) fallback = px;
       }
@@ -188,7 +192,32 @@ class ExecuteEngine {
           account: acc.email, exit: fallback.key, tried: tried.size,
         });
         const pinned = this._pinLoginExit(acc, fallback);
-        if (pinned) { this._reportLinkRotation(current); return pinned; }
+        if (pinned) { report(); return pinned; }
+      }
+    }
+    // Country-only pools (SocksNode/global residential) carry no state token.
+    // Prove their state through the exit geo-IP lookup before pinning one.
+    if (state && this.exitGeo && typeof this.exitGeo.verify === 'function'
+        && typeof this.proxies.alive === 'function') {
+      let live = [];
+      try { live = this.proxies.alive() || []; } catch (e) { live = []; }
+      let scanned = 0;
+      for (const px of live) {
+        if (!px || !px.key || scanned >= 20) break;
+        if (current && String(px.key) === String(current.key)) continue;
+        if (tried.has(String(px.key))) continue;
+        const geo = parseProxyGeo(px);
+        if (geo && geo.country && String(geo.country).toLowerCase() !== 'us') continue;
+        if (geo && geo.state && geo.state !== state) continue;
+        tried.add(String(px.key));
+        scanned++;
+        let ok = false;
+        try { ok = await this.exitGeo.verify(px, { state: stateCode || metro.state, tz: acc.tz }); } catch (e) { ok = false; }
+        this.log.info('login_link_exit_geo', { account: acc.email, exit: px.key, ok });
+        if (ok) {
+          const pinned = this._pinLoginExit(acc, px);
+          if (pinned) { report(); return pinned; }
+        }
       }
     }
     if (typeof this.proxies.pick !== 'function') return null;
@@ -201,8 +230,9 @@ class ExecuteEngine {
     let px = null;
     try { px = this.proxies.pick({ ttl: this.cfg.recon.proxyTtlSec, city }); } catch (e) { return null; }
     if (!px || !String(px.u || '').includes(cityToken)) return null;
+    if (px.key && tried.has(String(px.key))) return null;
     const pinned = this._pinLoginExit(acc, px);
-    if (pinned) { this._reportLinkRotation(current); return pinned; }
+    if (pinned) { report(); return pinned; }
     return null;
   }
 
@@ -426,9 +456,12 @@ class ExecuteEngine {
 
   // Borrow one live exit round-robin for an unpinned account. A fixed login
   // proxy is then used for every request of that account's validation session.
-  _borrowProxy(acc, poolArg = null) {
+  _borrowProxy(acc, poolArg = null, excludeKeys = null) {
     const pool = poolArg || this.proxies;
     let live = this._liveValidationProxies(pool);
+    if (excludeKeys && excludeKeys.size) {
+      live = live.filter(px => px && px.key && !excludeKeys.has(String(px.key)));
+    }
     if (!live.length) return null;
     if (acc && acc.city) {
       const metro = findMetro(acc.city) || { city: acc.city, state: stateOfCity(acc.city) };
@@ -575,10 +608,115 @@ class ExecuteEngine {
     };
   }
 
+  // The login browser clock must match the exit country/zone (playbook
+  // modules/02 §4): a US exit with a mismatched timezone is answered with
+  // login_two_factor / magic link for every row. Pinned accounts already have
+  // acc.tz; for a borrowed/unpinned exit ask ipinfo *through that exit*.
+  async _validationLoginTz(acc, proxy) {
+    if (acc && acc.tz) return { tz: acc.tz, source: 'account' };
+    const pg = parseProxyGeo(proxy);
+    let stateCode = pg && pg.state ? stateAbbr(pg.state) : null;
+    if (!stateCode && pg && pg.city) {
+      const pm = findMetro(pg.city);
+      stateCode = pm ? pm.state : null;
+    }
+    if (proxy && !this.offline && (!pg || !pg.state)
+        && this.exitGeo && typeof this.exitGeo.geoFor === 'function') {
+      try {
+        const geo = await this.exitGeo.geoFor(proxy);
+        if (geo) {
+          const tz = geo.timezone || (geo.region ? stateDefaultTz(geo.region) : null);
+          if (tz) return { tz, source: 'exit_geo' };
+          if (geo.region) stateCode = stateAbbr(geo.region) || stateCode;
+        }
+      } catch (e) { /* fall through to state/default zone */ }
+    }
+    const tz = (stateCode && stateDefaultTz(stateCode))
+      || (this.cfg.recon && this.cfg.recon.defaultTz)
+      || 'America/Chicago';
+    return { tz, source: stateCode ? 'proxy_state' : 'default' };
+  }
+
   // Validation-only flow: for each account exactly one browser and one proxy
   // from the first page load through login, profile fetch and session capture.
   // Never creates items/targets and never touches review_history/observer.
+  // A magic-link answer is a blocker, not a credential verdict: Yelp did not
+  // compare the password. Record the attempt, rotate to a fresh exit (same-geo
+  // for pinned accounts honoring verifyExitGeoOnRotate; next live exit for
+  // borrowed ones), and stop after the playbook's 2-3 clean-exit gate or the
+  // account's recon.linkMaxAttempts budget. The account state is left
+  // unresolved (never dead) because a burned exit can hit valid accounts too.
   async validateAccount(email, opts = {}) {
+    const emailStr = String(email || '').trim();
+    const recon = (this.cfg && this.cfg.recon) || {};
+    const maxAttempts = Math.max(1, Number(recon.linkMaxAttempts) || 10);
+    const n = Number(opts.maxLinkExits != null ? opts.maxLinkExits : 3);
+    const exitCap = Math.max(1, Math.min(3, Number.isFinite(n) ? Math.floor(n) : 3));
+    const maxExits = Math.min(maxAttempts, exitCap);
+    const pre = emailStr ? this.bridge.getAccount(emailStr) : null;
+    if (pre && Number(pre.link_attempts || 0) >= maxAttempts) {
+      return {
+        email: emailStr, verdict: 'blocked', ok: false, code: CODES.NEEDS_EMAIL,
+        reason: `magic link blocker: attempt budget exhausted (${Number(pre.link_attempts || 0)}/${maxAttempts}); use a clean exit/email confirmation and reset attempts`,
+        authMode: null, pinStatus: 'skipped', geo: this._geoOutForAccount(pre), ms: 0,
+        linkAttempts: Number(pre.link_attempts || 0),
+      };
+    }
+    const tried = new Set();
+    /** @type {any} */
+    const localOpts = { ...opts };
+    let res = null;
+    let attempts = 0;
+    for (let attempt = 1; attempt <= maxExits; attempt++) {
+      localOpts.excludeProxyKeys = tried;
+      localOpts._lastProxyKey = null;
+      res = await this._validateAccountOnce(emailStr, localOpts);
+      attempts = attempt;
+      const usedKey = localOpts._lastProxyKey ? String(localOpts._lastProxyKey) : null;
+      if (usedKey) tried.add(usedKey);
+      if (!res || res.verdict !== 'link') break;
+      const accNow = this.bridge.getAccount(emailStr);
+      const seen = Number(res.linkAttempts || 0) || Number((accNow && accNow.link_attempts) || 0);
+      res.linkAttempts = seen;
+      res.retryAfterMs = this._linkRetryDelay();
+      if (seen >= maxAttempts) break;
+      if (attempt >= maxExits) break;
+      if (this.offline) break;
+      const acc = accNow;
+      if (!acc) break;
+      if (acc.sticky_proxy_id) {
+        const current = this.proxies && typeof this.proxies.byId === 'function' ? this.proxies.byId(usedKey) : null;
+        let next = null;
+        try { next = await this._rotateLoginExit(acc, current, { report: false }); } catch (e) { next = null; }
+        if (!next) break;
+      } else {
+        const pool = this.validateProxies || this.proxies;
+        const live = pool && typeof pool.alive === 'function' ? pool.alive() : [];
+        const hasNext = live.some(px => px && px.key && !tried.has(String(px.key)));
+        if (!hasNext) break;
+      }
+      this.log.warn('validate_link_rotate', {
+        account: emailStr, attempt, next: attempt + 1, max: maxExits, exitsTried: tried.size,
+        backoffMs: res.retryAfterMs,
+      });
+    }
+    if (res && res.verdict === 'link') {
+      res.linkExitsTried = attempts;
+      res.linkRotateMs = Math.max(5000, Number(recon.linkRotateMs) || 30000);
+      if (attempts > 1) {
+        res.reason = `magic link persisted across ${attempts} clean exits; password not compared (dirty exit/email confirmation blocker)`;
+      }
+    } else if (res && attempts > 1) {
+      res.linkExitsTried = attempts;
+    }
+    return res;
+  }
+
+  /**
+   * @param {string} email
+   * @param {any} [opts]
+   */
+  async _validateAccountOnce(email, opts = {}) {
     const t0 = now();
     const emailStr = String(email || '').trim();
     const emptyGeo = { city: null, state: null, tz: null, mismatch: false };
@@ -629,7 +767,7 @@ class ExecuteEngine {
       }
     } else if (!this.offline) {
       const sourcePool = this.validateProxies || this.proxies;
-      proxy = this._borrowProxy(acc, sourcePool);
+      proxy = this._borrowProxy(acc, sourcePool, opts.excludeProxyKeys || null);
       if (!proxy) {
         return {
           email: emailStr, verdict: 'blocked', ok: false, code: CODES.PROXY_EXHAUSTED,
@@ -640,21 +778,20 @@ class ExecuteEngine {
       borrowed = true;
       proxyPool = sourcePool;
     }
+    if (opts && typeof opts === 'object') opts._lastProxyKey = proxy && proxy.key ? String(proxy.key) : null;
     const reportProxy = (ok, code) => {
       if (!proxy || this.offline || !proxyPool || typeof proxyPool.report !== 'function') return;
       try { proxyPool.report(proxy, ok, code); } catch (e) { /* best effort */ }
     };
-    let loginTz = acc.tz || null;
-    if (!loginTz && proxy) {
-      const pg = parseProxyGeo(proxy);
-      let ps = pg && pg.state ? stateAbbr(pg.state) : null;
-      if (!ps && pg && pg.city) {
-        const pm = findMetro(pg.city);
-        ps = pm ? pm.state : null;
-      }
-      loginTz = ps ? stateDefaultTz(ps) : null;
+    const tzInfo = await this._validationLoginTz(acc, proxy);
+    const loginTz = tzInfo.tz;
+    const loginLocale = acc.locale || 'en-US';
+    if (!this.offline) {
+      this.log.info('login_tz', {
+        account: acc.email, tz: loginTz, source: tzInfo.source,
+        exit: proxy && proxy.key ? String(proxy.key).slice(0, 48) : null,
+      });
     }
-    if (!loginTz) loginTz = (this.cfg.recon && this.cfg.recon.defaultTz) || 'America/Chicago';
 
     const emailHash = sha1(emailStr);
     const tmpRoot = this.cfg.tmpDir || path.join(this.cfg.dataDir || '.', 'tmp');
@@ -691,7 +828,7 @@ class ExecuteEngine {
     const attemptLogin = async () => {
       const res = await withTimeout(
         this.adapter.login({
-          email: acc.email, pass: acc.pass, proxy, tz: loginTz, locale: acc.locale,
+          email: acc.email, pass: acc.pass, proxy, tz: loginTz, locale: loginLocale,
           profileDir: workDir, keepBrowser: true, browser: browser || null,
           blockHeavyAssets, fastFail, stagger,
         }),
@@ -720,9 +857,23 @@ class ExecuteEngine {
         return { error: { verdict: 'invalid', ok: false, code: CODES.ACCOUNT_BANNED, detail: st, reason: `login rejected: ${st}` } };
       }
       if (st === 'link') {
-        // Yelp did not compare the password: exit suspect, never a verdict.
+        // Yelp did not compare the password: exit/device blocker, never a
+        // credential verdict. Count the attempt against linkMaxAttempts and let
+        // validateAccount rotate exits (the account state stays unresolved).
         reportProxy(false, 'LINK');
-        return { error: { verdict: 'link', ok: false, code: CODES.NEEDS_EMAIL, detail: 'link', reason: 'magic link required (email confirmation needed)' } };
+        let seen = 0;
+        try { seen = this.bridge.recordLinkAttempt(acc.email); }
+        catch (e) { seen = Number(acc.link_attempts || 0) + 1; }
+        this.log.warn('validate_link', {
+          account: acc.email, link_attempts: seen,
+          exit: proxy && proxy.key ? String(proxy.key).slice(0, 48) : null,
+        });
+        return {
+          error: {
+            verdict: 'link', ok: false, code: CODES.NEEDS_EMAIL, detail: 'link', linkAttempts: seen,
+            reason: 'magic link blocker: password not compared (dirty exit/device or email confirmation)',
+          },
+        };
       }
       if (st === 'block') {
         reportProxy(false, '403');
@@ -754,7 +905,7 @@ class ExecuteEngine {
       if (typeof this.adapter.openProfile === 'function') {
         const checkMs = Math.max(5000, Number(this.cfg.timeouts.profileCheckMs || 45000));
         const opening = this.adapter.openProfile({
-          proxy, tz: loginTz, locale: acc.locale, profileDir: workDir,
+          proxy, tz: loginTz, locale: loginLocale, profileDir: workDir,
           ip: proxy && proxy.key, email: acc.email,
           timeoutMs: Math.max(5000, checkMs - 20000), readStats: true, seed: acc.email,
           blockHeavyAssets, skipSessionCheck: !usePersistent, stagger,

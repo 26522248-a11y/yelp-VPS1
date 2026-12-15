@@ -7,16 +7,68 @@
 // Results are cached per exit key. Failures are cached briefly so a broken exit
 // cannot stall every rotation.
 
-const { PoolRegistry, DEFAULT_UA } = require('./pool');
-const { proxyToUrl } = require('../net/proxyUrl');
+const tls = require('tls');
+const { openTunnel, DEFAULT_UA } = require('./pool');
 const { stateName } = require('../core/geo');
 const { now, sha1 } = require('../core/util');
 
 const GEO_TTL_MS = 6 * 3600e3;
 const ERROR_TTL_MS = 10 * 60e3;
+const GEO_HOST = 'ipinfo.io';
+const GEO_PATH = '/json?fields=ip,region,country,timezone';
 
 function normState(s) {
   return String(s || '').trim().toLowerCase().replace(/_/g, ' ');
+}
+
+// One HTTPS/1.1 request tunnelled through the exit itself. PoolRegistry's H2
+// fingerprint is rejected by ipinfo (NGHTTP2_PROTOCOL_ERROR) and its H1 fallback
+// does not traverse the proxy, so exit-geo must use openTunnel directly.
+function lookupViaExit(px, { host = GEO_HOST, path = GEO_PATH, timeoutMs = 8000 } = {}) {
+  return new Promise((resolve, reject) => {
+    let raw = null;
+    let sock = null;
+    let settled = false;
+    const timer = setTimeout(() => finish(new Error('exit geo timeout')), timeoutMs);
+    if (timer.unref) timer.unref();
+    function finish(err, value) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { if (sock) sock.destroy(); } catch (e) { /* ignore */ }
+      try { if (raw) raw.destroy(); } catch (e) { /* ignore */ }
+      if (err) reject(err); else resolve(value);
+    }
+    (async () => {
+      raw = await openTunnel(px, host, 443, timeoutMs);
+      if (settled) { try { raw.destroy(); } catch (e) {} return; }
+      sock = tls.connect({ socket: raw, servername: host });
+      sock.once('error', e => finish(e));
+      sock.once('secureConnect', () => {
+        let buf = '';
+        sock.on('data', d => {
+          buf += d.toString('utf8');
+          if (buf.length > 65536) finish(new Error('exit geo response too large'));
+        });
+        sock.on('end', () => {
+          try {
+            const idx = buf.indexOf('\r\n\r\n');
+            if (idx < 0) return finish(new Error('exit geo malformed response'));
+            const first = buf.slice(0, idx).split('\r\n')[0] || '';
+            const m = /^HTTP\/\d(?:\.\d)?\s+(\d+)/.exec(first);
+            const status = m ? Number(m[1]) : 0;
+            if (status !== 200) return finish(new Error(`exit geo status ${status}`));
+            finish(null, JSON.parse(buf.slice(idx + 4) || '{}'));
+          } catch (e) { finish(e); }
+        });
+        sock.on('error', e => finish(e));
+        sock.write(
+          `GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: ${DEFAULT_UA}\r\n` +
+          'Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n',
+        );
+      });
+    })().catch(e => finish(e));
+  });
 }
 
 function createExitGeo(opts = {}) {
@@ -25,33 +77,29 @@ function createExitGeo(opts = {}) {
   const offline = !!opts.offline;
   const ttl = Number(opts.ttlMs || GEO_TTL_MS);
   const cache = new Map();
-  const registry = new PoolRegistry({
-    host: opts.host || 'ipinfo.io', port: 443,
-    protocol: 'auto', fingerprint: cfg.adapters && cfg.adapters.fingerprint || 'chrome',
-    connectMs: Number(cfg.timeouts && cfg.timeouts.connectMs || 8000),
-  });
-
-  const defaultLookup = async px => {
-    const pool = registry.get({
-      proxyUrl: px ? proxyToUrl(px) : 'direct://',
-      ua: DEFAULT_UA, protocol: 'auto',
-    });
-    const res = await pool.request({
-      method: 'GET', path: '/json?fields=ip,region,country,timezone',
-      headers: { host: 'ipinfo.io' }, timeoutMs: 8000,
-    });
-    if (res.status !== 200) throw new Error(`geo status ${res.status}`);
-    const j = JSON.parse(res.text || '{}');
-    return { country: j.country || null, region: j.region || null, timezone: j.timezone || null };
-  };
-  const lookup = opts.lookup || defaultLookup;
+  const lookup = opts.lookup || (px => lookupViaExit(px, {
+    host: opts.host || GEO_HOST,
+    path: opts.path || GEO_PATH,
+    timeoutMs: Number(opts.timeoutMs || (cfg.timeouts && cfg.timeouts.connectMs) || 8000),
+  }));
 
   async function geoFor(px) {
     const key = String((px && (px.key || `${px.host}:${px.port}`)) || 'direct');
     const hit = cache.get(key);
     if (hit && hit.until > now()) return hit.geo;
     let geo = null;
-    try { geo = await lookup(px); } catch (e) {
+    try {
+      const j = await lookup(px);
+      if (j && (j.country || j.region || j.timezone)) {
+        geo = {
+          country: j.country || null,
+          region: j.region || null,
+          timezone: j.timezone || null,
+          city: j.city || null,
+          ip: j.ip || null,
+        };
+      }
+    } catch (e) {
       log.warn('exit_geo_lookup_failed', { exit: key.slice(0, 40), err: String((e && e.message) || e).slice(0, 120) });
     }
     cache.set(key, { geo, until: now() + (geo ? ttl : ERROR_TTL_MS) });
@@ -84,7 +132,7 @@ function createExitGeo(opts = {}) {
     return ok;
   }
 
-  return { verify, geoFor, close: () => registry.close() };
+  return { verify, geoFor, close: () => { cache.clear(); } };
 }
 
 module.exports = { createExitGeo };

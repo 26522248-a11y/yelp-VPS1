@@ -278,7 +278,7 @@ test('validateAccount handles no home_address without crashing and reports no_ho
   } finally { engine.close(); bridge.close(); }
 });
 
-test('validateAccount marks bad credentials dead and reports magic-link without burning attempts', async () => {
+test('validateAccount marks bad credentials dead and counts magic-link blocker attempts without changing state', async () => {
   const dir = tmpDir('validate-states');
   pinAccount(dir, 'bad@example.com');
   pinAccount(dir, 'link@example.com');
@@ -305,9 +305,10 @@ test('validateAccount marks bad credentials dead and reports magic-link without 
 
     const link = await engine.validateAccount('link@example.com', { noSheet: true });
     assert.equal(link.verdict, 'link');
+    assert.equal(link.linkAttempts, 1, 'magic-link blocker records its attempt');
     const linkAcc = bridge.getAccount('link@example.com');
     assert.equal(linkAcc.state, 'valid', 'link result must not change state');
-    assert.equal(linkAcc.link_attempts, 0, 'link result must not burn the attempt budget');
+    assert.equal(linkAcc.link_attempts, 1, 'magic-link blocker consumes the attempt budget');
 
     const q = await engine.validateAccount('q@example.com', { noSheet: true });
     assert.equal(q.verdict, 'blocked');
