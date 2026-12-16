@@ -4,7 +4,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const { AppError, CODES, EXIT, decideExit, hintFor } = require('../core/errors');
 const { now, clampInt, formatBytes, truncate, atomicWrite, parseJson, sleep } = require('../core/util');
 const { RunLock, readLock, isStale } = require('../core/lock');
@@ -949,6 +949,14 @@ async function cmdValidate(ctx) {
     if (!fs.existsSync(vf)) throw new AppError(CODES.CONFIG_ERROR, `validate proxies file not found: ${f.validateProxies}`);
     validatePool = ProxyPool.fromFile(vf);
   }
+  let precheckCookies = null;
+  if (f.precheckRun) {
+    const { ledgerValidCredentials } = require('../precheck/run');
+    precheckCookies = ledgerValidCredentials(ctx, f.precheckRun);
+    if (!precheckCookies.size) {
+      if (ctx.log && typeof ctx.log.warn === 'function') ctx.log.warn('precheck_run_no_valid_cookies', { run: String(f.precheckRun) });
+    }
+  }
 
   let emails = [];
   let skippedAlreadyValidated = 0;
@@ -1022,6 +1030,9 @@ async function cmdValidate(ctx) {
       if (!down || !down.ok) await restartDaemonForValidate(ctx.cfg);
       throw e;
     }
+    // The daemon reports health=false just before its process releases the
+    // lock file; wait for the file to clear so RunLock acquire below does not race it.
+    for (let i = 0; i < 50 && fs.existsSync(ctx.cfg.lockFile); i++) await sleep(200);
   }
   // The context skipped its lock for validate (it would collide with the
   // daemon). Take the single-writer lock only after the daemon is down, and
@@ -1122,10 +1133,12 @@ async function cmdValidate(ctx) {
         const rawEmail = emails[i];
         let res;
         try {
+          const pre = precheckCookies ? precheckCookies.get(String(rawEmail).trim().toLowerCase()) : null;
           res = await engine.validateAccount(rawEmail, {
             noSheet: !!f.noSheet, forceCold: !!f.forceCold, syncGeo: !!f.syncGeo,
             noPromote: !!f.noPromote, blockHeavyAssets: !f.fullAssets, fastFail: true,
             stagger: { minMs: 800, maxMs: 1800 }, deferSheet: !f.noSheet,
+            precheckCookie: pre && Array.isArray(pre.cookies) ? pre.cookies : null,
           });
         } catch (e) {
           res = {
@@ -1185,6 +1198,266 @@ async function cmdValidate(ctx) {
     if (daemonWasUp) await restartDaemonForValidate(ctx.cfg);
     throw e;
   }
+}
+
+async function cmdPrecheck(ctx) {
+  const f = ctx.args.flags;
+  const { runPrecheck, maskEmail } = require('../precheck/run');
+  if (!f.accounts) {
+    throw new AppError(CODES.CONFIG_ERROR, 'precheck requires --accounts <file>', {
+      hint: 'Pass email:password lines (use --skip-lines 249 to start at file line 250).',
+    });
+  }
+  const opts = {
+    accounts: path.resolve(String(f.accounts)),
+    skipLines: f.skipLines != null ? Number(f.skipLines) : 0,
+    limit: f.limit != null ? Number(f.limit) : 0,
+    workers: f.workers != null ? Number(f.workers) : 2,
+    chunk: f.chunk != null ? Number(f.chunk) : 250,
+    noDedupe: !!f.noDedupe,
+    dryRun: !!f.dryRun,
+    reveal: !!f.reveal,
+    linkStopPct: f.linkStopPct != null ? Number(f.linkStopPct) : 0.15,
+    runId: f.runId || null,
+  };
+  if (opts.dryRun) {
+    const res = await runPrecheck(ctx, opts);
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: {
+        mode: 'precheck', dryRun: true, selected: res.selected, total: res.selected,
+        skippedDedupe: res.skippedDedupe,
+      },
+      data: res,
+      next: ['node agent/bin/cli.js precheck --accounts <file> --json'],
+    };
+  }
+  const paused = readPause(ctx.cfg);
+  if (paused.active) {
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { paused: paused.kind, reason: paused.reason, processed: 0 },
+      data: { paused },
+      next: ['node agent/bin/cli.js resume --json', 'node agent/bin/cli.js status --json'],
+    };
+  }
+  let daemonWasUp = false;
+  let daemonRestart = null;
+  let preLock = null;
+  const daemonHealth = await controlRequest(ctx.cfg, '/health');
+  if (daemonHealth && daemonHealth.ok) {
+    daemonWasUp = true;
+    try {
+      await stopDaemonForValidate(ctx.cfg);
+    } catch (e) {
+      const down = await controlRequest(ctx.cfg, '/health');
+      if (!down || !down.ok) await restartDaemonForValidate(ctx.cfg);
+      throw e;
+    }
+    for (let i = 0; i < 50 && fs.existsSync(ctx.cfg.lockFile); i++) await sleep(200);
+  }
+  try {
+    try {
+      preLock = new RunLock(ctx.cfg.lockFile, {
+        cmd: 'precheck', owner: `pid:${process.pid}`,
+        ttlMs: Math.max(120000, Number(ctx.hardTimeoutMs || 3600000) + 120000),
+      }).acquire();
+    } catch (e) {
+      if (daemonWasUp) await restartDaemonForValidate(ctx.cfg);
+      throw e;
+    }
+    let res;
+    try {
+      res = await runPrecheck(ctx, opts);
+    } finally {
+      if (preLock) { try { preLock.release(); } catch (e) { /* ignore */ } preLock = null; }
+    }
+    if (daemonWasUp) daemonRestart = await restartDaemonForValidate(ctx.cfg);
+    const restartFailed = !!(daemonWasUp && daemonRestart && daemonRestart.ok === false);
+    return {
+      ok: !restartFailed,
+      code: restartFailed ? CODES.LOCKED : CODES.OK,
+      exit: restartFailed ? EXIT.TRANSIENT : EXIT.OK,
+      summary: {
+        mode: 'precheck', runId: res.runId, selected: res.selected, total: res.total,
+        skippedDedupe: res.skippedDedupe, ...res.counts, definitive: res.definitive,
+        nonDefinitive: res.counts.link + res.counts.unable + res.counts.error,
+        verdictComplete: res.verdictComplete, stopReason: res.stopReason,
+        workers: opts.workers, chunk: opts.chunk, elapsedMs: res.elapsedMs,
+        daemonStopped: daemonWasUp ? 'yes' : 'no',
+        daemonRestarted: daemonWasUp ? (daemonRestart && daemonRestart.ok ? 'yes' : 'no') : 'no',
+        ...(daemonRestart && daemonRestart.ok === false ? { daemonRestartError: daemonRestart.error } : {}),
+      },
+      data: {
+        runId: res.runId, dir: res.dir, verdictComplete: res.verdictComplete,
+        stopReason: res.stopReason, counts: res.counts, skippedDedupe: res.skippedDedupe,
+        rows: res.rows.map(r => ({ ...r, email: !!f.reveal ? r.email : maskEmail(r.email) })),
+        chunks: res.chunkSummaries, daemonStopped: daemonWasUp, daemonRestart,
+      },
+      next: [
+        `node agent/bin/cli.js pipeline run --accounts <file> --precheck-run ${res.runId || '<runId>'} --json`,
+        'node agent/bin/cli.js pipeline status --run <runId> --json',
+      ],
+    };
+  } catch (e) {
+    if (preLock) { try { preLock.release(); } catch (x) { /* ignore */ } }
+    if (daemonWasUp) await restartDaemonForValidate(ctx.cfg);
+    throw e;
+  }
+}
+
+async function cmdPipeline(ctx) {
+  const action = String((ctx.args.positional && ctx.args.positional[0]) || 'run').toLowerCase();
+  const f = ctx.args.flags;
+  const { ledgerRun, ledgerValidCredentials, parseSourceAccounts, readGeoNode, maskEmail } = require('../precheck/run');
+  if (action === 'status') {
+    const runId = f.run ? String(f.run) : '';
+    if (!runId) throw new AppError(CODES.CONFIG_ERROR, 'pipeline status requires --run <runId>');
+    const info = ledgerRun(ctx, runId);
+    if (!info) throw new AppError(CODES.NO_ACCOUNT, `precheck run not found: ${runId}`);
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: {
+        mode: 'pipeline', action: 'status', runId, status: info.status,
+        startedAt: info.started_at, finishedAt: info.finished_at,
+        config: info.config, totals: info.totals, rows: info.rows.length,
+      },
+      data: {
+        runId, status: info.status, config: info.config, totals: info.totals,
+        rows: info.rows.map(r => ({ ...r, email: f.reveal ? r.email : maskEmail(r.email) })),
+      },
+      next: ['node agent/bin/cli.js pipeline status --run <runId> --json'],
+    };
+  }
+  if (action !== 'run') throw new AppError(CODES.USAGE_ERROR, `unknown pipeline action "${action}"`, { hint: 'Use: pipeline run ... | pipeline status --run <id>' });
+  let preEnvelope = null;
+  let runId = f.precheckRun ? String(f.precheckRun) : null;
+  if (!runId) {
+    if (!f.accounts) throw new AppError(CODES.CONFIG_ERROR, 'pipeline run requires --accounts <file> (or --precheck-run <id>)');
+    preEnvelope = await cmdPrecheck({
+      ...ctx,
+      args: {
+        ...ctx.args, cmd: 'precheck',
+        flags: {
+          accounts: f.accounts, limit: f.limit, workers: f.workers, chunk: f.chunk,
+          skipLines: f.skipLines, noDedupe: f.noDedupe, reveal: f.reveal,
+          linkStopPct: f.linkStopPct, runId: f.runId,
+        },
+      },
+    });
+    if (!preEnvelope.ok) return preEnvelope;
+    runId = preEnvelope.data.runId;
+    if (!runId) return { ...preEnvelope, summary: { mode: 'pipeline', stage: 'precheck_empty', ...preEnvelope.summary } };
+    if (preEnvelope.data.stopReason) {
+      return {
+        ok: false, code: CODES.PROXY_EXHAUSTED, exit: EXIT.RESOURCE,
+        summary: { mode: 'pipeline', stage: 'precheck_stopped', precheckRunId: runId, stopReason: preEnvelope.data.stopReason, precheck: preEnvelope.summary },
+        data: { precheckRunId: runId, stopReason: preEnvelope.data.stopReason, precheck: preEnvelope.data },
+        next: [`node agent/bin/cli.js pipeline status --run ${runId} --json`],
+      };
+    }
+  }
+  const creds = ledgerValidCredentials(ctx, runId);
+  const src = parseSourceAccounts(f.accounts, { skipLines: f.skipLines != null ? Number(f.skipLines) : 0, limit: 0 });
+  const byKey = new Map(src.rows.map(r => [r.key, r]));
+  const ready = [];
+  for (const [key] of creds) {
+    const c = byKey.get(key);
+    if (c) ready.push(c);
+  }
+  if (!ready.length) {
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: {
+        mode: 'pipeline', action: 'run', precheckRunId: runId,
+        validFromPrecheck: 0, enrich: null, enrichQueue: { queued: 0, enriched: 0, failed: 0 },
+        precheck: preEnvelope ? preEnvelope.summary : null,
+      },
+      data: { precheckRunId: runId, validFromPrecheck: 0, validatedRows: 0 },
+      next: [`node agent/bin/cli.js pipeline status --run ${runId} --json`],
+    };
+  }
+  const runDir = path.join(ctx.root, '_local', 'runs', runId);
+  fs.mkdirSync(runDir, { recursive: true });
+  const enrichAccounts = path.join(runDir, 'enrich-accounts.txt');
+  fs.writeFileSync(enrichAccounts, ready.map(x => `${x.email}:${x.pass}`).join('\n') + '\n');
+  const geo = readGeoNode(ctx.cfg);
+  const proxyLines = [];
+  for (let i = 0; i < ready.length; i++) {
+    const rnd = require('crypto').randomBytes(4).toString('hex');
+    const user = `${geo.username}-country-us-session-${rnd}-lifetime-30`;
+    proxyLines.push(`${require('../precheck/run').GEO_HOST}:10000:${user}:${geo.password}`);
+  }
+  const enrichProxies = path.join(runDir, 'enrich-proxies.txt');
+  fs.writeFileSync(enrichProxies, proxyLines.join('\n') + '\n');
+  const at = now();
+  try {
+    const ins = ctx.bridge.db.prepare(`INSERT OR IGNORE INTO enrich_queue(email,precheck_run_id,status,enqueued_at) VALUES(?,?,?,?)`);
+    for (const c of ready) ins.run(c.email, runId, 'queued', at);
+  } catch (e) { /* ledger queue best effort */ }
+  const vArgs = [
+    ...process.execArgv, path.join(ctx.root, 'agent', 'bin', 'cli.js'), 'validate',
+    '--accounts', enrichAccounts, '--limit', String(ready.length),
+    '--concurrency', String(Math.max(1, Math.min(10, Number(f.concurrency || 5)))),
+    '--validate-proxies', enrichProxies, '--precheck-run', runId, '--recheck',
+    '--timeout-ms', '3600000', '--reveal', '--json',
+  ];
+  if (f.noSheet) vArgs.push('--no-sheet');
+  const vr = spawnSync(process.execPath, vArgs, { cwd: ctx.root, encoding: 'utf8', timeout: 3600000, maxBuffer: 64 * 1024 * 1024 });
+  let vjson = null;
+  try {
+    const s = String(vr.stdout || '');
+    const i = s.indexOf('{"ok"');
+    vjson = JSON.parse(i >= 0 ? s.slice(i) : s.trim());
+  } catch (e) { vjson = null; }
+  const vrows = vjson && vjson.data && Array.isArray(vjson.data.rows) ? vjson.data.rows : [];
+  const vBy = new Map(vrows.map(r => [String(r.email || '').toLowerCase(), r]));
+  let enriched = 0; let failed = 0;
+  const upd = ctx.bridge.db.prepare('UPDATE enrich_queue SET status=?, enriched_at=?, error=? WHERE email=? AND precheck_run_id=?');
+  const finAt = now();
+  for (const c of ready) {
+    const r = vBy.get(c.key);
+    if (r && r.verdict === 'valid') { enriched++; try { upd.run('enriched', finAt, null, c.email, runId); } catch (e) {} }
+    else {
+      failed++;
+      const err = r ? `${r.verdict || 'error'}:${r.reason || r.code || ''}`.slice(0, 200) : (vjson && vjson.error ? String(vjson.error.message || '').slice(0, 200) : 'validate_no_row');
+      try { upd.run('failed', finAt, err, c.email, runId); } catch (e) {}
+    }
+  }
+  let sheetSync = null;
+  if (!f.noSheet) {
+    const pr = spawnSync(process.execPath, [path.join(ctx.root, 'agent', 'bin', 'cli.js'), 'profiles', '--sync-sheet', '--json'], { cwd: ctx.root, encoding: 'utf8', timeout: 180000, maxBuffer: 16 * 1024 * 1024 });
+    try {
+      const s = String(pr.stdout || '');
+      const i = s.indexOf('{"ok"');
+      const pj = JSON.parse(i >= 0 ? s.slice(i) : s.trim());
+      sheetSync = pj && pj.summary ? pj.summary : null;
+    } catch (e) { sheetSync = { error: 'profiles sync parse failed' }; }
+  }
+  const vSummary = vjson && vjson.summary ? vjson.summary : { error: vjson && vjson.error ? vjson.error.message : `validate exit ${vr.status}` };
+  const ok = !!(vjson && vjson.ok);
+  return {
+    ok,
+    code: ok ? CODES.OK : (vjson && vjson.code ? vjson.code : CODES.UNKNOWN_ERROR),
+    exit: ok ? EXIT.OK : (vjson && vjson.exit ? vjson.exit : EXIT.CONFIG),
+    summary: {
+      mode: 'pipeline', action: 'run', precheckRunId: runId,
+      precheck: preEnvelope ? preEnvelope.summary : null,
+      validFromPrecheck: ready.length,
+      enrich: vSummary,
+      enrichQueue: { queued: ready.length, enriched, failed },
+      sheetSync,
+    },
+    data: {
+      precheckRunId: runId, enrichAccounts: path.basename(enrichAccounts),
+      validFromPrecheck: ready.length, enrichQueue: { queued: ready.length, enriched, failed },
+      enrichSummary: vSummary, sheetSync,
+    },
+    next: [
+      `node agent/bin/cli.js pipeline status --run ${runId} --json`,
+      'node agent/bin/cli.js health --json',
+    ],
+  };
 }
 
 async function cmdRun(ctx) {
@@ -1944,6 +2217,8 @@ const REGISTRY = {
   // validate stops the daemon (which owns the lock), then takes its own lock;
   // the context must not acquire it before cmdValidate runs.
   validate: { run: cmdValidate, lock: false },
+  precheck: { run: cmdPrecheck, lock: false },
+  pipeline: { run: cmdPipeline, lock: false },
   run: { run: cmdRun, lock: false },
   profiles: { run: cmdProfiles, lock: false },
   post: { run: cmdPost, lock: false },
@@ -1970,7 +2245,7 @@ function needsLock(parsed) {
 
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
-  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion, cmdValidate,
+  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion, cmdValidate, cmdPrecheck, cmdPipeline,
   cmdIdentity, cmdObserve, cmdProfiles, cmdGen, genContext,
   planAndMaybeGenerate, generateForPairs, firstSix, recentPairTexts,
   selectResourceCode,

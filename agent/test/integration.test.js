@@ -162,7 +162,7 @@ test('v1 -> v2 migration on a copy preserves items/accounts/observer and leaves 
 
   const chk = new Bridge(copy, {});
   try {
-    assert.equal(chk.schemaVersion(), 12);
+    assert.equal(chk.schemaVersion(), 13);
     const item = chk.db.prepare("SELECT * FROM items WHERE target='biz-m'").get();
     assert.equal(item.state, 'DONE');
     assert.match(item.result_json, /njsMsMqMDgR4-eylE-hTYA/);

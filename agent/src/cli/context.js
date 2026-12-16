@@ -71,6 +71,18 @@ function hardTimeoutFor(parsed, cfg) {
     const computed = Math.ceil(n / c) * per + 30000;
     return Math.min(Number(cfg.timeouts.maxCommandMs || 7200000), Math.max(Number(cfg.timeouts.commandMs || 120000), computed));
   }
+  if (cmd === 'precheck') {
+    const n = Math.max(1, Number(parsed.flags.limit || 10));
+    const workers = Math.max(1, Number(parsed.flags.workers || 2));
+    const chunk = Math.max(1, Number(parsed.flags.chunk || 250));
+    const chunks = Math.ceil(n / chunk);
+    const waves = Math.ceil(chunks / workers);
+    const computed = waves * (150000 + Math.min(chunk, n) * 3500) + 120000;
+    return Math.min(Number(cfg.timeouts.maxCommandMs || 7200000), Math.max(Number(cfg.timeouts.commandMs || 120000), computed));
+  }
+  if (cmd === 'pipeline') {
+    return Math.min(Number(cfg.timeouts.maxCommandMs || 7200000), Math.max(Number(cfg.timeouts.commandMs || 120000), 3600000));
+  }
   if (!['run', 'post', 'batch'].includes(cmd)) return cfg.timeouts.commandMs;
   const f = parsed.flags;
   const limit = f.all ? Math.min(100, Number(cfg.limits.reconMax || 100)) : Number(f.limit || cfg.limits.default);

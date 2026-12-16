@@ -400,7 +400,8 @@ File: `agent/src/state/bridge.js`
 
 6.9. Migration / backup
   - `init()` tạo bảng, thêm cột thiếu (`_addColumn`), `PRAGMA user_version`.
-  Chuỗi migration: v2 (4 trạng thái) -> v3 (4 bảng) -> v4 (profile) -> v5 (drop cột chết).
+  Chuỗi migration: v2 (4 trạng thái) -> v3 (4 bảng) -> v4 (profile) -> v5 (drop cột chết)
+  -> v11 (review_history) -> v12 (T+30) -> v13 (precheck_runs/precheck_results/enrich_queue).
   `migrateV5()` luôn `autoBackupBeforeMigration('v4')` khi `0 < version < 10`, drop
   `items.session_json` + `items.recon_json` nếu còn, rồi `PRAGMA user_version=10`.
   Read-only Bridge (`status`/`health`/`inspect`) KHÔNG chạy migration và không ghi đĩa.
@@ -1020,6 +1021,23 @@ File: `agent/src/ops/sheetSync.js`
   - **Số 0 là dữ liệu thật**: chỉ bỏ qua `null`/`undefined`/`''`. Giá trị 0 được ghi
     khi tài khoản đã có `profile_synced_at` (đã sync ít nhất 1 lần); trước đó 0 bị
     coi là "chưa biết" để không xoá counter thật trên sheet.
+
+18.3.1. Fast precheck (v13)
+  - `agent/src/precheck/worker.js` (port từ yelp-credential-validation): warm Chrome,
+    hCaptcha token + POST `/login/%6E...` encoded path, BUDGET >=250 POST/sticky IP;
+    valid chỉ khi success + zss>=20 + GET /profile 200. Public JSONL redacted
+    (không password/cookie); cookie jar ghi secret file tạm rồi import ledger và xoá.
+  - `agent/src/precheck/run.js`: 1 sticky GeoNode session (`us.proxy.geonode.io:10000`,
+    1 session/chunk 250), health-gate probe, workers mặc định 2, chunk 250; dedupe
+    Sheet/DB/ledger/file; ghi precheck_runs, precheck_results (cookie_json local-only),
+    enrich_queue. Verdict: valid/invalid/closed/link/unable/error; link/unable/error
+    không bao giờ mark invalid; guard dừng khi link >15%; burned-exit gate 3 link/unable
+    trong 12 POST đầu với 0 comparison.
+  - `validate --precheck-run <runId>`: đọc cookie ledger, inject CDP trước check
+    `/profile` → authMode=cookie_reuse nếu hợp lệ, fallback login thường nếu không.
+  - `pipeline run` = precheck → enrich chỉ account valid → profiles --sync-sheet;
+    `pipeline status --run <id>` đọc ledger. Gate trước full: 6/6 verdict xác định.
+  - Migration v13 thêm 3 bảng ledger, tự backup trước migration như các version trước.
 
 18.4. Tab `Bài đăng`
   - Tự tạo bằng `addSheet` nếu chưa có; header:

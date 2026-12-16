@@ -106,6 +106,12 @@ node agent/bin/cli.js observe --enrich --alias <alias> --json
 node agent/bin/cli.js observe --verify --limit 50 --json
 node agent/bin/cli.js observe --report --json
 
+# fast precheck 2 tầng (warm Chrome + 1 sticky GeoNode session/chunk 250)
+node agent/bin/cli.js precheck --accounts inbox.txt --skip-lines 249 --limit 6 --workers 1 --chunk 6 --reveal --json
+node agent/bin/cli.js pipeline run --accounts inbox.txt --skip-lines 249 --limit 250 --workers 2 --chunk 250 --concurrency 5 --json
+node agent/bin/cli.js pipeline status --run <runId> --json
+# precheck lưu cookie local trong ledger v13; validate --precheck-run <runId> thử cookie_reuse trước khi login
+
 # profile snapshot
 node agent/bin/cli.js profiles --json
 node agent/bin/cli.js profiles --sync-sheet --json

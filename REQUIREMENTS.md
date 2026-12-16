@@ -238,6 +238,22 @@
 - FR-10.8 Telegram review events: `review_done`, `review_already`, `review_nr`,
   `review_removed`; có link Yelp + text review; `alerting.reviewOnly: true` chặn alert
   hạ tầng.
+- FR-10.9 **Fast precheck 2 tầng**: `precheck --accounts <file> [--skip-lines N] [--limit N]`
+  chạy warm-Chrome worker (port từ `yelp-credential-validation`), 1 sticky GeoNode session
+  (`us.proxy.geonode.io:10000`) cho mỗi chunk ≤250 dòng, encoded login POST; verdict xác
+  định `valid/invalid/closed`, không đánh dấu invalid cho `link/unable/error`.
+- FR-10.10 **Ledger v13**: bảng `precheck_runs`, `precheck_results`, `enrich_queue`; lưu
+  cookie captured local-only (`cookie_json`) cho verdict `valid`; artifact JSONL/report
+  không chứa password/cookie (chỉ `cookieSaved`/`cookie_ref`).
+- FR-10.11 **Router/Enrich**: chỉ account `valid` được enqueue enrich; `validate --precheck-run
+  <runId>` ưu tiên inject cookie precheck → `authMode=cookie_reuse` nếu `/profile` hợp lệ,
+  fallback cold login nếu cookie hết hạn/challenge (`login_fallback`).
+- FR-10.12 **Pipeline CLI**: `pipeline run --accounts ...` chạy precheck → enrich valid →
+  sync Sheet; `pipeline status --run <id>` đọc ledger; dedupe Sheet/DB/ledger + trong file;
+  `--skip-lines 249` để bắt đầu dòng 250 theo yêu cầu nguồn.
+- FR-10.13 **Guard**: dừng precheck/pipeline khi `link > 15%`; burned-exit gate 3
+  `link/unable` với 0 password comparison trong 12 POST đầu → burn session, requeue dòng
+  chưa có verdict; gate cứng trước khi chạy full: 6/6 dòng có verdict xác định.
 
 ### FR-11. Proxy pool và SocksNode
 

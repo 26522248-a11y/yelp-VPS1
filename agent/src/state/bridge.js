@@ -47,7 +47,7 @@ const TRANSITIONS = {
 
 // Schema version this build writes. Migrations are orchestrated by _migrate()
 // so a bridge upgrade takes exactly ONE backup, whatever the gap.
-const TARGET_VERSION = 12;
+const TARGET_VERSION = 13;
 
 const JSON_COLS = ['payload_json', 'result_json', 'drift_json'];
 const PATCH_COLS = new Set([
@@ -339,6 +339,7 @@ class Bridge {
     this.migrateV5();
     this.migrateV6();
     this.migrateV7();
+    this.migrateV8();
   }
 
   // v6: permanent review history + persona/quarantine/category columns.
@@ -404,6 +405,58 @@ class Bridge {
     this._addColumn('review_history', 'geo_rank', 'INTEGER');
     this._addColumn('review_history', 'auth_mode', 'TEXT');
     this.db.exec('PRAGMA user_version=12');
+  }
+
+  // v8 (schema v13): fast-precheck ledger. Precheck results are the source
+  // of truth for the routing stage; cookies captured by the precheck worker
+  // are stored local-only for cookie-reuse enrichment and never exported.
+  migrateV8() {
+    if (this.schemaVersion() >= 13) return;
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS precheck_runs (
+        run_id TEXT PRIMARY KEY,
+        source TEXT,
+        started_at INTEGER NOT NULL,
+        finished_at INTEGER,
+        status TEXT NOT NULL DEFAULT 'running',
+        config_json TEXT,
+        totals_json TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS precheck_results (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        code TEXT,
+        attempts INTEGER NOT NULL DEFAULT 1,
+        proxy_ref TEXT,
+        latency_ms INTEGER,
+        token_ms INTEGER,
+        post_ms INTEGER,
+        zss_present INTEGER NOT NULL DEFAULT 0,
+        cookie_json TEXT,
+        cookie_saved_at INTEGER,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(run_id, email)
+      );
+      CREATE TABLE IF NOT EXISTS enrich_queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email TEXT NOT NULL,
+        precheck_run_id TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        enqueued_at INTEGER NOT NULL,
+        enriched_at INTEGER,
+        error TEXT,
+        UNIQUE(email, precheck_run_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_precheck_results_run ON precheck_results(run_id, verdict);
+      CREATE INDEX IF NOT EXISTS idx_precheck_results_email ON precheck_results(email);
+      CREATE INDEX IF NOT EXISTS idx_enrich_queue_status ON enrich_queue(status);
+      CREATE INDEX IF NOT EXISTS idx_enrich_queue_run ON enrich_queue(precheck_run_id);
+    `);
+    this.db.exec('PRAGMA user_version=13');
   }
 
   // Write (or refresh) the permanent history row for a completed pair.

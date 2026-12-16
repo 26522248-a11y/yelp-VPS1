@@ -480,7 +480,7 @@ class YelpAdapter {  constructor(opts = {}) {
   // Open the account's persistent profile and decide logged-in vs login-required
   // from /profile. The browser is returned to the caller so a login can happen in
   // the SAME window (no second Chrome).
-  async openProfile({ proxy, tz, locale, profileDir, ip, timeoutMs, readStats, email, blockHeavyAssets, skipSessionCheck, stagger }) {
+  async openProfile({ proxy, tz, locale, profileDir, ip, timeoutMs, readStats, email, blockHeavyAssets, skipSessionCheck, stagger, precheckCookies }) {
     let loginFarmMod;
     try { loginFarmMod = require('../browser/loginfarm'); }
     catch (e) {
@@ -511,6 +511,7 @@ class YelpAdapter {  constructor(opts = {}) {
     const budget = Math.max(5000, Number(timeoutMs || this.cfg.timeouts.profileCheckMs || 20000));
     const check = await loginFarmMod.checkProfileSession(B, {
       tz, locale, ip, timeoutMs: budget, readStats: !!readStats, blockHeavyAssets: !!blockHeavyAssets,
+      precheckCookies: Array.isArray(precheckCookies) ? precheckCookies : null,
     });
     return { browser: B, ...check };
   }

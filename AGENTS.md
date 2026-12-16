@@ -103,6 +103,8 @@ gọi LLM (đánh dấu `gen: deferred` để giữ bất biến 0 mạng).
 | `seed --alias A --text B` | job lẻ | không cần targets file |
 | `post --alias A --rating 5 --text B [--accounts f] [--dry-run]` | seed + chạy 1 bài | 1 chạm; `--text auto` = LLM viết |
 | `gen --alias A --count N [--out F] [--hint "..."]` | sinh N review theo 4 persona | không Chrome/DB; cần `LLM_API_KEY`; `--out` ghi `alias\|1\|rating\|text` |
+| `precheck --accounts f [--skip-lines N] [--limit N] [--workers 1-8] [--chunk N≤1000] [--no-dedupe] [--dry-run] [--reveal]` | fast credential precheck: warm-Chrome workers, 1 sticky GeoNode session/chunk, ledger SQLite + cookie capture | `--skip-lines 249` để bắt đầu dòng 250; verdict `valid/invalid/closed/link/unable/error`; guard dừng link >15%; không đánh dấu invalid cho link/unable |
+| `pipeline run [--accounts f] [--precheck-run id] [--skip-lines N] [--limit N] [--workers N] [--chunk N] [--concurrency N] [--no-sheet] [--reveal]` / `pipeline status --run id` | 2 tầng: precheck → enrich chỉ account valid (ưu tiên cookie_reuse, fallback login) → sync Sheet | `validate --precheck-run <id>` dùng cookie ledger; chỉ enrich queue valid; luôn sync/kiểm tra Sheet |
 | `validate [--email e \| --accounts f] [--limit N≤1000] [--concurrency 1..10] [--validate-proxies f] [--dry-run] [--no-sheet] [--force-cold] [--sync-geo] [--recheck] [--no-promote] [--full-assets]` | chỉ credential validation: login/reuse + enrich profile + auto geo/pin (50 bang + DC) | 1 dòng = 1 browser = 1 proxy A; mặc định `--accounts` 500 dòng, concurrency 1 (single); `--skip-validated` mặc định bật, `--recheck` để chạy lại; nick mới promote `tmp/validate-<sha1>` (strip cache) → `profiles/<sha1>`, `--no-promote` xoá tmp; `City, ST` ngoài metro lưu tz bang, không fallback NY; sheet batch 25 + cache OAuth; mask email/address mặc định (`--reveal`); tôn trọng pause/lock/infra gate; daemon đang sống → tự POST `/shutdown`, chạy xong tự spawn lại (kể cả lỗi) |
 | `batch --accounts f --targets f [--limit N] [--text auto] [--dry-run]` | seed + chạy batch | 1 chạm |
 | `run --limit N [--dry-run]` | chạy item `PENDING` | engine duy nhất |
@@ -198,7 +200,7 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
   4 persona theo weight: quick 25% (25-75 từ), standard 45% (75-160), detailed 20% (160-320),
   enthusiastic 10% (40-130, tối đa 2 dấu `!`). Validate theo style + chốt chống trùng
   (mở đầu cấm, cliché, 6 từ đầu, Jaccard ≥ 0.40). `batch --text auto` giới hạn `--limit <= 3`.
-- Schema: `user_version = 12`. `items` KHÔNG có `session_json`/`recon_json`; có bảng bất tử
+- Schema: `user_version = 13` (v13 thêm ledger `precheck_runs`/`precheck_results`/`enrich_queue`). `items` KHÔNG có `session_json`/`recon_json`; có bảng bất tử
   `review_history` (verdict created/already, latest_bucket, style/account_tier/geo_rank/auth_mode) + `accounts.persona_json`/
   `quarantined_at` + `targets.category`. Migration luôn tạo đúng 1 backup (tag `v<current>`).
   Auth nằm ở `accounts.session_json`.

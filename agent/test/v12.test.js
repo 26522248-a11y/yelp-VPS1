@@ -30,7 +30,7 @@ test('v11 -> v12 migration adds four attribution columns with exactly one backup
 
   b = new Bridge(file, {});
   try {
-    assert.equal(b.schemaVersion(), 12);
+    assert.equal(b.schemaVersion(), 13);
     const cols = b.db.prepare('PRAGMA table_info(review_history)').all().map(r => r.name);
     for (const col of ['style', 'account_tier', 'geo_rank', 'auth_mode']) assert.ok(cols.includes(col), col);
     const backups = fs.readdirSync(dir).filter(f => /^bridge\.db\.v\d+-backup-.*\.db$/.test(f));

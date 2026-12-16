@@ -1,0 +1,134 @@
+'use strict';
+// Offline coverage for the fast-precheck stage: v13 ledger migration,
+// source parsing/dedupe, verdict sanitization, and cookie ledger handling.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const { DatabaseSync } = require('node:sqlite');
+const { Bridge } = require('../src/state/bridge');
+const { parseAccountsFile } = require('../src/state/seed');
+const {
+  parseSourceAccounts, sanitizeVerdict, ledgerValidCredentials, ledgerRun,
+} = require('../src/precheck/run');
+const { tmpDir, runCli } = require('./helpers');
+
+test('schema v13 migration creates precheck ledger tables with one pre-migration backup', () => {
+  const dir = tmpDir('precheck-migrate');
+  const file = path.join(dir, 'bridge.db');
+  const raw = new DatabaseSync(file);
+  raw.exec(`
+    CREATE TABLE accounts (email TEXT PRIMARY KEY, pass TEXT, state TEXT, class TEXT, session_json TEXT,
+      cookie_at INTEGER, last_login_at INTEGER, last_ip TEXT, review_count INTEGER NOT NULL DEFAULT 0,
+      last_review_at INTEGER, last_action_at INTEGER, city TEXT, tz TEXT, locale TEXT, sticky_proxy_id TEXT,
+      profile_dir TEXT, age_days INTEGER, hidden_rate REAL, metro TEXT, proxy_session TEXT,
+      link_attempts INTEGER NOT NULL DEFAULT 0, strikes INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+      profile_json TEXT, home_address TEXT, profile_synced_at INTEGER, persona_json TEXT, quarantined_at INTEGER);
+    CREATE TABLE targets (alias TEXT PRIMARY KEY, biz TEXT, name TEXT, city TEXT, tz TEXT, hours_json TEXT,
+      review_count INTEGER DEFAULT 0, enriched_at INTEGER, last_action_at INTEGER, updated_at INTEGER NOT NULL, category TEXT);
+    CREATE TABLE items (id TEXT PRIMARY KEY, account TEXT NOT NULL, target TEXT NOT NULL, state TEXT NOT NULL,
+      idem_key TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+      mutated INTEGER NOT NULL DEFAULT 0, next_run_at INTEGER NOT NULL DEFAULT 0, payload_json TEXT,
+      result_json TEXT, drift_json TEXT, error_code TEXT, error_msg TEXT, created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL, UNIQUE(account,target), UNIQUE(idem_key));
+    CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE observer_checks (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL,
+      business_alias TEXT NOT NULL, review_encid TEXT NOT NULL, cohort_day INTEGER NOT NULL,
+      due_at INTEGER NOT NULL, checked_at INTEGER, bucket TEXT, raw_status TEXT, config_tag TEXT,
+      UNIQUE(review_encid, cohort_day));
+    CREATE TABLE review_history (account TEXT NOT NULL, target TEXT NOT NULL, biz TEXT, encid TEXT,
+      rating INTEGER, text_hash TEXT, verdict TEXT NOT NULL DEFAULT 'created', posted_at INTEGER NOT NULL,
+      latest_bucket TEXT, style TEXT, account_tier INTEGER, geo_rank INTEGER, auth_mode TEXT,
+      PRIMARY KEY (account, target));
+    INSERT INTO accounts(email, pass, state, updated_at) VALUES('keep@example.com','p','new',1);
+    PRAGMA user_version=12;
+  `);
+  raw.close();
+  const b = new Bridge(file, {});
+  try {
+    assert.equal(b.schemaVersion(), 13);
+    const tables = b.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all().map(r => r.name);
+    for (const t of ['precheck_runs', 'precheck_results', 'enrich_queue']) assert.ok(tables.includes(t), t);
+    const cols = b.db.prepare('PRAGMA table_info(precheck_results)').all().map(r => r.name);
+    for (const c of ['run_id', 'email', 'verdict', 'cookie_json', 'cookie_saved_at', 'zss_present']) assert.ok(cols.includes(c), c);
+    assert.equal(b.getAccount('keep@example.com').pass, 'p');
+    const backups = fs.readdirSync(dir).filter(f => /^bridge\.db\.v12-backup-.*\.db$/.test(f));
+    assert.equal(backups.length, 1, 'exactly one v12 backup');
+    const old = new DatabaseSync(path.join(dir, backups[0]), { readOnly: true });
+    try {
+      const oldTables = old.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name);
+      assert.ok(!oldTables.includes('precheck_results'), 'backup is pre-v13');
+    } finally { old.close(); }
+  } finally { b.close(); }
+});
+
+test('parseSourceAccounts starts at line skipLines+1, dedupes and respects limit', () => {
+  const dir = tmpDir('precheck-parse');
+  const file = path.join(dir, 'accounts.txt');
+  fs.writeFileSync(file, [
+    'old1@example.com:oldpass1',
+    'old2@example.com:oldpass2',
+    '# comment',
+    'A@Example.com:pass:with:colons',
+    'b@example.com:pb',
+    'a@example.com:duplicate',
+    'c@example.com:pc',
+  ].join('\n'));
+  const res = parseSourceAccounts(file, { skipLines: 2, limit: 0 });
+  assert.equal(res.rows.length, 3);
+  assert.equal(res.dupInFile, 1);
+  assert.equal(res.rows[0].email, 'A@Example.com');
+  assert.equal(res.rows[0].pass, 'pass:with:colons');
+  assert.equal(res.rows[0].line, 4);
+  assert.equal(res.rows[1].email, 'b@example.com');
+  assert.equal(res.rows[2].email, 'c@example.com');
+  assert.deepEqual(parseAccountsFile(file).slice(2).map(x => x.email), ['A@Example.com', 'b@example.com', 'a@example.com', 'c@example.com']);
+});
+
+test('sanitizeVerdict maps worker flags to ledger verdicts and never treats link/unable as invalid', () => {
+  assert.equal(sanitizeVerdict({ success: true }), 'valid');
+  assert.equal(sanitizeVerdict({ validated: true }), 'invalid');
+  assert.equal(sanitizeVerdict({ closed: true }), 'closed');
+  assert.equal(sanitizeVerdict({ link: true }), 'link');
+  assert.equal(sanitizeVerdict({ unable: true }), 'unable');
+  assert.equal(sanitizeVerdict({ verdict: 'link', validated: true }), 'link');
+  assert.equal(sanitizeVerdict({ verdict: 'valid', success: false }), 'error');
+  assert.equal(sanitizeVerdict({}), 'error');
+});
+
+test('ledger stores cookies only for valid rows and ledgerValidCredentials parses them', () => {
+  const dir = tmpDir('precheck-ledger');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const at = Date.now();
+    b.db.prepare('INSERT INTO precheck_runs(run_id,source,started_at,status,config_json,updated_at) VALUES(?,?,?,?,?,?)')
+      .run('run-1', 'accounts.txt', at, 'done', JSON.stringify({ workers: 1 }), at);
+    const ins = b.db.prepare(`INSERT INTO precheck_results(run_id,email,verdict,code,attempts,latency_ms,zss_present,cookie_json,cookie_saved_at,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
+    const cookies = [{ name: 'zss', value: 'SECRET_VALUE', domain: '.yelp.com', path: '/', secure: true }];
+    ins.run('run-1', 'v@example.com', 'valid', 'OK', 1, 1900, 1, JSON.stringify(cookies), at, at, at);
+    ins.run('run-1', 'i@example.com', 'invalid', 'BADPASSWORD', 1, 1900, 0, null, null, at, at);
+    ins.run('run-1', 'l@example.com', 'link', 'MAGIC_LINK', 1, 1900, 0, JSON.stringify(cookies), at, at, at);
+    const creds = ledgerValidCredentials({ bridge: b }, 'run-1');
+    assert.equal(creds.size, 1);
+    assert.deepEqual(creds.get('v@example.com').cookies, cookies);
+    const info = ledgerRun({ bridge: b }, 'run-1');
+    assert.equal(info.rows.length, 3);
+    assert.equal(info.status, 'done');
+  } finally { b.close(); }
+});
+
+test('precheck CLI dry-run selects with skip-lines/dedupe and outputs no secrets', () => {
+  const dir = tmpDir('precheck-cli-dry');
+  const file = path.join(dir, 'accounts.txt');
+  fs.writeFileSync(file, ['skip@example.com:old','one@example.com:secret-one','two@example.com:secret-two','one@example.com:dup'].join('\n'));
+  const res = runCli(['precheck', '--accounts', file, '--skip-lines', '1', '--limit', '2', '--no-dedupe', '--dry-run', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.json.summary.mode, 'precheck');
+  assert.equal(res.json.summary.selected, 2);
+  assert.ok(!res.stdout.includes('secret-one'));
+  assert.ok(!res.stdout.includes('secret-two'));
+  assert.ok(!res.stdout.includes('old'));
+  assert.deepEqual(res.json.data.rows.map(r => r.email), ['o***@example.com', 't***@example.com']);
+  assert.equal(res.json.data.skippedDedupe.internal, 1);
+});

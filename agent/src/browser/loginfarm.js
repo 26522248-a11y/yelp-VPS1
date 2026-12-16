@@ -609,6 +609,7 @@ const PROFILE_STATE_JS = `(() => {  const nav = (performance.getEntriesByType('n
 })()`;
 
 async function checkProfileSession(B, o = {}) {
+  // o.precheckCookies: optional array of CDP-style Yelp cookies captured by precheck.
   const t0 = Date.now();
   const budget = Math.max(2000, Number(o.timeoutMs || 20000));
   const left = () => budget - (Date.now() - t0);
@@ -633,6 +634,24 @@ async function checkProfileSession(B, o = {}) {
     lane.sid = a && a.result && a.result.sessionId;
     if (!lane.sid) return { loggedIn: false, loginRequired: false, reason: 'no_lane', state: snapshot() };
     await withDeadline(setupTab(B, lane, { tz: o.tz, locale: o.locale, assets: true, blockHeavyAssets: o.blockHeavyAssets === true }), Math.min(10000, left()));
+
+    // Precheck cookie reuse: seed the (already authenticated) Yelp cookie jar
+    // before the first navigation. If Yelp rejects/expires it, the normal
+    // profile-check path redirects to login and the caller falls back to login.
+    if (Array.isArray(o.precheckCookies) && o.precheckCookies.length) {
+      for (const c of o.precheckCookies) {
+        if (!c || !c.name || c.value === undefined || c.value === null || c.value === '') continue;
+        const params = {
+          name: String(c.name), value: String(c.value),
+          domain: c.domain ? String(c.domain) : '.yelp.com',
+          path: c.path ? String(c.path) : '/',
+          secure: c.secure !== false,
+          httpOnly: !!c.httpOnly,
+        };
+        if (Number.isFinite(Number(c.expires)) && Number(c.expires) > 0) params.expires = Number(c.expires);
+        try { await withDeadline(B.sendS(lane, 'Network.setCookie', params), 1500); } catch (e) { /* best effort per cookie */ }
+      }
+    }
 
     // Navigate once. Page.navigate is bounded: a hung CDP must not block recon.
     await withDeadline(B.sendS(lane, 'Page.navigate', { url: 'https://www.yelp.com/profile' }), Math.min(8000, left()));

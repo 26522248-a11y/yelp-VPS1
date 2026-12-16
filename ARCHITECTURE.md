@@ -151,3 +151,18 @@ spreadsheet chưa share cho `client_email`). Nick `state=valid` chưa có dòng 
 append; tab `Bài đăng` tự tạo, 1 dòng/review (encid) và update bucket/link sau observer.
 Telegram review events (`review_done`/`review_already`/`review_nr`/`review_removed`) được
 gửi sau khi Chrome đóng.
+
+## 11.1 Fast precheck 2 tầng (schema v13)
+
+- `src/precheck/worker.js` + `bw-blocklist.js`: warm Chrome worker port từ repo
+  `yelp-credential-validation` — mint hCaptcha token + encoded login POST, 1 sticky
+  GeoNode session/chunk 250 dòng, capture cookie jar chỉ khi `valid` (`success:true` +
+  `zss>=20` + `GET /profile` 200); public output redacted, cookie đi qua secret file tạm
+  rồi import vào ledger và xoá.
+- `src/precheck/run.js`: orchestrate waves (`--workers` mặc định 2), proxy health probe,
+  dedupe Sheet/DB/ledger/file, ghi `precheck_runs`/`precheck_results`/`enrich_queue`, guard
+  `link > 15%`; verdict `link/unable/error` không bao giờ map thành invalid.
+- `validate --precheck-run <runId>` inject cookie precheck vào CDP trước `/profile`; nếu
+  session hợp lệ đánh dấu `authMode=cookie_reuse`, nếu không fallback login thường.
+- CLI `pipeline run` = precheck → enrich chỉ queue valid → sync Sheet; `pipeline status`
+  đọc ledger. Schema `user_version=13` (backup tự động v12 trước migration).

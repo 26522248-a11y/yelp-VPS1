@@ -14,7 +14,7 @@ const { Seeder } = require('../src/state/seed');
 test('fresh bridge is schema v11 with a permanent review_history table', () => {
   const b = new Bridge(':memory:', {});
   try {
-    assert.equal(b.schemaVersion(), 12);
+    assert.equal(b.schemaVersion(), 13);
     const tables = b.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(r => r.name);
     assert.ok(tables.includes('review_history'));
     const cols = b.db.prepare('PRAGMA table_info(review_history)').all().map(r => r.name);
@@ -184,7 +184,7 @@ test('migrate v9 -> v12 creates exactly one backup and backfills 3 history rows'
 
   const b = new Bridge(file, {});
   try {
-    assert.equal(b.schemaVersion(), 12);
+    assert.equal(b.schemaVersion(), 13);
     assert.equal(Number(b.db.prepare('SELECT COUNT(*) n FROM review_history').get().n), 3);
     const verdicts = b.db.prepare('SELECT account,verdict FROM review_history ORDER BY account').all();
     assert.deepEqual(verdicts.map(r => r.verdict), ['created', 'already', 'created']);

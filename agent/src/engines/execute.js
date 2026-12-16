@@ -908,7 +908,9 @@ class ExecuteEngine {
           proxy, tz: loginTz, locale: loginLocale, profileDir: workDir,
           ip: proxy && proxy.key, email: acc.email,
           timeoutMs: Math.max(5000, checkMs - 20000), readStats: true, seed: acc.email,
-          blockHeavyAssets, skipSessionCheck: !usePersistent, stagger,
+          blockHeavyAssets, stagger,
+          skipSessionCheck: !usePersistent && !(opts && Array.isArray(opts.precheckCookie) && opts.precheckCookie.length),
+          precheckCookies: opts && Array.isArray(opts.precheckCookie) ? opts.precheckCookie : null,
         });
         let opened = null;
         try {
@@ -921,7 +923,7 @@ class ExecuteEngine {
         if (opened) {
           trackBrowser(opened.browser || null);
           if (!forceCold && opened.loggedIn && hasCookies(opened.session)) {
-            authMode = 'reused';
+            authMode = opts && Array.isArray(opts.precheckCookie) && opts.precheckCookie.length ? 'cookie_reuse' : 'reused';
             const ctx = this._ctxFor({ proxy, acc, cookies: opened.session.cookies, userAgent: opened.session.ua });
             ctx.ip = opened.session.ip || '';
             this.bridge.upsertAccount({
