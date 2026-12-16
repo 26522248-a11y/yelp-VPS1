@@ -78,16 +78,21 @@ const CHROME = process.env.CHROME || 'C:\\Program Files\\Google\\Chrome\\Applica
 // Defaults bake in the clean-reference (may-a) parity values so daemons/CLI launched from any
 // shell/service apply them even when the FP_* env vars are absent; set FP_PARITY=0 to disable.
 const FP_DISABLED = process.env.FP_PARITY === '0';
+// Ignore legacy broken env values (Chrome 158/1024x768/pointer-spoof) left by old helper scripts.
+const FP_LEGACY_ENV = process.env.FP_UA_VER === '158' || process.env.FP_SCREEN === '1024x768x892x553';
+const FP_ENV = FP_LEGACY_ENV ? {} : process.env;
 const FP = FP_DISABLED ? { hc: '', dm: '', tp: '', outer: '', screen: '', uaVer: '', uaFull: '', uaPlatformVer: '', blink: '' } : {
-  hc: process.env.FP_HC || '2',
-  dm: process.env.FP_DM || '4',
-  tp: process.env.FP_TP !== undefined && process.env.FP_TP !== '' ? process.env.FP_TP : '0',
-  outer: process.env.FP_OUTER || '900x700',
-  screen: process.env.FP_SCREEN || '1024x768x892x553',
-  uaVer: process.env.FP_UA_VER || '158',
-  uaFull: process.env.FP_UA_FULL || '158.0.8127.109',
-  uaPlatformVer: process.env.FP_UA_PLATFORM_VER || '12.0.0',
-  blink: process.env.FP_BLINK || 'availablePointerTypes=1,primaryPointerType=1,availableHoverTypes=1,primaryHoverType=1',
+  hc: FP_ENV.FP_HC || '2',
+  dm: FP_ENV.FP_DM || '4',
+  tp: FP_ENV.FP_TP !== undefined && FP_ENV.FP_TP !== '' ? FP_ENV.FP_TP : '0',
+  outer: FP_ENV.FP_OUTER || '900x700',
+  screen: FP_ENV.FP_SCREEN || '1920x1080x884x549',
+  uaVer: FP_ENV.FP_UA_VER || '159',
+  uaFull: FP_ENV.FP_UA_FULL || '159.0.8154.59',
+  uaPlatformVer: FP_ENV.FP_UA_PLATFORM_VER || '12.0.0',
+  // Never spoof pointer/hover through Blink: "pointer:none"/"hover:none" is a bot
+  // signal and made every exit answer link_device. Leave empty = native desktop pointer.
+  blink: FP_ENV.FP_BLINK && FP_ENV.FP_BLINK !== 'availablePointerTypes=1,primaryPointerType=1,availableHoverTypes=1,primaryHoverType=1' ? FP_ENV.FP_BLINK : '',
 };
 
 function relay(ref, live) {
@@ -137,7 +142,13 @@ async function openBrowser(o = {}) {
   const rl = relay(ref, live);
   if (await listen(rl, 0)) { try { rl.close(); } catch (e) {} throw new Error('relay listen fail'); }
   const LP = Number((/** @type {any} */ (rl.address()) || {}).port || 0);
-  const [WIN_W, WIN_H] = windowSizeFor(o.seed || o.profileDir || o.proxy || 'default');
+  // With fingerprint-parity active, Chrome's real window must fit the spoofed
+  // screen/outer size. Reference identity: 1920x1080 screen, 900x700 window.
+  let [WIN_W, WIN_H] = windowSizeFor(o.seed || o.profileDir || o.proxy || 'default');
+  if (!FP_DISABLED && FP.outer) {
+    const oo = FP.outer.split('x').map(Number);
+    if (oo.length === 2 && oo.every(Number.isFinite) && oo[0] > 0 && oo[1] > 0) { WIN_W = oo[0]; WIN_H = oo[1]; }
+  }
   const udd = o.profileDir
     ? path.resolve(o.profileDir)
     : path.join(os.tmpdir(), 'yfarm-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5));
@@ -491,9 +502,9 @@ async function setupTab(B, lane, o) {
         userAgent: `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${v}.0.0.0 Safari/537.36`,
         acceptLanguage: 'en-US,en', platform: 'Win32',
         userAgentMetadata: {
-          brands: [{ brand: 'Chromium', version: v }, { brand: 'Not.A/Brand', version: '24' }, { brand: 'Google Chrome', version: v }],
-          fullVersionList: [{ brand: 'Chromium', version: full }, { brand: 'Not.A/Brand', version: '24.0.0.0' }, { brand: 'Google Chrome', version: full }],
-          fullVersion: full, platform: 'Windows', platformVersion: FP.uaPlatformVer || '10.0.0', architecture: 'x86', model: '', mobile: false, bitness: '64', wow64: false,
+          brands: [{ brand: 'Google Chrome', version: v }, { brand: 'Not/A)Brand', version: '8' }, { brand: 'Chromium', version: v }],
+          fullVersionList: [{ brand: 'Google Chrome', version: full }, { brand: 'Not/A)Brand', version: '8.0.0.0' }, { brand: 'Chromium', version: full }],
+          fullVersion: full, platform: 'Windows', platformVersion: FP.uaPlatformVer || '12.0.0', architecture: 'x86', model: '', mobile: false, bitness: '64', wow64: false,
         },
       });
     } catch (e) {}

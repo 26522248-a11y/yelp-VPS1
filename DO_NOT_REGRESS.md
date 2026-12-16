@@ -1,0 +1,67 @@
+# DO NOT REGRESS — các phần đã fix cứng (không được đụng lại)
+
+Ngày fix: 2026-12-16, máy B (`C:\Users\remote\Documents\Default Project\yelp-VPS1`).
+Lý do: trước fix, precheck/validate bị `link_device` (magic link) 100%; sau fix canary 6 row
+cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
+
+> Nếu buộc phải sửa các mục dưới đây: chạy lại
+> `node agent/bin/cli.js precheck --accounts <file6row> --limit 6 --workers 1 --chunk 6 --no-dedupe --json`
+> và yêu cầu `link=0 error=0`, toàn bộ 6 row có verdict thật. Không được revert các mục này.
+
+## 1. Fingerprint parity (worker.js + loginfarm.js) — KHÓA
+
+- Defaults bắt buộc phải là:
+  - `hc=2`, `dm=4`, `tp=0`
+  - `outer=900x700`, `screen=1920x1080x884x549` (screen 1920x1080, viewport 884x549)
+  - `uaVer=159`, `uaFull=159.0.8154.59`, `uaPlatformVer=12.0.0`
+  - `blink=''` — **không bao giờ spoof pointer/hover qua Blink**
+  - UA-CH brands đúng thứ tự: `Google Chrome <v>`, `Not/A)Brand 8`, `Chromium <v>`;
+    fullVersionList `Google Chrome <full>`, `Not/A)Brand 8.0.0.0`, `Chromium <full>`.
+- `FP_LEGACY_ENV`: bỏ qua bộ env cũ `FP_UA_VER=158` / `FP_SCREEN=1024x768x892x553`.
+  Không xoá guard này.
+- `FP_BLINK=availablePointerTypes=1,primaryPointerType=1,availableHoverTypes=1,primaryHoverType=1`
+  từng làm page báo `pointer:none` / `hover:none` (bot signal) → mọi exit trả `link_device`.
+  Không set lại env này; đã xoá toàn bộ biến `FP_*` khỏi HKCU Environment của user `remote` trên B.
+- Fingerprint sau fix phải thấy trong `event:"fp"`:
+  `hc:2, dm:4, tp:0, sw:1920, sh:1080, iw:884, ih:549, ow:900, oh:700, ua:...Chrome/159.0.0.0, ptr:false`.
+
+## 2. Precheck canary contract (precheck/run.js + precheck/worker.js) — KHÓA
+
+- `run.js` prepend 1 credential canary (email đã biết `invalid`) vào đầu mỗi chunk,
+  truyền `CANARY_FIRST=1` cho worker.
+- `byEmail` chỉ được nhận credential row thật: `!r.event && r.email && r.i != null`.
+  **Không được** cho event kiểu `row_unresolved` (cũng có field `email`) vào `byEmail` —
+  nó ghi đè verdict canary thành `error`.
+- `canaryClean` chỉ được coi là sạch khi verdict thuộc `invalid | valid | closed`.
+  `link_device`, `link_delivery`, `unable`, `error` (route noise) đều phải **reject session**,
+  giữ nguyên pending rows + attempt count của rows thật, và lấy exit mới.
+- Worker khi `CANARY_FIRST && i === 0`:
+  - route noise không giải quyết được → `abandonReason='canary_route_noise'`, `blocked=true`, dừng ngay
+    (không post real rows).
+  - mọi kết quả không phải comparison (`invalid/valid/closed`) → gate `canary_not_clean`,
+    `blocked=true`, dừng ngay sau 1 POST canary.
+- Gate burn của worker phải dựa trên `recentOutcomes` (decision thật, không tính retry route):
+  - `no_comparison_link2`: ≥2 decision, 2 `link_device`, `comparisons===0`
+  - `early_no_comparison`: `posted 4..30`, `comparisons===0`, `linkDevice+unable >= 3`
+  - `link_ratio`: ≥5 decision, tỉ lệ `link_device` ≥ 60%
+  - `link_streak`: ≥4 liên tiếp
+- **Không được** quay lại gate `posted<=2 linkDevice>=1` / `posted<=6 linkDevice>=2` /
+  `posted 4..12` / `rolling recentOutcomes>=12` kiểu cũ: `posted` bị đội bởi route-noise retries
+  nên session có 4 `link_device` + 0 comparison vẫn `blocked:false`, bị reuse cho job sau
+  (lỗi cũ session `a7c9dddf#2` dùng cho job 2/3/4).
+- `reuseSession` chỉ được bật khi `!blockedSummary && res.code === 0 && canaryClean`.
+
+## 3. Retry / timeout — KHÓA
+
+- `MAX_SESSION_BURNS = 30` (thay cho stop cũ 5/8). GeoNode fresh session hay bị burn vài lần liên tiếp;
+  không được hạ xuống 5/8.
+- `agent/src/cli/context.js` timeout `precheck` tối thiểu `1200000ms` (20 phút), không quay lại 291s
+  (công thức cũ `waves*(150000+...)` = 291s với limit 6/chunk 6 làm chết run giữa lúc retry).
+
+## 4. Kiểm chứng sau fix
+
+- Canary 6 row trên B: `valid=1 invalid=5 closed=0 link=0 error=0`, `sessionBurns=3`, `rowsRequeued=1`.
+- `node --test agent/test/precheck.test.js` pass 5/5.
+- File bằng chứng: `_local/runs/pre-20261216152637-67b1ca/report.json`.
+- Full test suite còn 7 fail nền do môi trường (Google sheet / Fusion / observer integration), không phải
+  lỗi precheck; không sửa/xoá test để che các fail đó.

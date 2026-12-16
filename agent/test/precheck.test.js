@@ -13,7 +13,7 @@ const {
 } = require('../src/precheck/run');
 const { tmpDir, runCli } = require('./helpers');
 
-test('schema v13 migration creates precheck ledger tables with one pre-migration backup', () => {
+test('schema v14 migration creates precheck ledger/session tables with one pre-migration backup', () => {
   const dir = tmpDir('precheck-migrate');
   const file = path.join(dir, 'bridge.db');
   const raw = new DatabaseSync(file);
@@ -46,9 +46,9 @@ test('schema v13 migration creates precheck ledger tables with one pre-migration
   raw.close();
   const b = new Bridge(file, {});
   try {
-    assert.equal(b.schemaVersion(), 13);
+    assert.equal(b.schemaVersion(), 14);
     const tables = b.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all().map(r => r.name);
-    for (const t of ['precheck_runs', 'precheck_results', 'enrich_queue']) assert.ok(tables.includes(t), t);
+    for (const t of ['precheck_runs', 'precheck_results', 'enrich_queue', 'precheck_sessions']) assert.ok(tables.includes(t), t);
     const cols = b.db.prepare('PRAGMA table_info(precheck_results)').all().map(r => r.name);
     for (const c of ['run_id', 'email', 'verdict', 'cookie_json', 'cookie_saved_at', 'zss_present']) assert.ok(cols.includes(c), c);
     assert.equal(b.getAccount('keep@example.com').pass, 'p');
@@ -89,9 +89,12 @@ test('sanitizeVerdict maps worker flags to ledger verdicts and never treats link
   assert.equal(sanitizeVerdict({ success: true }), 'valid');
   assert.equal(sanitizeVerdict({ validated: true }), 'invalid');
   assert.equal(sanitizeVerdict({ closed: true }), 'closed');
-  assert.equal(sanitizeVerdict({ link: true }), 'link');
+  assert.equal(sanitizeVerdict({ link: true }), 'link_device');
+  assert.equal(sanitizeVerdict({ link: true, linkKind: 'delivery' }), 'link_delivery');
+  assert.equal(sanitizeVerdict({ verdict: 'link_device' }), 'link_device');
+  assert.equal(sanitizeVerdict({ verdict: 'link_delivery' }), 'link_delivery');
   assert.equal(sanitizeVerdict({ unable: true }), 'unable');
-  assert.equal(sanitizeVerdict({ verdict: 'link', validated: true }), 'link');
+  assert.equal(sanitizeVerdict({ verdict: 'link', validated: true }), 'link_device');
   assert.equal(sanitizeVerdict({ verdict: 'valid', success: false }), 'error');
   assert.equal(sanitizeVerdict({}), 'error');
 });

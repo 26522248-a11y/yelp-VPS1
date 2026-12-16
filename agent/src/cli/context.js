@@ -78,7 +78,10 @@ function hardTimeoutFor(parsed, cfg) {
     const chunks = Math.ceil(n / chunk);
     const waves = Math.ceil(chunks / workers);
     const computed = waves * (150000 + Math.min(chunk, n) * 3500) + 120000;
-    return Math.min(Number(cfg.timeouts.maxCommandMs || 7200000), Math.max(Number(cfg.timeouts.commandMs || 120000), computed));
+    // GeoNode fresh sessions can be burned several times in a row before a clean
+    // exit appears; each rejected session costs a Chrome launch + canary POST.
+    // Give precheck at least 20 minutes so a run is not killed at 291 s mid-retry.
+    return Math.min(Number(cfg.timeouts.maxCommandMs || 7200000), Math.max(Number(cfg.timeouts.commandMs || 120000), 1200000, computed));
   }
   if (cmd === 'pipeline') {
     return Math.min(Number(cfg.timeouts.maxCommandMs || 7200000), Math.max(Number(cfg.timeouts.commandMs || 120000), 3600000));

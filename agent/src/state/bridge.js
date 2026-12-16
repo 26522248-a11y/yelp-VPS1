@@ -47,7 +47,7 @@ const TRANSITIONS = {
 
 // Schema version this build writes. Migrations are orchestrated by _migrate()
 // so a bridge upgrade takes exactly ONE backup, whatever the gap.
-const TARGET_VERSION = 13;
+const TARGET_VERSION = 14;
 
 const JSON_COLS = ['payload_json', 'result_json', 'drift_json'];
 const PATCH_COLS = new Set([
@@ -340,6 +340,7 @@ class Bridge {
     this.migrateV6();
     this.migrateV7();
     this.migrateV8();
+    this.migrateV9();
   }
 
   // v6: permanent review history + persona/quarantine/category columns.
@@ -457,6 +458,42 @@ class Bridge {
       CREATE INDEX IF NOT EXISTS idx_enrich_queue_run ON enrich_queue(precheck_run_id);
     `);
     this.db.exec('PRAGMA user_version=13');
+  }
+
+  // v9 (schema v14): per-session proxy/link quality ledger for precheck.
+  migrateV9() {
+    if (this.schemaVersion() >= 14) return;
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS precheck_sessions (
+        session_ref TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        exit_ip_hash TEXT,
+        country TEXT,
+        state TEXT,
+        city TEXT,
+        tz TEXT,
+        isp TEXT,
+        asn TEXT,
+        ipv4 INTEGER NOT NULL DEFAULT 1,
+        mobile INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'clean',
+        abandon_reason TEXT,
+        posts INTEGER NOT NULL DEFAULT 0,
+        comparisons INTEGER NOT NULL DEFAULT 0,
+        link_device INTEGER NOT NULL DEFAULT 0,
+        link_delivery INTEGER NOT NULL DEFAULT 0,
+        route_noise INTEGER NOT NULL DEFAULT 0,
+        tokfail INTEGER NOT NULL DEFAULT 0,
+        bytes INTEGER NOT NULL DEFAULT 0,
+        page_loads INTEGER NOT NULL DEFAULT 1,
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_precheck_sessions_run ON precheck_sessions(run_id, status);
+      CREATE INDEX IF NOT EXISTS idx_precheck_sessions_exit ON precheck_sessions(exit_ip_hash);
+    `);
+    this.db.exec('PRAGMA user_version=14');
   }
 
   // Write (or refresh) the permanent history row for a completed pair.

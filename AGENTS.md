@@ -200,7 +200,7 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
   4 persona theo weight: quick 25% (25-75 từ), standard 45% (75-160), detailed 20% (160-320),
   enthusiastic 10% (40-130, tối đa 2 dấu `!`). Validate theo style + chốt chống trùng
   (mở đầu cấm, cliché, 6 từ đầu, Jaccard ≥ 0.40). `batch --text auto` giới hạn `--limit <= 3`.
-- Schema: `user_version = 13` (v13 thêm ledger `precheck_runs`/`precheck_results`/`enrich_queue`). `items` KHÔNG có `session_json`/`recon_json`; có bảng bất tử
+- Schema: `user_version = 14` (v13 ledger `precheck_runs`/`precheck_results`/`enrich_queue`; v14 thêm `precheck_sessions`, probe exit IPv4/US/tz + body-aware link gate/requeue). `items` KHÔNG có `session_json`/`recon_json`; có bảng bất tử
   `review_history` (verdict created/already, latest_bucket, style/account_tier/geo_rank/auth_mode) + `accounts.persona_json`/
   `quarantined_at` + `targets.category`. Migration luôn tạo đúng 1 backup (tag `v<current>`).
   Auth nằm ở `accounts.session_json`.
@@ -264,3 +264,23 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
 | `_local/archive/` | dữ liệu lịch sử đóng băng |
 
 `config.yaml` không chứa secret. Lịch sử code cũ: tag `archive/pre-cleanup-c1b0dec`.
+
+## 11. KHÓA CỨNG — các phần đã fix magic-link (KHÔNG ĐƯỢC ĐỤNG)
+
+Chi tiết đầy đủ: `DO_NOT_REGRESS.md`. Tuyệt đối không revert các mục sau:
+
+- **Fingerprint parity** (`precheck/worker.js` + `browser/loginfarm.js`): giữ defaults
+  `hc=2, dm=4, tp=0, outer=900x700, screen=1920x1080x884x549, uaVer=159, uaFull=159.0.8154.59,
+  uaPlatformVer=12.0.0, blink=''`; giữ UA-CH brands Google Chrome/Not/A)Brand 8/Chromium;
+  giữ `FP_LEGACY_ENV` bỏ qua env cũ 158/1024x768. Không spoof pointer/hover qua Blink, không set
+  lại `FP_*` trong HKCU Environment user `remote`.
+- **Precheck canary** (`precheck/run.js` + `precheck/worker.js`): canary phải là credential row thật
+  (`byEmail` lọc `!r.event`); chỉ `invalid|valid|closed` là sạch; route-noise/link_device/
+  link_delivery/unable/error đều reject session, giữ nguyên pending rows + attempts. Worker
+  `CANARY_FIRST` phải abort sau 1 POST nếu canary không sạch.
+- **Burn gate** phải dùng decision thật (`recentOutcomes`), không dùng `posted`; giữ các gate
+  `no_comparison_link2`, `early_no_comparison`, `link_ratio`, `link_streak` và
+  `reuseSession` chỉ khi `!blockedSummary && res.code===0 && canaryClean`.
+- **Retry/timeout**: giữ `MAX_SESSION_BURNS=30`; timeout precheck trong `cli/context.js` tối thiểu
+  `1200000ms` (không quay lại 291s).
+- Sau mọi thay đổi precheck phải chạy canary 6 row và yêu cầu `link=0 error=0`, đủ 6 verdict thật.

@@ -1219,6 +1219,9 @@ async function cmdPrecheck(ctx) {
     reveal: !!f.reveal,
     linkStopPct: f.linkStopPct != null ? Number(f.linkStopPct) : 0.15,
     runId: f.runId || null,
+    maxAttempts: f.maxAttempts != null ? Number(f.maxAttempts) : 3,
+    reloadEvery: f.reloadEvery != null ? Number(f.reloadEvery) : 100,
+    pace: f.pace != null ? Number(f.pace) : 0,
   };
   if (opts.dryRun) {
     const res = await runPrecheck(ctx, opts);
@@ -1283,6 +1286,12 @@ async function cmdPrecheck(ctx) {
         skippedDedupe: res.skippedDedupe, ...res.counts, definitive: res.definitive,
         nonDefinitive: res.counts.link + res.counts.unable + res.counts.error,
         verdictComplete: res.verdictComplete, stopReason: res.stopReason,
+        raw: res.raw, real: res.real, canary: res.canary, probes: res.probes,
+        sessionBurns: res.sessionBurns, rowsRequeued: res.rowsRequeued,
+        bytesPerPost: res.totals ? res.totals.bytesPerPost : 0,
+        bytesPerVerdict: res.totals ? res.totals.bytesPerVerdict : null,
+        bytesPerValid: res.totals ? res.totals.bytesPerValid : null,
+        rawDeviceLinkRate: res.totals ? res.totals.rawDeviceLinkRate : null,
         workers: opts.workers, chunk: opts.chunk, elapsedMs: res.elapsedMs,
         daemonStopped: daemonWasUp ? 'yes' : 'no',
         daemonRestarted: daemonWasUp ? (daemonRestart && daemonRestart.ok ? 'yes' : 'no') : 'no',
@@ -1292,7 +1301,7 @@ async function cmdPrecheck(ctx) {
         runId: res.runId, dir: res.dir, verdictComplete: res.verdictComplete,
         stopReason: res.stopReason, counts: res.counts, skippedDedupe: res.skippedDedupe,
         rows: res.rows.map(r => ({ ...r, email: !!f.reveal ? r.email : maskEmail(r.email) })),
-        chunks: res.chunkSummaries, daemonStopped: daemonWasUp, daemonRestart,
+        chunks: res.chunkSummaries, sessions: res.sessions, daemonStopped: daemonWasUp, daemonRestart,
       },
       next: [
         `node agent/bin/cli.js pipeline run --accounts <file> --precheck-run ${res.runId || '<runId>'} --json`,
@@ -1342,6 +1351,7 @@ async function cmdPipeline(ctx) {
           accounts: f.accounts, limit: f.limit, workers: f.workers, chunk: f.chunk,
           skipLines: f.skipLines, noDedupe: f.noDedupe, reveal: f.reveal,
           linkStopPct: f.linkStopPct, runId: f.runId,
+          maxAttempts: f.maxAttempts, reloadEvery: f.reloadEvery, pace: f.pace,
         },
       },
     });
