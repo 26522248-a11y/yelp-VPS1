@@ -323,3 +323,10 @@ Chi tiết đầy đủ: `DO_NOT_REGRESS.md`. Tuyệt đối không revert các 
 - Khong doi lai hardcode GeoNode lam mac dinh; khong dua bi mat/API key vao stdout/log/report.
 - `mint` poll cap phai >= 12s (`n>60`, 200ms) vi exit SocksNode sach co the mat ~7s; callbacks loi van fail-fast.
 - Verify: `pre-20261216183409-f4579d` (`provider=socksnode`, 10 row, `invalid=9 closed=1 link=0 error=0`, 175s, burns=8); test `precheck.test.js` 6/6.
+
+## 12. Precheck screen/availHeight parity (KHOA)
+
+- **Khong dung CDP `Emulation.setDeviceMetricsOverride` trong precheck worker**: no lam `screen.availHeight === screen.height` (mat taskbar), Yelp/DataDome tra route-noise/403 100% canary (30 burn, 0 verdict). Da test metrics-on burn 3/3, metrics-off clean 5/5.
+- Giu parity screen 1920x1080x884x549 outer 900x700 hc=2 dm=4 tp=0/UA-CH bang JS `Screen.prototype` width/height/availWidth/availHeight (`availHeight = screenHeight - 40 = 1040`), khong dung device metrics override.
+- Verify B: 5 row that dong 452-456 `pre-20261216194746-62f589` invalid=4 closed=1 error=0 link=0 (97s, 2 burn); 10 row dong 452-461 `pre-20261216194938-e29323` invalid=9 closed=1 error=0 link=0 sessionBurns=0 (63s). Test precheck 7/7.
+- Khong revert fix nay; neu sau nay muon tinh chinh screen geometry phai test lai `fp` event co `aw=1920, ah=1040` va canary clean truoc khi commit.

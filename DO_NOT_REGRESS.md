@@ -118,3 +118,18 @@ cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
   - Truoc do 1 row `pre-20261216183121-0bc1ef`: `provider=socksnode, invalid=1, link=0, error=0, burns=0`.
   - `node --test agent/test/precheck.test.js`: pass 6/6.
 - So voi GeoNode (30 burn lien tiep 0/10 verdict, 6-7 phut, ~4MB): SocksNode top-up cho verdict that trong ~3 phut; van can pool sach/rotated token, khong dua canary ve account that.
+
+## 3.8. Precheck screen parity: KHONG dung CDP setDeviceMetricsOverride - KHOA (2026-12-16)
+
+- Root cause cua canary route-noise/403 hang loat (0/5, 0/10, 30 burn): `agent/src/precheck/worker.js` goi CDP `Emulation.setDeviceMetricsOverride` trong `setupTab`. Chrome khi do dat `screen.availWidth === screen.width` va `screen.availHeight === screen.height` (khong co taskbar), trong khi desktop that co `availHeight = height - 40` (vd 1920x1080 -> availHeight 1920x1040). Yelp/DataDome soft-block moi exit: tra HTTP 200 body `{"errors":["We had some trouble sending a login link to ..."]}` tren encoded path, roi magic-link/403 tren canonical -> canary reject 100%, burn het 30 session.
+- Da xac minh bang thi nghiem tren A: cung exit/token, metrics-on (availHeight=1080=height) burn 3/3; metrics-off (availHeight=1040) clean 5/5 verdict, 0 burn. Thu force `hv=true,dark=true`, doi domain canary, fresh canary email/exit, lifetime-30, skip UA, skip JS -> van burn; chi bo `Emulation.setDeviceMetricsOverride` la sach.
+- Fix trong `worker.js`:
+  - **Khong goi `Emulation.setDeviceMetricsOverride`** trong precheck worker (khong them lai duoi bat ky hinh thuc nao).
+  - Giu fingerprint parity `screen 1920x1080`, `inner 884x549`, `outer 900x700`, `hc=2`, `dm=4`, `tp=0`, UA/UA-CH brands giu nguyen: override `Screen.prototype` `width/height/availWidth/availHeight` bang JS (`Page.addScriptToEvaluateOnNewDocument`), voi `availWidth=screenWidth`, `availHeight=screenHeight-40` (1040) de khong bao gio bang chieu cao man hinh.
+  - `fp` event log them `aw`/`ah` de kiem tra; ky vong `sw=1920, sh=1080, aw=1920, ah=1040, iw=884, ih=549, ow=900, oh=700`.
+- Van giu: synthetic canary, canary gate chi `invalid|valid|closed`, `MAX_SESSION_BURNS=30`, timeout floor 20 phut, SocksNode provider/token rotation, khong dung account that lam canary.
+- Test sau fix (commit tiep theo):
+  - A clone 5 synthetic rows `pre-20261216194553-0cde94`: `invalid=5, error=0, link=0, sessionBurns=1, elapsedMs=74517`, fp `sw=1920 sh=1080 aw=1920 ah=1040 iw=884 ih=549 ow=900 oh=700`.
+  - B (temp data, provider auto=socksnode) 5 row that dong 452-456 `pre-20261216194746-62f589`: `selected=5, invalid=4, closed=1, error=0, link=0, sessionBurns=2, elapsedMs=97135` (truoc fix 0/5, 30 burn).
+  - B (temp data) 10 row that dong 452-461 `pre-20261216194938-e29323`: `selected=10, invalid=9, closed=1, link=0, error=0, stopReason='', sessionBurns=0, elapsedMs=63301, posted=11, pageLoads=1`; fp `sw=1920 sh=1080 aw=1920 ah=1040` (native B la 1024x768 da duoc JS parity 1920x1080 an toan).
+  - `node --test agent/test/precheck.test.js`: pass 7/7 (them test lock khong dung CDP device metrics override + co Screen.prototype availHeight).

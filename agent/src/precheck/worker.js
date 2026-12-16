@@ -242,15 +242,18 @@ const lanes = HOSTS.map((host, idx) => ({
     if (process.env.LOCALE) { try { await sendS(lane, 'Emulation.setLocaleOverride', { locale: process.env.LOCALE }); } catch (e) {} }
     // Fingerprint parity overrides (same baked defaults as browser/loginfarm.js;
     // FP_PARITY=0 disables). Without these Yelp answers every row with link_device.
-    if (FP.screen) {
-      try {
-        const p = FP.screen.split('x').map(Number);
-        if (p.length === 4 && p.every(Number.isFinite)) {
-          await sendS(lane, 'Emulation.setDeviceMetricsOverride', { width: p[2], height: p[3], screenWidth: p[0], screenHeight: p[1], deviceScaleFactor: 1, mobile: false });
-        }
-      } catch (e) {}
-    }
+    // Do NOT use CDP Emulation.setDeviceMetricsOverride for screen geometry: it forces
+    // screen.availHeight === screen.height (no taskbar), which makes Yelp soft-block
+    // every canary as magic-link route noise / 403. Spoof screen fields in JS instead,
+    // keeping a realistic taskbar gap (availHeight = height - 40).
     const fpJs = [];
+    if (FP.screen) {
+      const p = FP.screen.split('x').map(Number);
+      if (p.length === 4 && p.every(Number.isFinite)) {
+        const availH = Math.max(1, p[1] - 40);
+        fpJs.push(`try{Object.defineProperty(Screen.prototype,'width',{get:function(){return ${p[0]};},configurable:true});Object.defineProperty(Screen.prototype,'height',{get:function(){return ${p[1]};},configurable:true});Object.defineProperty(Screen.prototype,'availWidth',{get:function(){return ${p[0]};},configurable:true});Object.defineProperty(Screen.prototype,'availHeight',{get:function(){return ${availH};},configurable:true});}catch(e){}`);
+      }
+    }
     if (FP.hc) fpJs.push(`try{Object.defineProperty(Navigator.prototype,'hardwareConcurrency',{get:function(){return ${parseInt(FP.hc, 10)};},configurable:true});}catch(e){}`);
     if (FP.dm) fpJs.push(`try{Object.defineProperty(Navigator.prototype,'deviceMemory',{get:function(){return ${parseInt(FP.dm, 10)};},configurable:true});}catch(e){}`);
     if (FP.tp !== '') fpJs.push(`try{Object.defineProperty(Navigator.prototype,'maxTouchPoints',{get:function(){return ${parseInt(FP.tp, 10)};},configurable:true});}catch(e){}`);
@@ -323,7 +326,7 @@ const lanes = HOSTS.map((host, idx) => ({
       // keepFirst is set for the initial hydrated page (after probe), so probe FP here once.
       if (keep || a === 0) {
         try {
-          const fpNow = await ev(lane, `JSON.stringify({hc:navigator.hardwareConcurrency,dm:navigator.deviceMemory,tp:navigator.maxTouchPoints,sw:screen.width,sh:screen.height,iw:innerWidth,ih:innerHeight,ow:outerWidth,oh:outerHeight,uad:navigator.userAgentData&&navigator.userAgentData.platformVersion,ua:navigator.userAgent,ptr:matchMedia('(pointer:none)').matches,hv:matchMedia('(hover:none)').matches,dark:matchMedia('(prefers-color-scheme: dark)').matches})`);
+          const fpNow = await ev(lane, `JSON.stringify({hc:navigator.hardwareConcurrency,dm:navigator.deviceMemory,tp:navigator.maxTouchPoints,sw:screen.width,sh:screen.height,aw:screen.availWidth,ah:screen.availHeight,iw:innerWidth,ih:innerHeight,ow:outerWidth,oh:outerHeight,uad:navigator.userAgentData&&navigator.userAgentData.platformVersion,ua:navigator.userAgent,ptr:matchMedia('(pointer:none)').matches,hv:matchMedia('(hover:none)').matches,dark:matchMedia('(prefers-color-scheme: dark)').matches})`);
           if (fpNow) rec({ event: 'fp', info: fpNow });
         } catch (e) {}
       }
