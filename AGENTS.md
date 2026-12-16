@@ -305,3 +305,15 @@ Chi tiết đầy đủ: `DO_NOT_REGRESS.md`. Tuyệt đối không revert các 
 - Canonical chạm budget 30 phải `abandonReason='canonical_budget'` + `blocked=true` để rotate exit.
 - Kiểm chứng: run 10 row `pre-20261216163229-e4fc7a`: `invalid=10 link=0 error=0`, 149s, job log có
   `event:"path_fallback"`; trước fallback run `pre-20261216161951-988337` dính 6/6 `canary_route_noise` 0 verdict.
+### 11.3 Tối ưu tốc độ + proxy (2026-12-16)
+
+- **Fast canary**: canary-first route-noise trên encoded chỉ probe canonical 1 lần (`canary_path_probe`),
+  không retry/reload/fallback loop; canonical cũng noise/link → reject ngay sau tối đa 2 POST, không reload.
+- **Mint fail-fast**: widget có `error-callback`/`expired-callback`/`timeout-callback`; `execute()` bắt
+  promise `.then/.catch`; poll cap 35×200ms, thoát ngay khi `window.__fcErr`. Không bỏ các callback này
+  (tokFail treo 12s/lần là nguồn chậm chính).
+- **Poll nhanh**: `ddok` 500ms×100; `hydrate` 500ms.
+- **Dọn run kẹt**: đầu `runPrecheck` mark các run `status='running'` cũ thành `'stopped'` (single-owner lock).
+- Kiểm chứng: `pre-20261216172345-f69742` invalid=10 link=0 error=0 62s bytes=418722;
+  `pre-20261216172508-6e9e76` invalid=9 closed=1 link=0 error=0 48s bytes=103076.
+- Không revert các mục này; chạy lại 10 row yêu cầu link=0 error=0 và không chạm timeout.

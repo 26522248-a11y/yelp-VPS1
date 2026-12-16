@@ -73,6 +73,19 @@ cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
 - Không bỏ fallback này; nếu bỏ, synthetic canary gặp route noise liên tục → 6/6 job `canary_route_noise`,
   0 verdict, đúng lỗi run `pre-20261216161951-988337`.
 
+## 3.6. Fast canary + mint fail-fast + stale run cleanup — KHÓA
+
+- Canary-first gặp route noise trên encoded path: **không retry 2 lần + reload + fallback loop**; chỉ probe
+  canonical `/login/newajax` **1 lần duy nhất** (`canary_path_probe`, paceRate=14, budget<=30). Nếu canonical
+  cũng route noise/link/unable → reject session ngay (`canary_route_noise` / `canary_not_clean`) sau tối đa
+  2 POST, không reload. Trước đây burned exit tốn 8 POST + 2 reload → 20 phút timeout.
+- `oneArm`/`mint`: widget render phải có `error-callback`, `expired-callback`, `timeout-callback`; `execute()`
+  bắt promise `.then/.catch`; poll cap 35×200ms (7s), thoát ngay khi `window.__fcErr` set. Không bỏ các callback
+  này (tokFail treo 12s/lần là nguồn chậm chính).
+- Poll `ddok` 500ms×100, `hydrate` 500ms; giữ để giảm dead time mỗi session.
+- `runPrecheck` đầu run phải `UPDATE precheck_runs SET status='stopped' WHERE status='running'` để dọn run
+  bị kill/timeout khỏi trạng thái `running` kẹt.
+
 ## 4. Kiểm chứng sau fix
 
 - Canary 6 row trên B: `valid=1 invalid=5 closed=0 link=0 error=0`, `sessionBurns=3`, `rowsRequeued=1`
@@ -85,6 +98,12 @@ cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
   - 10 row stream thật sau khi encoded path bị route noise + fallback canonical: `valid=0 invalid=10
     link=0 error=0`, `sessionBurns=2`, `rowsRequeued=4`, elapsed 149s, run
     `pre-20261216163229-e4fc7a`; job log có `event:"path_fallback"` sang `/login/newajax`.
+  - Fast canary + mint fail-fast (2026-12-16):
+    - Run `pre-20261216172345-f69742`: `selected=10, invalid=10, link=0, error=0`, `sessionBurns=0`,
+      `tokfail=2`, 62s, `bytes=418722`, 1 session sạch canary.
+    - Run `pre-20261216172508-6e9e76`: `selected=10, invalid=9, closed=1, link=0, error=0`,
+      `sessionBurns=0`, `tokfail=1`, 48s, `bytes=103076`, 1 session sạch canary.
+    - So với trước tối ưu: 20 phút timeout / 19 session burn / 6/10 verdict → nay ~48-62s, 10/10 verdict.
 - `node --test agent/test/precheck.test.js` pass 5/5.
 - Full test suite còn 7 fail nền do môi trường (Google sheet / Fusion / observer integration), không phải
   lỗi precheck; không sửa/xoá test để che các fail đó.

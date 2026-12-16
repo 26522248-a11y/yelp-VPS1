@@ -306,6 +306,11 @@ async function runPrecheck(ctx, opts = {}) {
   const runDir = path.join(ctx.root, '_local', 'runs', runId);
   fs.mkdirSync(runDir, { recursive: true });
   const nowAt = now();
+  // A killed/timed-out run leaves status='running' in the ledger; the run lock is
+  // single-owner, so mark any stale running run stopped before starting this one.
+  try {
+    ctx.bridge.db.prepare("UPDATE precheck_runs SET status='stopped', updated_at=? WHERE status='running'").run(nowAt);
+  } catch (e) { /* ledger best effort */ }
   const runConfig = {
     workers, chunkSize, linkStopPct, maxAttempts,
     provider: 'geonode-us', probe: 'ip-api', gate: 'canary+rolling',
