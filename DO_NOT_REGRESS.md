@@ -62,6 +62,17 @@ cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
 - `agent/src/cli/context.js` timeout `precheck` tối thiểu `1200000ms` (20 phút), áp dụng cho cả
   khi truyền `--timeout-ms` nhỏ (60s sẽ bị clamp lên 20 phút); không quay lại 291s/60s.
 
+## 3.5. Fallback đường dẫn khi encoded path bị route noise — KHÓA
+
+- Khi route noise kéo dài trên `/login/%6E%65%77%61%6A%61%78` (Yelp đổi routing → mọi POST encoded
+  trả "We're sending a login link"), worker **không được** reject session/exit kiểu `canary_route_noise`.
+- Phải `path_fallback` tại chỗ sang `/login/newajax`, đặt `paceRate=14`, `budget<=30`, reset `att=-1`,
+  `noiseReloaded=false` và retry lại đúng row đó (kể cả canary synthetic).
+- Canonical path chạm budget 30 POST/IP phải kết thúc session với `abandonReason='canonical_budget'`,
+  `blocked=true` để `run.js` rotate exit mới, không reuse IP đã chạm trần.
+- Không bỏ fallback này; nếu bỏ, synthetic canary gặp route noise liên tục → 6/6 job `canary_route_noise`,
+  0 verdict, đúng lỗi run `pre-20261216161951-988337`.
+
 ## 4. Kiểm chứng sau fix
 
 - Canary 6 row trên B: `valid=1 invalid=5 closed=0 link=0 error=0`, `sessionBurns=3`, `rowsRequeued=1`
@@ -71,6 +82,9 @@ cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
     `canary checks=1 rejected=0`, elapsed 70s, run `pre-20261216160336-197772`.
   - 10 row stream thật: `valid=0 invalid=10 link=0 error=0`, `sessionBurns=2`, `rowsRequeued=3`,
     `canary checks=4 rejected=2`, elapsed 116s, run `pre-20261216160521-5b9434`.
+  - 10 row stream thật sau khi encoded path bị route noise + fallback canonical: `valid=0 invalid=10
+    link=0 error=0`, `sessionBurns=2`, `rowsRequeued=4`, elapsed 149s, run
+    `pre-20261216163229-e4fc7a`; job log có `event:"path_fallback"` sang `/login/newajax`.
 - `node --test agent/test/precheck.test.js` pass 5/5.
 - Full test suite còn 7 fail nền do môi trường (Google sheet / Fusion / observer integration), không phải
   lỗi precheck; không sửa/xoá test để che các fail đó.

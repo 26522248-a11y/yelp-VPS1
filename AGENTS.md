@@ -296,3 +296,12 @@ Chi tiết đầy đủ: `DO_NOT_REGRESS.md`. Tuyệt đối không revert các 
 - Kiểm chứng synthetic canary: 6 row `valid=1 invalid=5 link=0 error=0` (70s, run
   `pre-20261216160336-197772`); 10 row stream thật `invalid=10 link=0 error=0`, `sessionBurns=2`
   (116s, run `pre-20261216160521-5b9434`).
+### 11.2 Cập nhật bắt buộc — fallback canonical khi encoded path route noise (2026-12-16)
+
+- Yelp đổi routing: encoded path `/login/%6E%65%77%61%6A%61%78` có thể trả route noise
+  ("We're sending a login link") cho mọi POST. Worker **không được** reject session với
+  `canary_route_noise`; phải ghi `path_fallback` sang `/login/newajax`, đặt `paceRate=14`,
+  `budget<=30`, reset `att=-1`, `noiseReloaded=false` rồi retry lại đúng row (kể cả canary synthetic).
+- Canonical chạm budget 30 phải `abandonReason='canonical_budget'` + `blocked=true` để rotate exit.
+- Kiểm chứng: run 10 row `pre-20261216163229-e4fc7a`: `invalid=10 link=0 error=0`, 149s, job log có
+  `event:"path_fallback"`; trước fallback run `pre-20261216161951-988337` dính 6/6 `canary_route_noise` 0 verdict.
