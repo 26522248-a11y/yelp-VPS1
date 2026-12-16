@@ -317,3 +317,9 @@ Chi tiết đầy đủ: `DO_NOT_REGRESS.md`. Tuyệt đối không revert các 
 - Kiểm chứng: `pre-20261216172345-f69742` invalid=10 link=0 error=0 62s bytes=418722;
   `pre-20261216172508-6e9e76` invalid=9 closed=1 link=0 error=0 48s bytes=103076.
 - Không revert các mục này; chạy lại 10 row yêu cầu link=0 error=0 và không chạm timeout.
+## 11. Precheck pool SocksNode (KHOA)
+
+- `precheck` mac dinh `--provider auto`: neu co `agent/data/socksnode.json` / `SOCKSNODE_API_KEY` thi dung SocksNode sticky HTTP US (`proxiesApi.generate`, xoay token `-session-<rnd>` moi exit); fallback GeoNode chi khi SocksNode khong kha dung. Override: `--provider socksnode|geonode|auto` hoac `PRECHECK_PROVIDER`.
+- Khong doi lai hardcode GeoNode lam mac dinh; khong dua bi mat/API key vao stdout/log/report.
+- `mint` poll cap phai >= 12s (`n>60`, 200ms) vi exit SocksNode sach co the mat ~7s; callbacks loi van fail-fast.
+- Verify: `pre-20261216183409-f4579d` (`provider=socksnode`, 10 row, `invalid=9 closed=1 link=0 error=0`, 175s, burns=8); test `precheck.test.js` 6/6.

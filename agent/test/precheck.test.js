@@ -9,7 +9,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { Bridge } = require('../src/state/bridge');
 const { parseAccountsFile } = require('../src/state/seed');
 const {
-  parseSourceAccounts, sanitizeVerdict, ledgerValidCredentials, ledgerRun,
+  parseSourceAccounts, sanitizeVerdict, ledgerValidCredentials, ledgerRun, makeSession,
 } = require('../src/precheck/run');
 const { tmpDir, runCli } = require('./helpers');
 
@@ -134,4 +134,22 @@ test('precheck CLI dry-run selects with skip-lines/dedupe and outputs no secrets
   assert.ok(!res.stdout.includes('old'));
   assert.deepEqual(res.json.data.rows.map(r => r.email), ['o***@example.com', 't***@example.com']);
   assert.equal(res.json.data.skippedDedupe.internal, 1);
+});
+
+test('SocksNode provider rotates sticky session token while GeoNode legacy stays intact', () => {
+  const p = {
+    type: 'socksnode', host: 'global.socksnode.com', port: 10000,
+    username: 'eb458dvg-country-us-session-aaaa1111-lifetime-60', password: 'pw',
+  };
+  const a = makeSession(p);
+  const b = makeSession(p);
+  assert.equal(a.host, 'global.socksnode.com');
+  assert.equal(a.port, 10000);
+  assert.match(a.user, /^eb458dvg-country-us-session-[0-9a-f]{8}-lifetime-60$/);
+  assert.notEqual(a.user, b.user);
+  assert.equal(a.pass, 'pw');
+  assert.match(a.ref, /^socksnode:10000:[0-9a-f]{8}$/);
+  const g = makeSession({ username: 'geonode_test', password: 'pw' });
+  assert.equal(g.host, 'us.proxy.geonode.io');
+  assert.match(g.user, /^geonode_test-country-us-session-[0-9a-f]{8}-lifetime-30$/);
 });

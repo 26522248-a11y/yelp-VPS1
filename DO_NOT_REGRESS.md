@@ -107,3 +107,14 @@ cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
 - `node --test agent/test/precheck.test.js` pass 5/5.
 - Full test suite còn 7 fail nền do môi trường (Google sheet / Fusion / observer integration), không phải
   lỗi precheck; không sửa/xoá test để che các fail đó.
+
+## 3.7. SocksNode clean pool cho precheck - KHOA (2026-12-16)
+
+- Precheck **tu dong uu tien SocksNode** khi co API key (`agent/data/socksnode.json` hoac `SOCKSNODE_API_KEY`); `--provider socksnode|geonode|auto` (hoac `PRECHECK_PROVIDER`) de override. GeoNode chi con la fallback khi auto va SocksNode khong kha dung (log `precheck_socksnode_fallback`).
+- `readSocksNode` goi `proxiesApi.generate({ protocol:'http', country:'us', session:'sticky', minutes:60, count:1 })`; khong log/khong dua key vao output. `makeSession` voi provider `socksnode` xoay token `-session-<token>` thanh random 8 hex moi job/exit (`global.socksnode.com:10000`, ref `socksnode:10000:<rnd>`), giu nguyen password; GeoNode legacy (`us.proxy.geonode.io:10000`, `-lifetime-30`) giu nguyen cho fallback/tests.
+- **Khong quay lai 7s poll cap 35x200ms**: nang lai `n>60` (12s) trong `mint` vi mot so exit SocksNode sach can ~7s de mint token; callbacks `error/expired/timeout` + promise `.catch` van fail-fast ngay khi widget loi. Cap 7s gay tokfail + rearm lap lai, ton gap doi thoi gian/dong.
+- Ket qua xac minh B (2026-12-16, command chuan 10 row `--limit 10 --workers 1 --chunk 10 --json`, provider auto = socksnode):
+  - Run `pre-20261216183409-f4579d`: `selected=10, invalid=9, closed=1, link=0, error=0, stopReason=''`, `sessionBurns=8`, `elapsedMs=175292`, `bytes=1147381`, `posted=31`, `tokfail=0`; 10 session (2 sach: Brightspeed + Armstrong, 8 burn canary). 10/10 verdict that.
+  - Truoc do 1 row `pre-20261216183121-0bc1ef`: `provider=socksnode, invalid=1, link=0, error=0, burns=0`.
+  - `node --test agent/test/precheck.test.js`: pass 6/6.
+- So voi GeoNode (30 burn lien tiep 0/10 verdict, 6-7 phut, ~4MB): SocksNode top-up cho verdict that trong ~3 phut; van can pool sach/rotated token, khong dua canary ve account that.

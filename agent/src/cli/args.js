@@ -150,12 +150,13 @@ const COMMANDS = {
     positional: 0,
   },
   precheck: {
-    summary: 'fast credential precheck: warm Chrome workers, sticky GeoNode chunk, ledger + cookie capture',
+    summary: 'fast credential precheck: warm Chrome workers, sticky SocksNode/GeoNode chunk, ledger + cookie capture',
     flags: {
       accounts: { type: 'string' },
       limit: { type: 'int', min: 1, max: 10000 },
       workers: { type: 'int', min: 1, max: 8 },
       chunk: { type: 'int', min: 1, max: 1000 },
+      provider: { type: 'string', choices: ['auto', 'socksnode', 'geonode'] },
       'skip-lines': { type: 'int', min: 0, max: 100000 },
       'no-dedupe': { type: 'bool' },
       'dry-run': { type: 'bool' },

@@ -1217,6 +1217,7 @@ async function cmdPrecheck(ctx) {
     noDedupe: !!f.noDedupe,
     dryRun: !!f.dryRun,
     reveal: !!f.reveal,
+    provider: f.provider || 'auto',
     linkStopPct: f.linkStopPct != null ? Number(f.linkStopPct) : 0.15,
     runId: f.runId || null,
     maxAttempts: f.maxAttempts != null ? Number(f.maxAttempts) : 3,
@@ -1288,6 +1289,7 @@ async function cmdPrecheck(ctx) {
         verdictComplete: res.verdictComplete, stopReason: res.stopReason,
         raw: res.raw, real: res.real, canary: res.canary, probes: res.probes,
         sessionBurns: res.sessionBurns, rowsRequeued: res.rowsRequeued,
+        provider: res.provider || 'geonode',
         bytesPerPost: res.totals ? res.totals.bytesPerPost : 0,
         bytesPerVerdict: res.totals ? res.totals.bytesPerVerdict : null,
         bytesPerValid: res.totals ? res.totals.bytesPerValid : null,
@@ -1350,6 +1352,7 @@ async function cmdPipeline(ctx) {
         flags: {
           accounts: f.accounts, limit: f.limit, workers: f.workers, chunk: f.chunk,
           skipLines: f.skipLines, noDedupe: f.noDedupe, reveal: f.reveal,
+          provider: f.provider || 'auto',
           linkStopPct: f.linkStopPct, runId: f.runId,
           maxAttempts: f.maxAttempts, reloadEvery: f.reloadEvery, pace: f.pace,
         },

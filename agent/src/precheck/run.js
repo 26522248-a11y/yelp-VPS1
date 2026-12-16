@@ -10,9 +10,12 @@ const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const { now, sleep } = require('../core/util');
 const { AppError, CODES } = require('../core/errors');
+const proxiesApi = require('../state/proxiesApi');
 
 const GEO_HOST = 'us.proxy.geonode.io';
 const GEO_PORT = 10000;
+const SOCKS_HOST = 'global.socksnode.com';
+const SOCKS_PORT = 10000;
 const DEFINITIVE = new Set(['valid', 'invalid', 'closed']);
 const VERDICT_KEYS = ['valid', 'invalid', 'closed', 'link', 'link_device', 'link_delivery', 'unable', 'error', 'unknown'];
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
@@ -37,16 +40,75 @@ function readGeoNode(cfg) {
   return g;
 }
 
-function makeSession(geo) {
+function makeSession(provider) {
   const rnd = crypto.randomBytes(4).toString('hex');
-  const user = `${geo.username}-country-us-session-${rnd}-lifetime-30`;
+  if (provider && provider.type === 'socksnode') {
+    const rawUser = String(provider.username || '');
+    const user = /-session-[A-Za-z0-9]{4,}/i.test(rawUser)
+      ? rawUser.replace(/-session-[A-Za-z0-9]{4,}/i, () => `-session-${rnd}`)
+      : rawUser;
+    return {
+      host: provider.host || SOCKS_HOST,
+      port: Number(provider.port || SOCKS_PORT),
+      user,
+      pass: provider.password,
+      ref: `socksnode:${Number(provider.port || SOCKS_PORT)}:${rnd}`,
+    };
+  }
+  const user = `${provider.username}-country-us-session-${rnd}-lifetime-30`;
   return {
     host: GEO_HOST,
     port: GEO_PORT,
     user,
-    pass: geo.password,
+    pass: provider.password,
     ref: `geonode-us:10000:${rnd}`,
   };
+}
+
+// SocksNode is the clean pool after top-up: generate one sticky template and
+// rotate its -session-<token> per exit (new IP each job, same account/password).
+async function readSocksNode(cfg) {
+  const key = proxiesApi.readKey(cfg);
+  if (!key) {
+    throw new AppError(CODES.CONFIG_ERROR, 'SocksNode API key is missing', {
+      hint: 'Set SOCKSNODE_API_KEY or save {"apiKey":"sk_..."} to agent/data/socksnode.json',
+    });
+  }
+  const baseUrl = cfg && cfg.socksnode && cfg.socksnode.baseUrl;
+  const items = await proxiesApi.generate({
+    apiKey: key, baseUrl, protocol: 'http', country: 'us', session: 'sticky',
+    minutes: 60, count: 1, label: 'precheck', timeoutMs: 20000,
+  });
+  const item = Array.isArray(items) ? items.find(x => x && x.username && x.password) : null;
+  if (!item) {
+    throw new AppError(CODES.PROXY_EXHAUSTED, 'SocksNode API returned no proxy credentials', {
+      hint: 'Check SocksNode balance with: node agent/bin/cli.js proxies --action status --json',
+    });
+  }
+  return {
+    type: 'socksnode',
+    host: String(item.host || SOCKS_HOST),
+    port: Number(item.port || SOCKS_PORT),
+    username: String(item.username),
+    password: String(item.password),
+  };
+}
+
+async function resolveProvider(ctx, opts = {}) {
+  const explicit = String(opts.provider || process.env.PRECHECK_PROVIDER || 'auto').toLowerCase();
+  if (explicit === 'geonode') return { ...readGeoNode(ctx.cfg), type: 'geonode' };
+  if (explicit === 'socksnode' || proxiesApi.readKey(ctx.cfg)) {
+    try {
+      return await readSocksNode(ctx.cfg);
+    } catch (e) {
+      if (explicit === 'socksnode') throw e;
+      // auto mode: keep GeoNode as last resort when SocksNode is unavailable
+      if (ctx.log && typeof ctx.log.warn === 'function') {
+        ctx.log.warn('precheck_socksnode_fallback', { err: String(e && e.message || e).slice(0, 160) });
+      }
+    }
+  }
+  return { ...readGeoNode(ctx.cfg), type: 'geonode' };
 }
 
 // Tiny exit qualification probe (~300-1000 bytes vs ~1.3 MB full /login/ HTML).
@@ -286,7 +348,7 @@ async function runPrecheck(ctx, opts = {}) {
       elapsedMs: now() - t0,
     };
   }
-  const geo = readGeoNode(ctx.cfg);
+  const provider = await resolveProvider(ctx, opts);
   // Synthetic canary: one throwaway wrong-password credential per run, prepended to
   // every chunk and never counted as a real row. Clean exits compare it and answer
   // "incorrect" (validated); burned exits answer link_device/unable. Using a synthetic
@@ -313,7 +375,8 @@ async function runPrecheck(ctx, opts = {}) {
   } catch (e) { /* ledger best effort */ }
   const runConfig = {
     workers, chunkSize, linkStopPct, maxAttempts,
-    provider: 'geonode-us', probe: 'ip-api', gate: 'canary+rolling',
+    provider: provider.type === 'socksnode' ? 'socksnode-us' : 'geonode-us',
+    probe: 'ip-api', gate: 'canary+rolling',
   };
   ctx.bridge.db.prepare(`INSERT INTO precheck_runs(run_id,source,started_at,status,config_json,updated_at)
     VALUES(?,?,?,?,?,?)`).run(
@@ -390,7 +453,7 @@ async function runPrecheck(ctx, opts = {}) {
       let session = job.session;
       let usedNew = false;
       if (!session || !job.reuse) {
-        const pr = probeExit(geo, 8);
+        const pr = probeExit(provider, 8);
         probes.rejected += pr.rejected;
         probes.bytes += pr.bytes;
         session = pr.session;
@@ -706,7 +769,7 @@ async function runPrecheck(ctx, opts = {}) {
   return {
     runId, dryRun: false, dir: runDir, source: sel.source, selected: sel.selected.length,
     skippedDedupe: sel.dedupe, total: allRows.length, counts, raw, real, canary: canaryStats,
-    probes, sessionBurns, rowsRequeued,
+    provider: provider.type, probes, sessionBurns, rowsRequeued,
     definitive, verdictComplete, stopReason, rows: allRows, chunkSummaries, sessions: sessionLog,
     elapsedMs: finishedAt - t0, totals,
   };
@@ -735,5 +798,6 @@ function ledgerValidCredentials(ctx, runId) {
 
 module.exports = {
   runPrecheck, selectAccounts, parseSourceAccounts, sanitizeVerdict, ledgerRun, ledgerValidCredentials,
-  readGeoNode, makeSession, probeExit, probeSession, maskEmail, GEO_HOST, GEO_PORT, DEFINITIVE, VERDICT_KEYS, IPV4_RE,
+  readGeoNode, readSocksNode, resolveProvider, makeSession, probeExit, probeSession, maskEmail,
+  GEO_HOST, GEO_PORT, SOCKS_HOST, SOCKS_PORT, DEFINITIVE, VERDICT_KEYS, IPV4_RE,
 };

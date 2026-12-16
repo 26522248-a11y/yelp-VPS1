@@ -390,7 +390,7 @@ const lanes = HOSTS.map((host, idx) => ({
       if(!t){ var el=document.querySelector('textarea[name=h-captcha-response],input[name=h-captcha-response]'); if(el) t=el.value||''; }
       if(t){ clearInterval(iv); fin(t); }
       else if(window.__fcErr){ clearInterval(iv); fin(''); }
-      else if(n>35){ clearInterval(iv); fin(''); }
+      else if(n>60){ clearInterval(iv); fin(''); }
     },200);
   })`);
   };
