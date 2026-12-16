@@ -170,6 +170,12 @@ const lanes = HOSTS.map((host, idx) => ({
     '--no-first-run', '--no-default-browser-check', '--disable-blink-features=AutomationControlled',
     '--window-size=' + (process.env.WIN_SIZE || '900,700'), '--lang=' + (process.env.LOCALE || 'en-US'), '--user-data-dir=' + udd,
     '--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+    // Remote/interactive Windows sessions may run at 125% display scaling
+    // (devicePixelRatio 1.25, logical screen 819x614), which clamps the 900x700
+    // window to 804x469 and makes the spoofed 1920x1080 screen inconsistent with
+    // devicePixelRatio/innerWidth; Yelp soft-blocks every canary. Force DPR-1 layout
+    // so inner viewport is always 884x549 regardless of host display scaling.
+    '--force-device-scale-factor=1',
     // Throttled timers on a backgrounded window freeze the hCaptcha poll, so mint()
     // only returns via the 40 s CDP timeout with an empty token (see PITFALLS 27).
     '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
@@ -326,7 +332,7 @@ const lanes = HOSTS.map((host, idx) => ({
       // keepFirst is set for the initial hydrated page (after probe), so probe FP here once.
       if (keep || a === 0) {
         try {
-          const fpNow = await ev(lane, `JSON.stringify({hc:navigator.hardwareConcurrency,dm:navigator.deviceMemory,tp:navigator.maxTouchPoints,sw:screen.width,sh:screen.height,aw:screen.availWidth,ah:screen.availHeight,iw:innerWidth,ih:innerHeight,ow:outerWidth,oh:outerHeight,uad:navigator.userAgentData&&navigator.userAgentData.platformVersion,ua:navigator.userAgent,ptr:matchMedia('(pointer:none)').matches,hv:matchMedia('(hover:none)').matches,dark:matchMedia('(prefers-color-scheme: dark)').matches})`);
+          const fpNow = await ev(lane, `JSON.stringify({hc:navigator.hardwareConcurrency,dm:navigator.deviceMemory,tp:navigator.maxTouchPoints,sw:screen.width,sh:screen.height,aw:screen.availWidth,ah:screen.availHeight,dpr:devicePixelRatio,iw:innerWidth,ih:innerHeight,ow:outerWidth,oh:outerHeight,uad:navigator.userAgentData&&navigator.userAgentData.platformVersion,ua:navigator.userAgent,ptr:matchMedia('(pointer:none)').matches,hv:matchMedia('(hover:none)').matches,dark:matchMedia('(prefers-color-scheme: dark)').matches})`);
           if (fpNow) rec({ event: 'fp', info: fpNow });
         } catch (e) {}
       }

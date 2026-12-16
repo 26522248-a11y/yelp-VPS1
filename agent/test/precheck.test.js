@@ -157,6 +157,8 @@ test('SocksNode provider rotates sticky session token while GeoNode legacy stays
 test('precheck worker keeps screen parity without CDP device metrics override', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'precheck', 'worker.js'), 'utf8');
   assert.ok(!/Emulation\.setDeviceMetricsOverride/.test(src.replace(/\/\/[^\n]*/g, '')),
-    'CDP device metrics override forces availHeight=screened height and triggers Yelp route noise');
+    'CDP device metrics override forces availHeight=screen height and triggers Yelp route noise');
   assert.match(src, /Screen\.prototype,'availHeight'/);
+  assert.match(src, /--force-device-scale-factor=1/);
+  assert.match(src, /dpr:devicePixelRatio/);
 });

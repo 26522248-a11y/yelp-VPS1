@@ -330,3 +330,10 @@ Chi tiết đầy đủ: `DO_NOT_REGRESS.md`. Tuyệt đối không revert các 
 - Giu parity screen 1920x1080x884x549 outer 900x700 hc=2 dm=4 tp=0/UA-CH bang JS `Screen.prototype` width/height/availWidth/availHeight (`availHeight = screenHeight - 40 = 1040`), khong dung device metrics override.
 - Verify B: 5 row that dong 452-456 `pre-20261216194746-62f589` invalid=4 closed=1 error=0 link=0 (97s, 2 burn); 10 row dong 452-461 `pre-20261216194938-e29323` invalid=9 closed=1 error=0 link=0 sessionBurns=0 (63s). Test precheck 7/7.
 - Khong revert fix nay; neu sau nay muon tinh chinh screen geometry phai test lai `fp` event co `aw=1920, ah=1040` va canary clean truoc khi commit.
+
+## 13. Precheck DPR-1 layout (KHOA)
+
+- Luon giu Chrome flag `--force-device-scale-factor=1` trong precheck worker: session interactive Windows scale 125% (DPR 1.25, logical screen 819x614) lam window 900x700 bi clamp inner 804x469 -> Yelp route-noise 30/30; flag nay ep DPR=1, inner 884x549 khop parity 1920x1080/1040.
+- `fp` event phai log `dpr`; ky vong `dpr=1, sw=1920, sh=1080, aw=1920, ah=1040, iw=884, ih=549, ow=900, oh=700`.
+- Khong dung CDP `Emulation.setDeviceMetricsOverride`; giu JS Screen.prototype override va `--force-device-scale-factor=1`. Test lock trong `precheck.test.js` (7/7).
+- Verify B data that: run `pre-20261216200839-e59882` 5 row dong 463-467 `invalid=5, error=0, link=0, sessionBurns=0, 36.7s`, fp `dpr=1, iw=884, ih=549` (truoc fix 30 burn).
