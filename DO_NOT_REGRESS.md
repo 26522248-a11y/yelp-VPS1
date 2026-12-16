@@ -27,8 +27,12 @@ cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
 
 ## 2. Precheck canary contract (precheck/run.js + precheck/worker.js) — KHÓA
 
-- `run.js` prepend 1 credential canary (email đã biết `invalid`) vào đầu mỗi chunk,
-  truyền `CANARY_FIRST=1` cho worker.
+- `run.js` prepend 1 **synthetic canary** vào đầu mỗi chunk:
+  `precheck-probe-<random>@example.invalid` + password random, tạo mới mỗi run,
+  truyền `CANARY_FIRST=1` cho worker. **Không quay lại dùng tài khoản invalid thật trong
+  ledger làm canary**: tài khoản thật bị Yelp gắn cờ 2FA/device-link sau nhiều lần probe
+  (ví dụ `mony_sarmiento@msn.com` trả `link_device` trên 4/4 exit mới sạch GA/NC/MI/NV,
+  làm canary loại nhầm mọi exit → timeout `canary_not_clean`).
 - `byEmail` chỉ được nhận credential row thật: `!r.event && r.email && r.i != null`.
   **Không được** cho event kiểu `row_unresolved` (cũng có field `email`) vào `byEmail` —
   nó ghi đè verdict canary thành `error`.
@@ -55,13 +59,18 @@ cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
 
 - `MAX_SESSION_BURNS = 30` (thay cho stop cũ 5/8). GeoNode fresh session hay bị burn vài lần liên tiếp;
   không được hạ xuống 5/8.
-- `agent/src/cli/context.js` timeout `precheck` tối thiểu `1200000ms` (20 phút), không quay lại 291s
-  (công thức cũ `waves*(150000+...)` = 291s với limit 6/chunk 6 làm chết run giữa lúc retry).
+- `agent/src/cli/context.js` timeout `precheck` tối thiểu `1200000ms` (20 phút), áp dụng cho cả
+  khi truyền `--timeout-ms` nhỏ (60s sẽ bị clamp lên 20 phút); không quay lại 291s/60s.
 
 ## 4. Kiểm chứng sau fix
 
-- Canary 6 row trên B: `valid=1 invalid=5 closed=0 link=0 error=0`, `sessionBurns=3`, `rowsRequeued=1`.
+- Canary 6 row trên B: `valid=1 invalid=5 closed=0 link=0 error=0`, `sessionBurns=3`, `rowsRequeued=1`
+  (run `pre-20261216152637-67b1ca`).
+- **Synthetic canary (2026-12-16 update):**
+  - 6 row, `--timeout-ms 60000` (bị clamp): `valid=1 invalid=5 link=0 error=0`, `sessionBurns=0`,
+    `canary checks=1 rejected=0`, elapsed 70s, run `pre-20261216160336-197772`.
+  - 10 row stream thật: `valid=0 invalid=10 link=0 error=0`, `sessionBurns=2`, `rowsRequeued=3`,
+    `canary checks=4 rejected=2`, elapsed 116s, run `pre-20261216160521-5b9434`.
 - `node --test agent/test/precheck.test.js` pass 5/5.
-- File bằng chứng: `_local/runs/pre-20261216152637-67b1ca/report.json`.
 - Full test suite còn 7 fail nền do môi trường (Google sheet / Fusion / observer integration), không phải
   lỗi precheck; không sửa/xoá test để che các fail đó.

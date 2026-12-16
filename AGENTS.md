@@ -284,3 +284,15 @@ Chi tiết đầy đủ: `DO_NOT_REGRESS.md`. Tuyệt đối không revert các 
 - **Retry/timeout**: giữ `MAX_SESSION_BURNS=30`; timeout precheck trong `cli/context.js` tối thiểu
   `1200000ms` (không quay lại 291s).
 - Sau mọi thay đổi precheck phải chạy canary 6 row và yêu cầu `link=0 error=0`, đủ 6 verdict thật.
+### 11.1 Cập nhật bắt buộc — synthetic canary (2026-12-16)
+
+- **Canary KHÔNG dùng tài khoản thật trong ledger.** `precheck/run.js` sinh mới mỗi run:
+  `precheck-probe-<random>@example.invalid` + password random, prepend đầu chunk, worker nhận
+  `CANARY_FIRST=1`. Lý do: tài khoản invalid thật bị Yelp gắn cờ device-link/2FA sau nhiều lần probe
+  (`mony_sarmiento@msn.com` trả `link_device` trên 4/4 exit mới sạch → `canary_not_clean` 100%,
+  timeout). Không đổi lại canary sang account thật.
+- **Timeout precheck có sàn 20 phút kể cả khi truyền `--timeout-ms` nhỏ**: `--timeout-ms 60000` bị
+  clamp thành `1200000ms` trong `agent/src/cli/context.js`. Không bỏ clamp này.
+- Kiểm chứng synthetic canary: 6 row `valid=1 invalid=5 link=0 error=0` (70s, run
+  `pre-20261216160336-197772`); 10 row stream thật `invalid=10 link=0 error=0`, `sessionBurns=2`
+  (116s, run `pre-20261216160521-5b9434`).

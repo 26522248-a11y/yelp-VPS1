@@ -61,7 +61,13 @@ function jsonHintOf(argv) {
 }
 
 function hardTimeoutFor(parsed, cfg) {
-  if (parsed.flags.timeoutMs) return Math.max(1000, Number(parsed.flags.timeoutMs));
+  if (parsed.flags.timeoutMs) {
+    const v = Math.max(1000, Number(parsed.flags.timeoutMs));
+    // A 60 s precheck timeout kills the worker after ~3-4 burned exits, before a clean
+    // exit can be found. Keep a 20 min floor for precheck even if --timeout-ms is small.
+    if (parsed.cmd === 'precheck') return Math.max(1200000, v);
+    return v;
+  }
   const cmd = parsed.cmd;
   if (cmd === 'validate') {
     const inScope = parsed.flags.limit ? Number(parsed.flags.limit) : (parsed.flags.accounts ? 500 : 1);

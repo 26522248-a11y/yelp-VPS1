@@ -287,18 +287,21 @@ async function runPrecheck(ctx, opts = {}) {
     };
   }
   const geo = readGeoNode(ctx.cfg);
-  // A previously-known invalid credential doubles as a clean-exit canary:
-  // a burned exit answers it with a device link (or unavailable) instead of
-  // "incorrect". It is prepended to each chunk and never counted as a row.
-  let canary = null;
-  try {
-    const c = ctx.bridge.db.prepare(`SELECT p.email, a.pass FROM precheck_results p
-      JOIN accounts a ON lower(a.email)=lower(p.email)
-      WHERE p.verdict='invalid' AND a.pass IS NOT NULL AND a.pass != ''
-      ORDER BY p.updated_at DESC LIMIT 1`).get();
-    if (c && c.pass) canary = { email: String(c.email), key: String(c.email).toLowerCase(), pass: String(c.pass), line: 0, isCanary: true };
-  } catch (e) { canary = null; }
-  const canaryId = canary ? canary.key : null;
+  // Synthetic canary: one throwaway wrong-password credential per run, prepended to
+  // every chunk and never counted as a real row. Clean exits compare it and answer
+  // "incorrect" (validated); burned exits answer link_device/unable. Using a synthetic
+  // address avoids a real ledger account becoming 2FA-flagged after repeated probes
+  // (which made old canary accounts return link_device on every fresh clean exit).
+  const canary = {
+    email: `precheck-probe-${crypto.randomBytes(6).toString('hex')}@example.invalid`,
+    key: '',
+    pass: `Px${crypto.randomBytes(9).toString('hex')}`,
+    line: 0,
+    isCanary: true,
+    synthetic: true,
+  };
+  canary.key = canary.email.toLowerCase();
+  const canaryId = canary.key;
   const runId = opts.runId ? String(opts.runId) : `pre-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${crypto.randomBytes(3).toString('hex')}`;
   const runDir = path.join(ctx.root, '_local', 'runs', runId);
   fs.mkdirSync(runDir, { recursive: true });
