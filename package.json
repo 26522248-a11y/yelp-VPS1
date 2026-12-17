@@ -9,6 +9,7 @@
   "scripts": {
     "test": "node --test agent/test/*.test.js",
     "test:agent": "node --test agent/test/*.test.js",
+    "test:magic-link": "node --test agent/test/magic-link-threshold.test.js",
     "typecheck": "tsc -p tsconfig.json",
     "agent": "node agent/bin/cli.js",
     "agent:status": "node agent/bin/cli.js status --json",
