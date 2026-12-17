@@ -124,6 +124,8 @@ const COMMANDS = {
       append: { type: 'bool' },
       reveal: { type: 'bool' },
       'no-address': { type: 'bool' },
+      'reconcile-sheet': { type: 'bool' },
+      'dry-run': { type: 'bool' },
       limit: { type: 'int', min: 1, max: 10000 },
     },
     positional: 0,

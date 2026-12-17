@@ -265,16 +265,19 @@ test('sheet sync writes password + cookie (B/K) and C/D/E/F/G/H + a new Home add
     const batch = capture.find(c => c.url.includes('values:batchUpdate'));
     assert.ok(batch, 'one batchUpdate');
     const ranges = batch.body.data.map(d => d.range);
-    for (const col of ['B2', 'C2', 'D2', 'E2', 'F2', 'G2', 'H2', 'I2', 'J2', 'K2', 'L2']) {
+    for (const col of ['B2', 'C2', 'D2', 'E2', 'F2', 'G2', 'H2', 'K2', 'L2']) {
       assert.ok(ranges.some(r => r.endsWith('!' + col)), `missing ${col} in ${ranges.join(',')}`);
     }
+    assert.ok(!ranges.some(r => r.endsWith('!I2')), 'legacy Đã đăng count column is not written');
     const cell = col => batch.body.data.find(d => d.range.endsWith('!' + col));
     assert.equal(cell('B2').values[0][0], 'secret', 'password written to B');
     assert.equal(cell('C2').values[0][0], 'https://www.yelp.com/user_details?userid=row', 'profile link in C');
     assert.equal(cell('D2').values[0][0], 'vip', 'auto-classified tier in D');
-    assert.equal(cell('I2').values[0][0], 0, 'no mapped reviews -> I 0');
-    assert.equal(cell('J2').values[0][0], '', 'no mapped reviews -> J blank');
+    assert.equal(cell('H2').values[0][0], 'Valid', 'status uses canonical Valid');
     assert.equal(cell('K2').values[0][0], 'zss=TOPSECRET', 'cookie string written to K');
+    assert.equal(cell('L2').values[0][0], 'Norfolk, VA, US 23507', 'home address in L');
+    assert.equal(cell('I2'), undefined, 'legacy Đã đăng count column is not written');
+    assert.equal(cell('J2'), undefined, 'blank review-map names are skipped');
     const hdr = capture.find(c => c.method === 'PUT');
     assert.equal(hdr.body.values[0][0], 'Home address');
   } finally { bridge.close(); }

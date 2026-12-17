@@ -16,6 +16,7 @@ const crypto = require('crypto');
 const { now, sleep } = require('../core/util');
 const { AppError, CODES } = require('../core/errors');
 const { reviewLink } = require('../core/reviewLink');
+const { analyzeYelpCookies, geoFromCookieAnalysis } = require('../core/yelpCookieGeo');
 
 const SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
 const DEFAULT_TAB = 'Tài khoản';
@@ -272,14 +273,157 @@ function buildInferredAddress(profile) {
   return '';
 }
 
+function normHeaderText(value) {
+  return String(value == null ? '' : value)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .trim();
+}
+
 function findHeaderCol(header, re) {
-  return (header || []).findIndex(h => re.test(String(h || '')));
+  return (header || []).findIndex(h => re.test(normHeaderText(h)));
 }
 
 function nextFreeCol(header, start) {
   let c = Math.max(0, Number(start) || 0);
   while (c < (header || []).length && String(header[c] || '').trim() !== '') c++;
   return c;
+}
+
+// Normalize legacy class labels to the three canonical tiers.
+function normalizeClass(value) {
+  const v = String(value || '').trim();
+  if (/^vip$/i.test(v)) return 'vip';
+  if (/^normal$/i.test(v) || /thường|thuong/i.test(v)) return 'normal';
+  if (/^trắng$/i.test(v) || /trang/i.test(v)) return 'Trắng';
+  return v;
+}
+
+// Account status shown in the sheet: Sai pass / Valid / Used.
+function statusForAccount(acc, map) {
+  const st = String((acc && acc.state) || '').toLowerCase();
+  if (/dead|banned|closed|removed|needs_email|invalid/.test(st)) return 'Sai pass';
+  const used = !!(map && Number(map.count) > 0);
+  return used ? 'Used' : 'Valid';
+}
+
+// Resolve all semantic column positions from the header so both the legacy
+// A-L sheet and the reconciled layout work without hardcoding conflicting
+// letters. Missing geo columns are appended from L onward.
+function resolveAccountColumns(header, includeAddress) {
+  const h = Array.isArray(header) ? header : [];
+  const geo = resolveGeoColumns(h, includeAddress);
+  let mapCol = findHeaderCol(h, /\bda\s+review\s+map\b|review\s+map/i);
+  const headerWrites = geo.headerWrites.slice();
+  if (mapCol < 0 && includeAddress) {
+    const start = Math.max(geo.addrCol, geo.currentCol, geo.inferredCol, 10) + 1;
+    mapCol = nextFreeCol(h, start);
+    headerWrites.push({ col: mapCol, value: 'Đã review map' });
+  }
+  const pick = (re, fallback) => {
+    const i = findHeaderCol(h, re);
+    return i >= 0 ? i : fallback;
+  };
+  const cols = {
+    pass: pick(/mat\s*khau|password/i, 1),
+    profile: pick(/ten\s*profile|^name$/i, 2),
+    klass: pick(/phan\s*loai|class/i, 3),
+    reviews: pick(/^review$/i, 4),
+    photos: pick(/^(anh|photo|photos)$/i, 5),
+    friends: pick(/ban\s*be|friends/i, 6),
+    status: pick(/trang\s*thai|status/i, 7),
+    cookie: pick(/phien|session|cookie/i, 8),
+    home: geo.addrCol,
+    current: geo.currentCol,
+    inferred: geo.inferredCol,
+    map: mapCol,
+    headerWrites,
+  };
+  cols.lastCol = Math.max(10, cols.pass, cols.profile, cols.klass, cols.reviews, cols.photos, cols.friends,
+    cols.status, cols.cookie, cols.home, cols.current, cols.inferred, cols.map);
+  return cols;
+}
+
+function formatAnalysisCurrent(analysis, resolved) {
+  const loc = analysis && analysis.sessionLocation;
+  if (loc) {
+    if (loc.unformatted) return String(loc.unformatted);
+    if (loc.city || loc.state) {
+      let s = [loc.city, loc.state].filter(Boolean).join(', ');
+      if (loc.zip) s += ` ${loc.zip}`;
+      return s;
+    }
+  }
+  if (resolved && resolved.city) return `${resolved.city}${resolved.state ? `, ${resolved.state}` : ''}`;
+  return '';
+}
+
+function formatAnalysisInferred(analysis) {
+  const inf = (analysis && analysis.inferred) || {};
+  const place = inf.primaryMetro || inf.primaryState || '';
+  if (!place) return '';
+  const st = inf.primaryState ? String(inf.primaryState) : '';
+  if (st && !new RegExp(`(,|\\b)${st.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(String(place))) return `${place}, ${st}`;
+  return String(place);
+}
+
+// Offline backfill from cookies already stored in the account session or the
+// precheck ledger: current/inferred address and, when missing, a best-effort
+// home address. Never launches Chrome or sends a login request.
+function backfillGeoFromStoredCookies(bridge, email, acc) {
+  if (!acc) return { acc, enriched: false, filled: [] };
+  const profile = (acc.profile && typeof acc.profile === 'object') ? acc.profile : {};
+  const needCurrent = !buildCurrentLocation(profile);
+  const needInferred = !buildInferredAddress(profile);
+  const needHome = !acc.home_address;
+  const needGeoProfile = !profile.geoProfile;
+  if (!needCurrent && !needInferred && !needHome && !needGeoProfile) return { acc, enriched: false, filled: [] };
+  const candidates = [];
+  if (acc.session && Array.isArray(acc.session.cookies) && acc.session.cookies.length) candidates.push(acc.session.cookies);
+  try {
+    const row = bridge.db.prepare("SELECT cookie_json FROM precheck_results WHERE lower(trim(email))=lower(trim(?)) AND verdict='valid' AND cookie_json IS NOT NULL ORDER BY id DESC LIMIT 1").get(email);
+    if (row && row.cookie_json) { try { candidates.push(JSON.parse(row.cookie_json)); } catch (e) { /* ignore */ } }
+  } catch (e) { /* ledger optional */ }
+  for (const cookies of candidates) {
+    let analysis; let geo;
+    try { analysis = analyzeYelpCookies(cookies); geo = geoFromCookieAnalysis(analysis); } catch (e) { continue; }
+    const cur = formatAnalysisCurrent(analysis, geo && geo.ok ? geo : null);
+    const inf = formatAnalysisInferred(analysis);
+    if (!cur && !inf) continue;
+    const filled = [];
+    const merged = { ...profile };
+    if (needCurrent && cur) { merged.currentLocation = cur; filled.push('currentLocation'); }
+    if (needInferred && inf) { merged.inferredAddress = inf; filled.push('inferredAddress'); }
+    if (!merged.currentLocation && cur) merged.currentLocation = cur;
+    if (!merged.inferredAddress && inf) merged.inferredAddress = inf;
+    if (needGeoProfile) {
+      merged.geoProfile = {
+        ...analysis,
+        resolved: geo && geo.ok ? { city: geo.city, state: geo.state, metro: geo.metro, tz: geo.tz, source: geo.source, expectedTz: geo.expectedTz || geo.tz } : null,
+        updatedAt: new Date().toISOString(),
+      };
+      filled.push('geoProfile');
+    }
+    let bestHome = null;
+    if (needHome && geo && geo.ok && geo.source === 'cookie_location' && geo.homeCity && geo.state) {
+      bestHome = `${geo.homeCity}, ${geo.state}`;
+      filled.push('homeAddress');
+    }
+    bridge.saveProfile(email, { profile: merged, homeAddress: bestHome || undefined });
+    let updated = bridge.getAccount(email) || acc;
+    if (!updated.city && geo && geo.ok) {
+      const patch = { email };
+      patch.city = geo.city;
+      if (geo.state) patch.state = geo.state;
+      if (geo.metro) patch.metro = geo.metro;
+      if (!updated.tz) { patch.tz = geo.tz; patch.locale = geo.locale || 'en-US'; }
+      updated = bridge.upsertAccount(patch);
+    }
+    return { acc: updated, enriched: filled.length > 0, filled };
+  }
+  return { acc, enriched: false, filled: [] };
 }
 
 // Resolve the three geo columns (Home address, Current location, Inferred
@@ -291,7 +435,7 @@ function resolveGeoColumns(header, includeAddress) {
   }
   const h = Array.isArray(header) ? header : [];
   const headerWrites = [];
-  let addrCol = findHeaderCol(h, /home\s*address|địa chỉ/i);
+  let addrCol = findHeaderCol(h, /home\s*address|dia\s*chi/i);
   if (addrCol < 0) {
     addrCol = nextFreeCol(h, 11);
     headerWrites.push({ col: addrCol, value: 'Home address' });
@@ -373,18 +517,18 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
   const headerRes = await sheetRequest({ token, spreadsheetId: conf.spreadsheetId, pathname: `/values/${encodeURIComponent(`${q}!A1:Z1`)}`, fetchImpl });
   const header = (headerRes.values && headerRes.values[0]) || [];
 
-  // Geo columns: reuse existing headers, otherwise place Home address / Current
-  // location / Inferred address in the first free cells from L onward. Never
-  // overwrite a titled column.
-  const geoCols = resolveGeoColumns(header, includeAddress);
-  const addrCol = geoCols.addrCol;
-  const currentCol = geoCols.currentCol;
-  const inferredCol = geoCols.inferredCol;
-  const headerWrites = geoCols.headerWrites;
+  // Resolve semantic columns from the header; missing geo columns are placed
+  // in the first free cells from L onward without overwriting any other title.
+  const cols = resolveAccountColumns(header, includeAddress);
+  const addrCol = cols.home;
+  const currentCol = cols.current;
+  const inferredCol = cols.inferred;
+  const headerWrites = cols.headerWrites;
   const addrLetter = addrCol >= 0 ? columnLetter(addrCol) : null;
   const currentLetter = currentCol >= 0 ? columnLetter(currentCol) : null;
   const inferredLetter = inferredCol >= 0 ? columnLetter(inferredCol) : null;
-  const lastCol = Math.max(10, addrCol, currentCol, inferredCol);
+  const lastCol = cols.lastCol;
+  const letter = c => (c >= 0 ? columnLetter(c) : null);
 
   // Widen the tab before writing: a fixed 11-column grid rejects new columns outright.
   let grid = { expanded: 0 };
@@ -431,9 +575,9 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
     const reviews = profile && Number.isFinite(Number(profile.reviews)) ? Number(profile.reviews) : null;
     const photos = profile && Number.isFinite(Number(profile.photos)) ? Number(profile.photos) : null;
     const friends = profile && Number.isFinite(Number(profile.friends)) ? Number(profile.friends) : null;
-    const klass = classifyAccount(profile) || (acc.class ? String(acc.class) : '');
+    const klass = normalizeClass(classifyAccount(profile) || (acc.class ? String(acc.class) : ''));
     const map = reviewMapOf(bridge, email);
-    const state = acc.state ? String(acc.state) : '';
+    const status = statusForAccount(acc, map);
     const pass = acc.pass ? String(acc.pass) : '';
     const cookie = cookieStringOf(acc.session);
     const addr = includeAddress ? buildAddress(profile, acc) : '';
@@ -450,18 +594,15 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
       }
       const row = [];
       row[0] = email;
-      // The operator asked for the full inventory in the sheet: password and
-      // session cookie string are written verbatim, never blanked.
-      row[1] = pass;
-      row[2] = profileUrl || name;
-      row[3] = klass;
-      row[4] = reviews == null ? '' : reviews;
-      row[5] = photos == null ? '' : photos;
-      row[6] = friends == null ? '' : friends;
-      row[7] = state;
-      row[8] = map.count;
-      row[9] = map.names;
-      row[10] = cookie;
+      row[cols.pass] = pass;
+      row[cols.profile] = profileUrl || name;
+      row[cols.klass] = klass;
+      row[cols.reviews] = reviews == null ? '' : reviews;
+      row[cols.photos] = photos == null ? '' : photos;
+      row[cols.friends] = friends == null ? '' : friends;
+      row[cols.status] = status;
+      row[cols.cookie] = cookie;
+      row[cols.map] = map.names;
       if (addrCol >= 0) row[addrCol] = addr;
       if (currentCol >= 0) row[currentCol] = currentLoc;
       if (inferredCol >= 0) row[inferredCol] = inferredAddr;
@@ -483,16 +624,15 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
       data.push({ range: `${q}!${col}${rowIndex}`, values: [[value === null || value === undefined ? '' : value]] });
     };
     const before = data.length;
-    put('B', pass);
-    put('C', profileUrl);
-    put('D', klass);
-    put('E', reviews);
-    put('F', photos);
-    put('G', friends);
-    put('H', state);
-    forcePut('I', map.count);
-    forcePut('J', map.names);
-    put('K', cookie);
+    put(letter(cols.pass), pass);
+    put(letter(cols.profile), profileUrl);
+    put(letter(cols.klass), klass);
+    put(letter(cols.reviews), reviews);
+    put(letter(cols.photos), photos);
+    put(letter(cols.friends), friends);
+    put(letter(cols.status), status);
+    put(letter(cols.cookie), cookie);
+    put(letter(cols.map), map.names);
     if (addrLetter) put(addrLetter, addr);
     if (currentLetter) put(currentLetter, currentLoc);
     if (inferredLetter) put(inferredLetter, inferredAddr);
@@ -613,15 +753,16 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
   const header = (values[0] || []).slice();
   const bodyRows = values.slice(1);
 
-  const geoCols = resolveGeoColumns(header, includeAddress);
-  const addrCol = geoCols.addrCol;
-  const currentCol = geoCols.currentCol;
-  const inferredCol = geoCols.inferredCol;
-  const headerWrites = geoCols.headerWrites;
+  const cols = resolveAccountColumns(header, includeAddress);
+  const addrCol = cols.home;
+  const currentCol = cols.current;
+  const inferredCol = cols.inferred;
+  const headerWrites = cols.headerWrites;
   const addrLetter = addrCol >= 0 ? columnLetter(addrCol) : null;
   const currentLetter = currentCol >= 0 ? columnLetter(currentCol) : null;
   const inferredLetter = inferredCol >= 0 ? columnLetter(inferredCol) : null;
-  const lastCol = Math.max(10, addrCol, currentCol, inferredCol);
+  const lastCol = cols.lastCol;
+  const letter = c => (c >= 0 ? columnLetter(c) : null);
   let grid = { expanded: 0 };
   try {
     grid = await ensureColumns({ token, spreadsheetId: conf.spreadsheetId, tab, minColumns: lastCol + 1, fetchImpl: retryFetch });
@@ -658,9 +799,9 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
     const reviews = profile && Number.isFinite(Number(profile.reviews)) ? Number(profile.reviews) : null;
     const photos = profile && Number.isFinite(Number(profile.photos)) ? Number(profile.photos) : null;
     const friends = profile && Number.isFinite(Number(profile.friends)) ? Number(profile.friends) : null;
-    const klass = classifyAccount(profile) || (acc.class ? String(acc.class) : '');
+    const klass = normalizeClass(classifyAccount(profile) || (acc.class ? String(acc.class) : ''));
     const map = reviewMapOf(bridge, email);
-    const state = acc.state ? String(acc.state) : '';
+    const status = statusForAccount(acc, map);
     const pass = acc.pass ? String(acc.pass) : '';
     const cookie = cookieStringOf(acc.session);
     const addr = includeAddress ? buildAddress(profile, acc) : '';
@@ -671,16 +812,15 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
       if (!append) { skipped++; missing.push(email); continue; }
       const row = [];
       row[0] = email;
-      row[1] = pass;
-      row[2] = profileUrl || name;
-      row[3] = klass;
-      row[4] = reviews == null ? '' : reviews;
-      row[5] = photos == null ? '' : photos;
-      row[6] = friends == null ? '' : friends;
-      row[7] = state;
-      row[8] = map.count;
-      row[9] = map.names;
-      row[10] = cookie;
+      row[cols.pass] = pass;
+      row[cols.profile] = profileUrl || name;
+      row[cols.klass] = klass;
+      row[cols.reviews] = reviews == null ? '' : reviews;
+      row[cols.photos] = photos == null ? '' : photos;
+      row[cols.friends] = friends == null ? '' : friends;
+      row[cols.status] = status;
+      row[cols.cookie] = cookie;
+      row[cols.map] = map.names;
       if (addrCol >= 0) row[addrCol] = addr;
       if (currentCol >= 0) row[currentCol] = currentLoc;
       if (inferredCol >= 0) row[inferredCol] = inferredAddr;
@@ -695,19 +835,15 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
       if (typeof value === 'number' && !(value > 0) && !acc.profile_synced_at) return;
       data.push({ range: `${q}!${col}${rowIndex}`, values: [[value]] });
     };
-    const forcePut = (col, value) => {
-      data.push({ range: `${q}!${col}${rowIndex}`, values: [[value === null || value === undefined ? '' : value]] });
-    };
-    put('B', pass);
-    put('C', profileUrl);
-    put('D', klass);
-    put('E', reviews);
-    put('F', photos);
-    put('G', friends);
-    put('H', state);
-    forcePut('I', map.count);
-    forcePut('J', map.names);
-    put('K', cookie);
+    put(letter(cols.pass), pass);
+    put(letter(cols.profile), profileUrl);
+    put(letter(cols.klass), klass);
+    put(letter(cols.reviews), reviews);
+    put(letter(cols.photos), photos);
+    put(letter(cols.friends), friends);
+    put(letter(cols.status), status);
+    put(letter(cols.cookie), cookie);
+    put(letter(cols.map), map.names);
     if (addrLetter) put(addrLetter, addr);
     if (currentLetter) put(currentLetter, currentLoc);
     if (inferredLetter) put(inferredLetter, inferredAddr);
@@ -883,8 +1019,169 @@ async function syncReviewRows({ cfg, bridge, encids = [], rows = null, log = nul
   return { updated, appended: appendRows.length, skipped, tab };
 }
 
+const ACCOUNT_HEADERS = [
+  'Tài khoản', 'Mật khẩu', 'Tên profile', 'Phân loại', 'Review', 'Ảnh', 'Bạn bè',
+  'Trạng thái', 'Phiên', 'Home address', 'Current location', 'Inferred address', 'Đã review map',
+];
+
+function classRank(k) {
+  const v = normalizeClass(k);
+  if (v === 'vip') return 0;
+  if (v === 'normal') return 1;
+  if (v === 'Trắng') return 2;
+  return 3;
+}
+
+function blankCounts(rows, layout) {
+  const out = {};
+  for (const [label, idx] of layout) {
+    out[label] = rows.filter(r => {
+      const v = r && r[idx];
+      return v === null || v === undefined || String(v).trim() === '';
+    }).length;
+  }
+  return out;
+}
+
+// One-shot reconciliation for the operator's account tab:
+//  - offline geo backfill from stored session/precheck cookies (no Chrome/login)
+//  - drop the legacy "Đã đăng" column
+//  - move "Đã review map" to the far right after Inferred address
+//  - normalize Phân loại (vip / normal / Trắng) and Trạng thái (Sai pass / Valid / Used)
+//  - sort rows vip -> normal -> Trắng (stable within a tier)
+async function reconcileAccountSheet({ cfg, bridge, enrich = true, dryRun = false, log = null, fetchImpl = fetch, tokenProvider = null, retryDelaysMs = null } = {}) {
+  const conf = loadSheetConfig(cfg);
+  if (!conf.spreadsheetId) throw new Error('sheet spreadsheetId is not configured (agent/data/sheet.json or SPREADSHEET_ID)');
+  if (!tokenProvider && (!conf.credentialsFile || !fs.existsSync(conf.credentialsFile))) {
+    throw new Error(`sheet credentials file not found: ${conf.credentialsFile || '(unset)'}`);
+  }
+  const retryFetch = makeRetryingFetch(fetchImpl, Array.isArray(retryDelaysMs) ? { retryDelaysMs } : {});
+  const token = tokenProvider ? await tokenProvider(conf) : await getAccessToken(conf, retryFetch);
+  const tab = String(conf.tab || DEFAULT_TAB);
+  const q = `'${tab.replace(/'/g, "''")}'`;
+  const allRes = await sheetRequest({ token, spreadsheetId: conf.spreadsheetId, pathname: `/values/${encodeURIComponent(q)}`, fetchImpl: retryFetch });
+  const values = allRes.values || [];
+  const oldHeader = values[0] || [];
+  const oldRows = values.slice(1).filter(r => String((r && r[0]) || '').trim());
+  const cols = resolveAccountColumns(oldHeader, true);
+  const postedIdx = findHeaderCol(oldHeader, /\bda\s+dang\b|posted/i);
+  const hasOldLayout = oldHeader.some(h => /\bda\s+dang\b|posted/i.test(normHeaderText(h)));
+
+  const beforeLayout = [
+    ['Tên profile', cols.profile], ['Phân loại', cols.klass], ['Review', cols.reviews], ['Ảnh', cols.photos],
+    ['Bạn bè', cols.friends], ['Trạng thái', cols.status], ['Phiên', cols.cookie],
+    ['Home address', cols.home], ['Current location', cols.current], ['Inferred address', cols.inferred],
+    ['Đã review map', cols.map],
+  ];
+  const missingBefore = blankCounts(oldRows, beforeLayout);
+
+  const legacyRows = [];
+  const records = [];
+  let enrichedGeo = 0;
+  for (let i = 0; i < oldRows.length; i++) {
+    const r = oldRows[i] || [];
+    const email = String(r[0] || '').trim();
+    if (!email) continue;
+    const oldPass = r[cols.pass] == null ? '' : String(r[cols.pass]);
+    const oldName = r[cols.profile] == null ? '' : String(r[cols.profile]);
+    const oldClass = r[cols.klass] == null ? '' : String(r[cols.klass]);
+    const oldReviews = r[cols.reviews] == null ? '' : r[cols.reviews];
+    const oldPhotos = r[cols.photos] == null ? '' : r[cols.photos];
+    const oldFriends = r[cols.friends] == null ? '' : r[cols.friends];
+    const oldStatus = r[cols.status] == null ? '' : String(r[cols.status]);
+    const oldPosted = postedIdx >= 0 && r[postedIdx] != null ? String(r[postedIdx]) : '';
+    const oldCookie = r[cols.cookie] == null ? '' : String(r[cols.cookie]);
+    const oldHome = r[cols.home] == null ? '' : String(r[cols.home]);
+    const oldCurrent = r[cols.current] == null ? '' : String(r[cols.current]);
+    const oldInferred = r[cols.inferred] == null ? '' : String(r[cols.inferred]);
+    const oldMap = r[cols.map] == null ? '' : String(r[cols.map]);
+
+    let acc = bridge.getAccount(email);
+    let out;
+    if (acc) {
+      if (enrich && !dryRun) {
+        const bf = backfillGeoFromStoredCookies(bridge, email, acc);
+        acc = bf.acc || bridge.getAccount(email) || acc;
+        if (bf.enriched) enrichedGeo++;
+      }
+      const profile = acc.profile || null;
+      const name = profile && profile.name ? String(profile.name).trim() : '';
+      const profileUrl = profile && profile.profileUrl ? String(profile.profileUrl).trim() : '';
+      const dbReviews = profile && profile.reviews !== null && profile.reviews !== undefined && profile.reviews !== '' && Number.isFinite(Number(profile.reviews)) ? Number(profile.reviews) : null;
+      const dbPhotos = profile && profile.photos !== null && profile.photos !== undefined && profile.photos !== '' && Number.isFinite(Number(profile.photos)) ? Number(profile.photos) : null;
+      const dbFriends = profile && profile.friends !== null && profile.friends !== undefined && profile.friends !== '' && Number.isFinite(Number(profile.friends)) ? Number(profile.friends) : null;
+      const reviews = dbReviews == null ? oldReviews : dbReviews;
+      const photos = dbPhotos == null ? oldPhotos : dbPhotos;
+      const friends = dbFriends == null ? oldFriends : dbFriends;
+      const klass = normalizeClass(classifyAccount(profile) || (acc.class ? String(acc.class) : '') || oldClass);
+      const map = reviewMapOf(bridge, email);
+      const pass = acc.pass ? String(acc.pass) : oldPass;
+      const cookie = cookieStringOf(acc.session) || oldCookie;
+      const home = buildAddress(profile, acc) || oldHome || '';
+      let current = buildCurrentLocation(profile) || oldCurrent || '';
+      let inferred = buildInferredAddress(profile) || oldInferred || '';
+      if (!current && home) current = home;
+      if (!inferred && (home || current)) inferred = home || current;
+      const mapNames = map.names || oldMap || '';
+      const st = String(acc.state || '').toLowerCase();
+      const used = Number(map.count) > 0 || Number(oldPosted) > 0 || /đã\s*đánh\s*giá|used/i.test(oldStatus);
+      const status = /dead|banned|closed|removed|needs_email|invalid/.test(st) ? 'Sai pass' : (used ? 'Used' : 'Valid');
+      out = [email, pass, profileUrl || name || oldName, klass, reviews, photos, friends, status, cookie, home, current, inferred, mapNames];
+    } else {
+      legacyRows.push(email);
+      const klass = normalizeClass(oldClass);
+      const used = Number(oldPosted) > 0 || /đã\s*đánh\s*giá|used/i.test(oldStatus);
+      const status = /sai\s*pass|fail|dead|invalid|banned|closed/i.test(oldStatus) ? 'Sai pass' : (used ? 'Used' : 'Valid');
+      out = [email, oldPass, oldName, klass, oldReviews, oldPhotos, oldFriends, status, oldCookie, oldHome, oldCurrent, oldInferred, oldMap];
+    }
+    records.push({ row: out, idx: i, rank: classRank(out[3]) });
+  }
+
+  const sorted = records
+    .sort((a, b) => (a.rank - b.rank) || (a.idx - b.idx))
+    .map(x => x.row.slice(0, ACCOUNT_HEADERS.length));
+
+  const afterLayout = ACCOUNT_HEADERS.map((h, i) => [h, i]);
+  const missingAfter = blankCounts(sorted, afterLayout);
+  const countsBy = idx => sorted.reduce((m, r) => { const k = String(r[idx] || ''); m[k] = (m[k] || 0) + 1; return m; }, {});
+  const summary = {
+    rows: sorted.length,
+    legacyRows: legacyRows.length,
+    enrichedGeo,
+    removedColumns: hasOldLayout ? ['Đã đăng'] : [],
+    movedColumns: ['Đã review map -> M'],
+    sortedBy: 'vip > normal > Trắng',
+    classCounts: countsBy(3),
+    statusCounts: countsBy(7),
+    missingBefore,
+    missingAfter,
+    dryRun,
+  };
+  if (!dryRun) {
+    const grid = await ensureColumns({ token, spreadsheetId: conf.spreadsheetId, tab, minColumns: ACCOUNT_HEADERS.length, fetchImpl: retryFetch });
+    if (grid && grid.missing) throw new Error(`sheet tab not found: ${JSON.stringify(tab)}`);
+    const lastRow = sorted.length + 1;
+    await sheetRequest({
+      token, spreadsheetId: conf.spreadsheetId,
+      pathname: `/values/${encodeURIComponent(`${q}!A1:M${lastRow}`)}?valueInputOption=RAW`,
+      method: 'PUT', body: { values: [ACCOUNT_HEADERS, ...sorted] }, fetchImpl: retryFetch,
+    });
+    // Clear any legacy columns to the right of the new 13-column layout.
+    try {
+      await sheetRequest({
+        token, spreadsheetId: conf.spreadsheetId,
+        pathname: `/values/${encodeURIComponent(`${q}!N1:Z${Math.max(lastRow, 100)}`)}:clear`,
+        method: 'POST', body: {}, fetchImpl: retryFetch,
+      });
+    } catch (e) { if (log) log.warn('sheet_clear_trailing_failed', { err: String(e && e.message || e).slice(0, 160) }); }
+    if (log) log.info('sheet_reconcile', { ...summary, at: new Date(now()).toISOString() });
+  }
+  return { summary, headers: ACCOUNT_HEADERS, rows: dryRun ? [] : sorted.map(r => r.map((v, i) => (i === 0 || i === 1 ? '[hidden]' : v))) };
+}
+
 module.exports = {
-  SCOPE, DEFAULT_TAB, DEFAULT_REVIEW_TAB, REVIEW_HEADERS,
+  SCOPE, DEFAULT_TAB, DEFAULT_REVIEW_TAB, REVIEW_HEADERS, ACCOUNT_HEADERS,
   loadSheetConfig, getAccessToken, clearTokenCache, columnLetter, ensureColumns, ensureNamedTab, normalizeTabTitle,
-  syncAccounts, syncAccountsBatch, syncReviewRows, buildAddress, cookieStringOf, markSheetSynced, makeRetryingFetch,
+  syncAccounts, syncAccountsBatch, syncReviewRows, reconcileAccountSheet, buildAddress, buildCurrentLocation, buildInferredAddress,
+  normalizeClass, statusForAccount, backfillGeoFromStoredCookies, cookieStringOf, markSheetSynced, makeRetryingFetch,
 };

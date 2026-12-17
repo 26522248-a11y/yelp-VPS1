@@ -70,9 +70,9 @@ test('syncAccounts appends a missing valid account in the existing A-L layout', 
     assert.equal(row[4], 9);
     assert.equal(row[5], 2);
     assert.equal(row[6], 4);
-    assert.equal(row[7], 'valid');
-    assert.equal(row[8], 0, 'I = 0 with no mapped reviews');
-    assert.equal(row[9], '', 'J blank with no mapped reviews');
+    assert.equal(row[7], 'Valid');
+    assert.equal(row[8], null, 'legacy Đã đăng count column is dropped');
+    assert.equal(row[9], '', 'review map stays blank with no mapped reviews');
     assert.equal(row[10], 'zss=COOKIE');
     assert.equal(row[11], 'Katy, TX');
     assert.ok(Number(bridge.getAccount('valid@example.com').profile.sheetSyncedAt) > 0, 'row is marked synced');
@@ -113,7 +113,8 @@ test('syncAccounts updates J (Đã review map) on an existing row', async () => 
     await syncAccounts({ cfg, bridge, emails: ['j@example.com'], fetchImpl, tokenProvider: async () => 'tok' });
     const byRange = Object.fromEntries((batch && batch.data || []).map(d => [d.range.split('!')[1], d.values[0][0]]));
     assert.equal(byRange.J2, 'Cafe J', 'J lists mapped business names');
-    assert.equal(byRange.I2, 1, 'I counts mapped reviews');
+    assert.equal(byRange.I2, undefined, 'legacy Đã đăng count column is no longer written');
+    assert.equal(byRange.H2, 'Used', 'status is Used once a review was created');
   } finally { bridge.close(); }
 });
 

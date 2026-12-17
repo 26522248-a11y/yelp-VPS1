@@ -800,6 +800,18 @@ async function runExecution(ctx, opts = {}) {
 async function cmdProfiles(ctx) {
   const f = ctx.args.flags;
   const limit = f.limit || 50;
+  if (f.reconcileSheet) {
+    const sheetSync = require('../ops/sheetSync');
+    const res = await sheetSync.reconcileAccountSheet({
+      cfg: ctx.cfg, bridge: ctx.bridge, enrich: true, dryRun: !!f.dryRun, log: ctx.log,
+    });
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { mode: 'sheet-reconcile', ...res.summary },
+      data: { headers: res.headers },
+      next: ['node agent/bin/cli.js profiles --json', 'node agent/bin/cli.js profiles --sync-sheet --json'],
+    };
+  }
   if (!f.syncSheet) {
     const reveal = !!f.reveal;
     const maskEmail = (e) => {
