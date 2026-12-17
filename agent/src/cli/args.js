@@ -191,6 +191,19 @@ const COMMANDS = {
     },
     positional: 1,
   },
+  'enrich-fast': {
+    summary: 'fast enrich: offline cookie geo + public userid stats (no login), fallback to validate on failure',
+    flags: {
+      'precheck-run': { type: 'string' },
+      email: { type: 'string' },
+      limit: { type: 'int', min: 1, max: 10000 },
+      'no-fallback': { type: 'bool' },
+      'no-sheet': { type: 'bool' },
+      'dry-run': { type: 'bool' },
+      reveal: { type: 'bool' },
+    },
+    positional: 0,
+  },
   run: {
     summary: 'execute PENDING items, bounded by --limit (single engine)',
     flags: { ...LIMITS, rate: { type: 'float', min: 0.01, max: 20 }, guard: { type: 'bool' }, 'no-guard': { type: 'bool' } },

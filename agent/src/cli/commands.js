@@ -19,6 +19,7 @@ const { suggestNext } = require('./output');
 const { usageText } = require('./args');
 const { readLegacy } = require('../state/legacy');
 const { cmdIdentity, cmdObserve } = require('./planCommands');
+const { runFastEnrich } = require('../ops/fastEnrich');
 
 function readPause(cfg) {
   for (const { file, kind } of [{ file: cfg.pausedHumanFile, kind: 'needs_human' }, { file: cfg.pauseFile, kind: 'paused' }]) {
@@ -2232,6 +2233,7 @@ const REGISTRY = {
   validate: { run: cmdValidate, lock: false },
   precheck: { run: cmdPrecheck, lock: false },
   pipeline: { run: cmdPipeline, lock: false },
+  'enrich-fast': { run: cmdEnrichFast, lock: false },
   run: { run: cmdRun, lock: false },
   profiles: { run: cmdProfiles, lock: false },
   post: { run: cmdPost, lock: false },
@@ -2256,9 +2258,13 @@ function needsLock(parsed) {
   return true;
 }
 
+async function cmdEnrichFast(ctx) {
+  return runFastEnrich(ctx, { flags: ctx.args.flags });
+}
+
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
-  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion, cmdValidate, cmdPrecheck, cmdPipeline,
+  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion, cmdValidate, cmdPrecheck, cmdPipeline, cmdEnrichFast,
   cmdIdentity, cmdObserve, cmdProfiles, cmdGen, genContext,
   planAndMaybeGenerate, generateForPairs, firstSix, recentPairTexts,
   selectResourceCode,

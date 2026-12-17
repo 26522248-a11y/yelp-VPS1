@@ -58,7 +58,7 @@ test('sheet sync widens an 11-column grid before writing the home address (L)', 
     });
     assert.equal(res.updated, 1);
     assert.equal(res.addressColumn, 'L');
-    assert.equal(res.columnsAdded, 1, 'the 11-column tab is widened to 12');
+    assert.equal(res.columnsAdded, 3, 'the 11-column tab is widened to Home/Current/Inferred (L-N)');
     const expand = capture.find(c => c.url.includes(':batchUpdate') && c.body && c.body.requests);
     assert.ok(expand, 'appendDimension request issued');
     assert.equal(expand.body.requests[0].appendDimension.dimension, 'COLUMNS');

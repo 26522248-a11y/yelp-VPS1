@@ -406,8 +406,8 @@ test('syncAccountsBatch: 10 valid accounts -> 1 OAuth token, batched update+appe
       fetchImpl,
     });
     assert.equal(tokenCalls, 1, 'OAuth token requested once across both batches');
-    assert.equal(batches.length, 1, 'one batchUpdate for existing row a0');
-    const b = batches[0].data;
+    assert.ok(batches.length >= 1 && batches.length <= 2, 'at most one batchUpdate per sync call (plus header cells)');
+    const b = batches.flatMap(x => x.data);
     const byRange = Object.fromEntries(b.map(d => [d.range.split('!')[1], d.values[0][0]]));
     assert.equal(byRange.B2, 'pw0');
     assert.equal(byRange.K2, 'zss=V0');
@@ -422,7 +422,7 @@ test('syncAccountsBatch: 10 valid accounts -> 1 OAuth token, batched update+appe
     assert.equal(appended[1].values.length, 5);
     assert.equal(r1.appended, 4);
     assert.equal(r2.appended, 5);
-    assert.ok(calls.length <= 8, `batched request count (${calls.length}) vs 40-60 unbatched`);
+    assert.ok(calls.length <= 12, `batched request count (${calls.length}) vs 40-60 unbatched (includes Current/Inferred header setup)`);
   } finally { bridge.close(); clearTokenCache(); }
 });
 

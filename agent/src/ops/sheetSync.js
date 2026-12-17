@@ -227,6 +227,88 @@ function buildAddress(profile, account) {
   return addr;
 }
 
+// Current Yelp session location from the offline cookie geo analyzer, with the
+// legacy profile.location object as a best-effort fallback.
+function buildCurrentLocation(profile) {
+  if (!profile || typeof profile !== 'object') return '';
+  const gp = profile.geoProfile && typeof profile.geoProfile === 'object' ? profile.geoProfile : null;
+  const loc = gp && gp.sessionLocation && typeof gp.sessionLocation === 'object' ? gp.sessionLocation : null;
+  if (loc) {
+    if (loc.unformatted) return String(loc.unformatted);
+    if (loc.city || loc.state) {
+      let s = [loc.city, loc.state].filter(Boolean).join(', ');
+      if (loc.zip) s += ` ${loc.zip}`;
+      return s;
+    }
+  }
+  if (profile.currentLocation) return String(profile.currentLocation);
+  const l = profile.location;
+  if (l && typeof l === 'object') {
+    const parts = [];
+    if (l.city) parts.push(String(l.city));
+    const tail = [l.state, l.country].filter(Boolean).join(', ');
+    if (tail) parts.push(tail);
+    let addr = parts.join(', ');
+    if (l.zip) addr = addr ? `${addr} ${l.zip}` : String(l.zip);
+    return addr;
+  }
+  return '';
+}
+
+// Inferred residence area from recent-location clustering (cookie geo).
+function buildInferredAddress(profile) {
+  if (!profile || typeof profile !== 'object') return '';
+  const gp = profile.geoProfile && typeof profile.geoProfile === 'object' ? profile.geoProfile : null;
+  const inf = gp && gp.inferred && typeof gp.inferred === 'object' ? gp.inferred : null;
+  if (inf) {
+    const place = inf.primaryMetro || inf.primaryState || '';
+    if (place) {
+      const st = inf.primaryState ? String(inf.primaryState) : '';
+      if (st && !new RegExp(`(,|\\b)${st.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(String(place))) return `${place}, ${st}`;
+      return String(place);
+    }
+  }
+  if (profile.inferredAddress) return String(profile.inferredAddress);
+  return '';
+}
+
+function findHeaderCol(header, re) {
+  return (header || []).findIndex(h => re.test(String(h || '')));
+}
+
+function nextFreeCol(header, start) {
+  let c = Math.max(0, Number(start) || 0);
+  while (c < (header || []).length && String(header[c] || '').trim() !== '') c++;
+  return c;
+}
+
+// Resolve the three geo columns (Home address, Current location, Inferred
+// address). Existing titled columns are reused; missing ones are placed in the
+// next free cells from L onward without overwriting any other title.
+function resolveGeoColumns(header, includeAddress) {
+  if (!includeAddress) {
+    return { addrCol: -1, currentCol: -1, inferredCol: -1, headerWrites: [] };
+  }
+  const h = Array.isArray(header) ? header : [];
+  const headerWrites = [];
+  let addrCol = findHeaderCol(h, /home\s*address|địa chỉ/i);
+  if (addrCol < 0) {
+    addrCol = nextFreeCol(h, 11);
+    headerWrites.push({ col: addrCol, value: 'Home address' });
+  }
+  let currentCol = findHeaderCol(h, /current\s*location/i);
+  if (currentCol < 0) {
+    currentCol = nextFreeCol(h, addrCol + 1);
+    headerWrites.push({ col: currentCol, value: 'Current location' });
+  }
+  let inferredCol = findHeaderCol(h, /inferred\s*address/i);
+  if (inferredCol < 0) {
+    inferredCol = nextFreeCol(h, currentCol + 1);
+    headerWrites.push({ col: inferredCol, value: 'Inferred address' });
+  }
+  return { addrCol, currentCol, inferredCol, headerWrites };
+}
+
 // Internal tier derived from the captured Yelp profile counters.
 function classifyAccount(profile) {
   if (!profile || typeof profile !== 'object') return '';
@@ -291,22 +373,24 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
   const headerRes = await sheetRequest({ token, spreadsheetId: conf.spreadsheetId, pathname: `/values/${encodeURIComponent(`${q}!A1:Z1`)}`, fetchImpl });
   const header = (headerRes.values && headerRes.values[0]) || [];
 
-  // Home-address column: reuse an existing header, otherwise the first empty
-  // column from L onward. Never overwrite a titled column.
-  let addrCol = includeAddress ? header.findIndex(h => /home\s*address|địa chỉ/i.test(String(h || ''))) : -1;
-  let headerWrite = null;
-  if (includeAddress && addrCol < 0) {
-    addrCol = 11; // L
-    while (addrCol < header.length && String(header[addrCol] || '').trim() !== '') addrCol++;
-    headerWrite = { col: addrCol, value: 'Home address' };
-  }
+  // Geo columns: reuse existing headers, otherwise place Home address / Current
+  // location / Inferred address in the first free cells from L onward. Never
+  // overwrite a titled column.
+  const geoCols = resolveGeoColumns(header, includeAddress);
+  const addrCol = geoCols.addrCol;
+  const currentCol = geoCols.currentCol;
+  const inferredCol = geoCols.inferredCol;
+  const headerWrites = geoCols.headerWrites;
   const addrLetter = addrCol >= 0 ? columnLetter(addrCol) : null;
+  const currentLetter = currentCol >= 0 ? columnLetter(currentCol) : null;
+  const inferredLetter = inferredCol >= 0 ? columnLetter(inferredCol) : null;
+  const lastCol = Math.max(10, addrCol, currentCol, inferredCol);
 
-  // Widen the tab before writing: a fixed 11-column grid rejects `L1` outright.
+  // Widen the tab before writing: a fixed 11-column grid rejects new columns outright.
   let grid = { expanded: 0 };
   try {
     grid = await ensureColumns({
-      token, spreadsheetId: conf.spreadsheetId, tab, minColumns: Math.max(11, addrCol + 1), fetchImpl,
+      token, spreadsheetId: conf.spreadsheetId, tab, minColumns: lastCol + 1, fetchImpl,
     });
   } catch (e) {
     if (log) log.warn('sheet_grid_expand_failed', { err: String(e && e.message || e).slice(0, 160) });
@@ -317,7 +401,7 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
     throw new Error(`sheet tab not found: ${JSON.stringify(tab)} (normalized ${JSON.stringify(normalizeTabTitle(tab))})`);
   }
 
-  const readEndCol = columnLetter(Math.max(addrCol, 10));
+  const readEndCol = columnLetter(lastCol);
   const rowsRes = await sheetRequest({ token, spreadsheetId: conf.spreadsheetId, pathname: `/values/${encodeURIComponent(`${q}!A2:${readEndCol}`)}`, fetchImpl });
   const rows = rowsRes.values || [];
   const rowOf = new Map();
@@ -353,6 +437,8 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
     const pass = acc.pass ? String(acc.pass) : '';
     const cookie = cookieStringOf(acc.session);
     const addr = includeAddress ? buildAddress(profile, acc) : '';
+    const currentLoc = includeAddress ? buildCurrentLocation(profile) : '';
+    const inferredAddr = includeAddress ? buildInferredAddress(profile) : '';
 
     const rowIndex = rowOf.get(key);
     if (!rowIndex) {
@@ -377,6 +463,8 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
       row[9] = map.names;
       row[10] = cookie;
       if (addrCol >= 0) row[addrCol] = addr;
+      if (currentCol >= 0) row[currentCol] = currentLoc;
+      if (inferredCol >= 0) row[inferredCol] = inferredAddr;
       appendRows.push(row);
       updated++;
       synced.push(email);
@@ -406,6 +494,8 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
     forcePut('J', map.names);
     put('K', cookie);
     if (addrLetter) put(addrLetter, addr);
+    if (currentLetter) put(currentLetter, currentLoc);
+    if (inferredLetter) put(inferredLetter, inferredAddr);
     // Only a row that actually produced at least one cell counts as synced.
     if (data.length > before) {
       updated++;
@@ -413,11 +503,12 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
     }
   }
 
-  if (headerWrite) {
+  for (const hw of headerWrites) {
+    const hLetter = columnLetter(hw.col);
     await sheetRequest({
       token, spreadsheetId: conf.spreadsheetId,
-      pathname: `/values/${encodeURIComponent(`${q}!${addrLetter}1`)}?valueInputOption=RAW`,
-      method: 'PUT', body: { values: [[headerWrite.value]] }, fetchImpl,
+      pathname: `/values/${encodeURIComponent(`${q}!${hLetter}1`)}?valueInputOption=RAW`,
+      method: 'PUT', body: { values: [[hw.value]] }, fetchImpl,
     });
   }
   if (data.length) {
@@ -522,17 +613,18 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
   const header = (values[0] || []).slice();
   const bodyRows = values.slice(1);
 
-  let addrCol = includeAddress ? header.findIndex(h => /home\s*address|địa chỉ/i.test(String(h || ''))) : -1;
-  let headerWrite = null;
-  if (includeAddress && addrCol < 0) {
-    addrCol = 11;
-    while (addrCol < header.length && String(header[addrCol] || '').trim() !== '') addrCol++;
-    headerWrite = { col: addrCol, value: 'Home address' };
-  }
+  const geoCols = resolveGeoColumns(header, includeAddress);
+  const addrCol = geoCols.addrCol;
+  const currentCol = geoCols.currentCol;
+  const inferredCol = geoCols.inferredCol;
+  const headerWrites = geoCols.headerWrites;
   const addrLetter = addrCol >= 0 ? columnLetter(addrCol) : null;
+  const currentLetter = currentCol >= 0 ? columnLetter(currentCol) : null;
+  const inferredLetter = inferredCol >= 0 ? columnLetter(inferredCol) : null;
+  const lastCol = Math.max(10, addrCol, currentCol, inferredCol);
   let grid = { expanded: 0 };
   try {
-    grid = await ensureColumns({ token, spreadsheetId: conf.spreadsheetId, tab, minColumns: Math.max(11, addrCol + 1), fetchImpl: retryFetch });
+    grid = await ensureColumns({ token, spreadsheetId: conf.spreadsheetId, tab, minColumns: lastCol + 1, fetchImpl: retryFetch });
   } catch (e) {
     if (log) log.warn('sheet_grid_expand_failed', { err: String(e && e.message || e).slice(0, 160) });
   }
@@ -553,8 +645,8 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
   let updated = 0;
   let skipped = 0;
   let requests = 2; // whole-tab read + grid metadata read
-  if (headerWrite) {
-    data.push({ range: `${q}!${addrLetter}1`, values: [[headerWrite.value]] });
+  for (const hw of headerWrites) {
+    data.push({ range: `${q}!${columnLetter(hw.col)}1`, values: [[hw.value]] });
   }
   for (const email of wanted) {
     const key = email.toLowerCase();
@@ -572,6 +664,8 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
     const pass = acc.pass ? String(acc.pass) : '';
     const cookie = cookieStringOf(acc.session);
     const addr = includeAddress ? buildAddress(profile, acc) : '';
+    const currentLoc = includeAddress ? buildCurrentLocation(profile) : '';
+    const inferredAddr = includeAddress ? buildInferredAddress(profile) : '';
     const rowIndex = rowOf.get(key);
     if (!rowIndex) {
       if (!append) { skipped++; missing.push(email); continue; }
@@ -588,6 +682,8 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
       row[9] = map.names;
       row[10] = cookie;
       if (addrCol >= 0) row[addrCol] = addr;
+      if (currentCol >= 0) row[currentCol] = currentLoc;
+      if (inferredCol >= 0) row[inferredCol] = inferredAddr;
       appendRows.push(row);
       updated++;
       synced.push(email);
@@ -613,6 +709,8 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
     forcePut('J', map.names);
     put('K', cookie);
     if (addrLetter) put(addrLetter, addr);
+    if (currentLetter) put(currentLetter, currentLoc);
+    if (inferredLetter) put(inferredLetter, inferredAddr);
     if (data.length > before) { updated++; synced.push(email); }
   }
   if (data.length) {
