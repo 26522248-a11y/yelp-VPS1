@@ -309,27 +309,64 @@ mới → validate → pin geo → warm-up → active → rest → quarantine/de
 - **Validate:** `validate --accounts <file> --dry-run` trước, rồi chạy thật.
   Một nick: `validate --email <e>`. `validate` tự dừng daemon và bật lại;
   làm vào giờ thấp điểm, xác nhận `health` sau khi xong.
-- **Fast precheck 2 tầng (khi có nhiều dòng):** precheck nhanh bằng warm Chrome
-  + 1 sticky GeoNode session/chunk 250 rồi chỉ enrich account `valid`:
+- **Fast precheck (khi có nhiều dòng):** precheck nhanh bằng warm Chrome + 1 sticky
+  SocksNode/GeoNode session mỗi chunk. `--chunk` là đơn vị việc của worker: muốn N worker
+  chạy song song thật thì `chunk ≈ limit / N` (500 dòng, 5 worker → `--chunk 100`;
+  `--chunk 250` chỉ có 2 chunk nên chỉ 2 worker hoạt động):
   ```powershell
-  node agent/bin/cli.js precheck --accounts <file> --skip-lines 249 --limit 6 --workers 1 --chunk 6 --reveal --json --timeout-ms 900000
-  node agent/bin/cli.js pipeline run --accounts <file> --skip-lines 249 --limit 250 --workers 2 --chunk 250 --concurrency 5 --json --timeout-ms 3600000
+  node agent/bin/cli.js precheck --accounts <file> --limit 6 --workers 1 --chunk 6 --json --timeout-ms 900000
+  node agent/bin/cli.js precheck --accounts <file> --limit 500 --workers 5 --chunk 100 --json --timeout-ms 5400000
   node agent/bin/cli.js pipeline status --run <runId> --json
   ```
-  - Gate trước khi chạy full: **6/6 dòng phải có verdict xác định** (`valid/invalid/closed`);
-    nếu gặp `link` → theo yêu cầu chủ bỏ khối ràng buộc kỹ thuật trong plan rồi thử lại.
-  - `precheck` ghi ledger SQLite v13 (`precheck_runs/precheck_results/enrich_queue`);
-    lưu cookie local-only cho valid để enrich tái sử dụng (`cookie_reuse`), fallback login
-    nếu cookie hỏng.
-  - Guard: dừng khi `link > 15%`; `link/unable/error` không bao giờ đánh dấu invalid.
-  - `pipeline run` tự precheck → enrich chỉ valid → sync Sheet; luôn kiểm tra kết quả
-    `verdictComplete`, `enrichQueue`, `sheetSync`, daemon health và restore Tailscale.
+  - Gate trước khi chạy full: **6/6 dòng phải có verdict xác định** (`valid/invalid/closed`,
+    `link=0`, `error=0`). Gặp `link` thì báo chủ, không tự đánh dấu invalid.
+  - `precheck` ghi ledger SQLite (`precheck_runs/precheck_results/enrich_queue`) và lưu
+    cookie local-only cho các dòng `valid`; `link/unable/error` không bao giờ map thành invalid.
+  - `precheck` tốn thời gian vì mỗi lần session SocksNode bị reject/route-noise phải burn
+    session, khởi động lại Chrome + canary rồi retry dòng còn treo; báo tiến độ cho chủ theo
+    `pipeline status --run <runId>` (đừng báo "treo" chỉ vì lâu).
+  - `pipeline run` = precheck → **validate** (cookie_reuse/fallback login) cho chỉ dòng valid
+    → sync Sheet. **Chỉ dùng khi chủ đích muốn nhánh validate**; KHÔNG dùng làm bước mặc định
+    sau precheck (xem mục dưới).
   - Không quên dedupe Sheet/DB/ledger và không in password/cookie ra output.
+- **Sau precheck: ƯU TIÊN `enrich-fast` (không login), KHÔNG mặc định chạy `pipeline run`/`validate`.**
+  `enrich-fast` parse cookie ledger offline lấy geo/inferred + gọi public
+  `user_details?userid=` (không gửi cookie account) để lấy review/bạn bè/ảnh/name/class và lưu
+  `currentLocation` / `inferredAddress` / `geoProfile`; bước nhanh fail thì tự fallback
+  `validate` (trừ `--no-fallback`):
+  ```powershell
+  node agent/bin/cli.js enrich-fast --precheck-run <runId> --limit 500 --json
+  node agent/bin/cli.js enrich-fast --precheck-run <runId> --limit 500 --no-fallback --no-sheet --json
+  node agent/bin/cli.js enrich-fast --email <e> --dry-run --json
+  ```
+  - **Điều kiện đường fast:** account phải đã có trong bảng `accounts` (nếu không →
+    `reason=account_missing`) và `profile.profileUrl` phải chứa `userid=` (nếu không →
+    `reason=no_user_id`). Nick mới tinh sau precheck chưa có 2 thứ này sẽ fallback `validate`
+    từng nick; sau khi nick đã có `profileUrl`, chạy lại `enrich-fast --precheck-run <runId>`
+    để bù `geoProfile` bằng đường nhanh.
+  - **Nhánh `validate` KHÔNG sinh `geoProfile`/`currentLocation`/`inferredAddress`** — chỉ lưu
+    stats (`name/reviews/photos/friends/profileUrl`) + `session` + `home_address`. Nếu chỉ đi
+    validate, cột **K (Current location) / L (Inferred address)** trên Sheet sẽ trống. Bắt buộc
+    chạy `enrich-fast` sau đó (hoặc `profiles --reconcile-sheet`).
+  - Luôn kiểm tra `summary.fast/fallback/failed`, `sheetSync`, `data.rows[].tier`, `reason`;
+    không in cookie/token. `enrich-fast` sync sheet dạng update (`append:false`) — nick chưa có
+    dòng phải được append trước (ví dụ qua `validate`/`profiles --sync-sheet --append`).
+  - Nick còn thiếu K/L (ví dụ `geo_unresolved_geo`) → offline backfill bằng
+    `profiles --reconcile-sheet --dry-run --json` rồi `profiles --reconcile-sheet --json`
+    (không login, không mở Chrome; fallback home address).
+  - Lưu ý output CLI: mảng JSON dài bị rút gọn còn 20 phần tử + sentinel `"…+N"`; đừng đếm
+    phần tử từ `data.*`/`missing` — dùng `summary.*` hoặc kiểm tra read-only riêng.
 - **BẮT BUỘC sau mọi lần validate/enrich:** chạy `profiles --sync-sheet --json`
-  (kiểm tra `updated`/`appended`, `missing` phải rỗng), đảm bảo sheet đã khớp DB
+  (với batch enrich/validate: `updated`/`appended` như kỳ vọng, `missing` của batch phải rỗng;
+  còn `profiles --sync-sheet` không có `--append` sẽ báo `skipped` = số account DB chưa có dòng
+  trên Sheet, chủ yếu là `dead`/`new` — không phải lỗi của batch vừa chạy), đảm bảo sheet đã khớp DB
   trước khi báo xong; không chờ chủ nhắc. Dedupe email với sheet/DB và trong file
   trước khi chạy; không validate lại account đã có dòng hoặc đã `dead`/`needs_email`.
   Nếu chạy nhiều lô, sync sheet sau mỗi lô và kiểm tra daemon `health` up.
+  Muốn thêm dòng cho account DB chưa có trên Sheet thì cần `profiles --sync-sheet --append`
+  (xin phép chủ vì thêm hàng loạt dòng).
+  Khi Sheet cần migrate/sort/chuẩn hoá/backfill geo: `profiles --reconcile-sheet --dry-run --json`
+  trước, xác nhận summary rồi chạy `profiles --reconcile-sheet --json` (backup DB nếu nhiều thay đổi).
 - **Pin geo:** nick mới `identity --action pin --auto-pin`; kiểm tra `city/tz`
   khớp home address. Nick đang active đổi geo phải xin phép (rủi ro lịch sử).
 - **Warm-up:** bài đầu tiên nhẹ: target lớn, cùng metro, text ngắn, giờ tự nhiên.
@@ -339,9 +376,14 @@ mới → validate → pin geo → warm-up → active → rest → quarantine/de
   khi có bằng chứng đã xử lý. Không tự mở hàng loạt.
 - **Không xoá profile** `agent/data/profiles/<sha1>`; cookie/session sống ở đó.
 - **Sheet sync là bước bắt buộc của enrich:** sau validate phải chạy
-  `node agent/bin/cli.js profiles --sync-sheet --json` và xác nhận DB ↔ Sheet khớp
-  (B=pass, C=profile URL, D=class auto vip/normal/Trắng, E/F/G counters, H=state,
-  I=tổng bài đã review map target, J=tên quán đã map hoặc trống, K=cookie, L=location|hometown).
+  `node agent/bin/cli.js profiles --sync-sheet --json` và xác nhận DB ↔ Sheet khớp.
+  Tab `Tài khoản` layout 13 cột A–M: A=email, B=password, C=Tên profile/URL, D=class
+  (`vip`/`normal`/`Trắng`), E=Review, F=Ảnh, G=Bạn bè, H=Trạng thái
+  (`Sai pass`/`Valid`/`Used`), I=Phiên (cookie), J=Home address, K=Current location,
+  L=Inferred address, M=Đã review map. Cột `Đã đăng` đã bỏ; dòng sort `vip → normal → Trắng`.
+  `Sai pass` = login sai pass/dead/closed/precheck invalid; `Valid` = đúng pass chưa dùng;
+  `Used` = đã dùng review/có map review. Sheet có freeze header + cột A, header navy, viền,
+  zebra, màu pastel class/status; password/cookie CLIP, địa chỉ/map WRAP.
 
 ### 7.2. Proxy
 
@@ -567,8 +609,12 @@ node agent/bin/cli.js gen --alias <A> --count 3 --out targets.txt --json
 node agent/bin/cli.js post --alias <A> --rating 5 --text auto --accounts inbox.txt --json
 node agent/bin/cli.js batch --accounts inbox.txt --targets targets.txt --limit 3 --json
 node agent/bin/cli.js run --limit 3 --json
-node agent/bin/cli.js validate --accounts inbox.txt --concurrency 2 --json
+node agent/bin/cli.js precheck --accounts inbox.txt --limit 500 --workers 5 --chunk 100 --json --timeout-ms 5400000
+node agent/bin/cli.js enrich-fast --precheck-run <runId> --limit 500 --json  # ƯU TIÊN sau precheck (không login), fallback validate
+node agent/bin/cli.js validate --accounts inbox.txt --concurrency 5 --precheck-run <runId> --recheck --json  # chỉ khi cần nhánh validate
 node agent/bin/cli.js profiles --sync-sheet --json   # BẮT BUỘC sau validate/enrich
+node agent/bin/cli.js profiles --reconcile-sheet --dry-run --json  # xem trước migrate/sort/backfill
+node agent/bin/cli.js profiles --reconcile-sheet --json            # backfill geo offline + chuẩn hoá sheet
 node agent/bin/cli.js inspect --id <id> --json
 node agent/bin/cli.js retry-dead --state DEAD --limit 3 --json
 node agent/bin/cli.js clean --auto --json

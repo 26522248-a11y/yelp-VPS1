@@ -214,22 +214,29 @@
 - FR-10.1 Sau mỗi lần enrich/lấy profile, engine tự đẩy snapshot lên Sheet một lần
   **sau khi Chrome đóng** (`sheet.autoSync`, mặc định true); lỗi chỉ warn và thử lại ở
   job sau. Không cần gọi tay; `profiles --sync-sheet` chỉ để backfill.
-- FR-10.2 Cột ghi tab `Tài khoản`: B=password, C=URL profile Yelp dạng text thuần (lấy từ
-  `/profile` + `/user_details`, fallback link DOM; đè giá trị cũ), D=phân loại tự động
-  (`vip` nếu reviews ≥4 hoặc friends ≥50; `normal` nếu reviews ≥1 hoặc friends ≥1; còn lại
-  `Trắng`), E=reviews, F=photos, G=friends, H=state, I=tổng số bài đã review các map target,
-  J=tên quán đã map từ `review_history`/`targets` (để trống nếu chưa map target nào),
-  K=cookie string, L=home address lưu nguyên văn cả location và hometown (nối ` | ` nếu khác
-  nhau; header tự thêm, tự nới grid 11 → 12 cột trước khi ghi).
+- FR-10.2 Cột ghi tab `Tài khoản` (layout 13 cột A–M): A=email, B=password,
+  C=Tên profile/URL profile Yelp dạng text thuần (lấy từ `/profile` + `/user_details`, fallback
+  link DOM; đè giá trị cũ), D=phân loại tự động (`vip` nếu reviews ≥4 hoặc friends ≥50;
+  `normal` nếu reviews ≥1 hoặc bạn ≥1, gộp legacy `Thường`; còn lại `Trắng`), E=reviews,
+  F=photos, G=friends, H=`Trạng thái` (`Sai pass`/`Valid`/`Used`), I=`Phiên` (cookie string),
+  J=`Home address`, K=`Current location` (vị trí phiên từ cookie), L=`Inferred address`
+  (vùng suy luận từ recentlocations/lịch sử), M=`Đã review map` (tên quán đã map từ
+  `review_history`/`targets`; để trống nếu chưa map target nào). Cột legacy `Đã đăng` đã bỏ.
   Row khớp theo email cột A (case-insensitive); nick `state=valid` chưa có dòng được
-  tự append; email đã có thì update tại chỗ, không tạo dòng trùng.
+  tự append; email đã có thì update tại chỗ, không tạo dòng trùng; các dòng sort
+  `vip → normal → Trắng`.
+  - `Sai pass` = account dead/banned/closed/removed/needs_email/invalid hoặc precheck
+    invalid/closed/link (kể cả dòng legacy tra ledger); `Valid` = đúng pass chưa dùng review;
+    `Used` = đã dùng review/có map review.
+  - Header tự thêm và grid tự nới tới đủ 13 cột trước khi ghi; profile snapshot có thể chứa
+    `geoProfile`, `currentLocation`, `inferredAddress`.
 - FR-10.3 Số `0` là dữ liệu thật: chỉ bỏ qua `null`/`undefined`/`''`; row chưa bao giờ
   sync hợp lệ thì không ghi đè counter đang có trên Sheet.
 - FR-10.4 Auth bằng JWT RS256 từ service-account key: chữ ký PHẢI giữ Buffer thô trước
   `b64url()` (base64 string hoá trước sẽ bị re-encode thành UTF-8 → "Invalid JWT Signature").
 - FR-10.5 Lỗi auth là `CONFIG_ERROR` kèm `hint`: key thu hồi/không khớp `client_email`
   (`invalid_grant`/`invalid jwt`), hoặc 403 = spreadsheet chưa share cho service account.
-- FR-10.6 Cookie string được ghi vào cột K (theo yêu cầu vận hành); password ghi cột B.
+- FR-10.6 Cookie string được ghi vào cột I (`Phiên`, layout 13 cột A–M); password ghi cột B.
   `sheet.clearSessionAfterSync` (mặc định false) bật mới xoá `accounts.session_json`
   sau khi sync thành công; `profile_dir` luôn giữ.
 - FR-10.7 Tab `Bài đăng` tự tạo: 1 dòng/review (key = encid), cột
@@ -248,12 +255,31 @@
 - FR-10.11 **Router/Enrich**: chỉ account `valid` được enqueue enrich; `validate --precheck-run
   <runId>` ưu tiên inject cookie precheck → `authMode=cookie_reuse` nếu `/profile` hợp lệ,
   fallback cold login nếu cookie hết hạn/challenge (`login_fallback`).
-- FR-10.12 **Pipeline CLI**: `pipeline run --accounts ...` chạy precheck → enrich valid →
-  sync Sheet; `pipeline status --run <id>` đọc ledger; dedupe Sheet/DB/ledger + trong file;
-  `--skip-lines 249` để bắt đầu dòng 250 theo yêu cầu nguồn.
+- FR-10.12 **Pipeline CLI**: `pipeline run --accounts ...` chạy precheck → **validate**
+  (cookie_reuse/fallback login) cho dòng valid → sync Sheet; chỉ dùng khi chủ đích muốn nhánh
+  validate. Sau precheck mặc định **ưu tiên `enrich-fast`** (FR-10.14), không dùng `pipeline run`
+  làm bước enrich mặc định. `pipeline status --run <id>` đọc ledger; dedupe Sheet/DB/ledger +
+  trong file; `--skip-lines 249` để bắt đầu dòng 250 theo yêu cầu nguồn.
 - FR-10.13 **Guard**: dừng precheck/pipeline khi `link > 15%`; burned-exit gate 3
   `link/unable` với 0 password comparison trong 12 POST đầu → burn session, requeue dòng
   chưa có verdict; gate cứng trước khi chạy full: 6/6 dòng có verdict xác định.
+- FR-10.14 **Fast enrich offline-first (`enrich-fast`)**: ưu tiên đường không login —
+  `src/core/yelpCookieGeo.js` parse cookie ledger offline (sessionLocation, OptanonConsent
+  timezone, recentlocations cluster + confidence, wdi/bsi device age, triage) và gọi
+  `user_details?userid=` công khai qua pool observer (không gửi cookie account) để lấy
+  review/bạn bè/ảnh/name/class. Lưu `currentLocation`, `inferredAddress`, `geoProfile` vào
+  `profile_json`; nếu fail bước nhanh thì fallback `validate` cũ (trừ `--no-fallback`).
+  Fast tier cần account đã có trong `accounts` + `profileUrl` chứa `userid=`; thiếu sẽ báo
+  `account_missing`/`no_user_id` và fallback `validate`. Nhánh `validate` KHÔNG sinh
+  `geoProfile`/`currentLocation`/`inferredAddress` (cột K/L Sheet trống) — vì vậy sau precheck
+  phải ưu tiên `enrich-fast`; nick còn thiếu geo bù bằng `profiles --reconcile-sheet`.
+  Không in cookie/token; không dùng đường này thay thế policy pin/validate hiện có.
+- FR-10.15 **Sheet reconcile + trình bày**: `profiles --reconcile-sheet [--dry-run]` backfill
+  geo offline từ cookie session/precheck ledger, migrate layout cũ về 13 cột A–M, chuẩn hoá
+  class/status, sort `vip → normal → Trắng`, giữ dữ liệu legacy; `--dry-run` không ghi DB/Sheet.
+  Tab `Tài khoản` có style nhất quán: freeze header + cột A, header navy chữ trắng, viền
+  ngoài/inner, zebra, màu pastel cho class/status, password/cookie `CLIP`, địa chỉ/map `WRAP`.
+  Sau mọi thay đổi dữ liệu sheet phải reconcile/kiểm tra DB ↔ Sheet khớp.
 
 ### FR-11. Proxy pool và SocksNode
 

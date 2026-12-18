@@ -1124,14 +1124,24 @@ async function reconcileAccountSheet({ cfg, bridge, enrich = true, dryRun = fals
       if (!inferred && (home || current)) inferred = home || current;
       const mapNames = map.names || oldMap || '';
       const st = String(acc.state || '').toLowerCase();
-      const used = Number(map.count) > 0 || Number(oldPosted) > 0 || /đã\s*đánh\s*giá|used/i.test(oldStatus);
+      // "Đã review map" (legacy or current) is evidence the account was used
+      // for a review even after legacy "Đã đăng" counts are dropped.
+      const used = Number(map.count) > 0 || Number(oldPosted) > 0 || !!String(mapNames).trim() || /đã\s*đánh\s*giá|used/i.test(oldStatus);
       const status = /dead|banned|closed|removed|needs_email|invalid/.test(st) ? 'Sai pass' : (used ? 'Used' : 'Valid');
       out = [email, pass, profileUrl || name || oldName, klass, reviews, photos, friends, status, cookie, home, current, inferred, mapNames];
     } else {
       legacyRows.push(email);
       const klass = normalizeClass(oldClass);
       const used = Number(oldPosted) > 0 || /đã\s*đánh\s*giá|used/i.test(oldStatus);
-      const status = /sai\s*pass|fail|dead|invalid|banned|closed/i.test(oldStatus) ? 'Sai pass' : (used ? 'Used' : 'Valid');
+      let ledgerVerdict = '';
+      try {
+        const lr = bridge.db.prepare("SELECT verdict FROM precheck_results WHERE lower(trim(email))=lower(trim(?)) ORDER BY id DESC LIMIT 1").get(email);
+        ledgerVerdict = lr && lr.verdict ? String(lr.verdict).toLowerCase() : '';
+      } catch (e) { /* ledger optional */ }
+      const status = (
+        ledgerVerdict === 'invalid' || ledgerVerdict === 'closed' || ledgerVerdict === 'link'
+        || /sai\s*pass|fail|dead|invalid|banned|closed/i.test(oldStatus)
+      ) ? 'Sai pass' : (used ? 'Used' : 'Valid');
       out = [email, oldPass, oldName, klass, oldReviews, oldPhotos, oldFriends, status, oldCookie, oldHome, oldCurrent, oldInferred, oldMap];
     }
     records.push({ row: out, idx: i, rank: classRank(out[3]) });

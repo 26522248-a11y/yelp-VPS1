@@ -143,14 +143,18 @@ thắng auto; prompt 4★ bắt buộc một nitpick. Nội dung sinh **trước
 ## 11. Sheet export
 
 `src/ops/sheetSync.js` ký JWT RS256 từ service-account key (giữ Buffer thô trước `b64url`)
-→ OAuth token. Sau mỗi enrich, engine đẩy profile snapshot (B=password, C=URL profile Yelp,
-D=class auto vip/normal/Trắng, E=reviews, F=photos, G=friends, H=state, I=tổng bài đã review
-các map target, J=tên quán đã map/trống nếu chưa map, K=cookie, L=location|hometown nguyên văn)
-một lần sau khi Chrome đóng; lỗi auth trả `CONFIG_ERROR` kèm `hint` (key thu hồi /
-spreadsheet chưa share cho `client_email`). Nick `state=valid` chưa có dòng được tự
-append; tab `Bài đăng` tự tạo, 1 dòng/review (encid) và update bucket/link sau observer.
-Telegram review events (`review_done`/`review_already`/`review_nr`/`review_removed`) được
-gửi sau khi Chrome đóng.
+→ OAuth token. Tab `Tài khoản` dùng layout **13 cột A–M**: A=email, B=password,
+C=Tên profile/URL profile Yelp, D=class auto `vip`/`normal`/`Trắng`, E=reviews, F=photos,
+G=friends, H=`Trạng thái` (`Sai pass`/`Valid`/`Used`), I=`Phiên` (cookie string),
+J=`Home address`, K=`Current location`, L=`Inferred address`, M=`Đã review map`
+(tên quán đã map hoặc trống). Cột legacy `Đã đăng` đã bỏ. Trạng thái: `Sai pass` cho
+dead/banned/closed/removed/needs_email/invalid hoặc precheck invalid/closed/link; `Used` khi
+có review map/đã dùng review; còn lại `Valid`. Row được sort `vip → normal → Trắng`.
+Sau mỗi enrich, engine đẩy snapshot một lần sau khi Chrome đóng; lỗi auth trả `CONFIG_ERROR`
+kèm `hint` (key thu hồi / spreadsheet chưa share cho `client_email`). Nick `state=valid`
+chưa có dòng được tự append; tab `Bài đăng` tự tạo, 1 dòng/review (encid) và update
+bucket/link sau observer. Telegram review events (`review_done`/`review_already`/`review_nr`/
+`review_removed`) được gửi sau khi Chrome đóng.
 
 ## 11.1 Fast precheck 2 tầng (schema v13)
 
@@ -164,5 +168,41 @@ gửi sau khi Chrome đóng.
   `link > 15%`; verdict `link/unable/error` không bao giờ map thành invalid.
 - `validate --precheck-run <runId>` inject cookie precheck vào CDP trước `/profile`; nếu
   session hợp lệ đánh dấu `authMode=cookie_reuse`, nếu không fallback login thường.
-- CLI `pipeline run` = precheck → enrich chỉ queue valid → sync Sheet; `pipeline status`
-  đọc ledger. Schema `user_version=13` (backup tự động v12 trước migration).
+- CLI `pipeline run` = precheck → **validate** (cookie_reuse/fallback login) chỉ queue valid →
+  sync Sheet; chỉ dùng khi chủ đích muốn nhánh validate, KHÔNG phải bước enrich mặc định sau
+  precheck (mặc định là `enrich-fast`, mục 11.2). `validate` chỉ lưu stats + session +
+  `home_address`, không sinh `geoProfile`/`currentLocation`/`inferredAddress` → cột K/L Sheet
+  trống nếu chỉ đi validate. `pipeline status` đọc ledger. Schema `user_version=13` (backup tự
+  động v12 trước migration).
+
+## 11.2 Fast enrich không login (offline-first + public userid)
+
+- `src/core/yelpCookieGeo.js` thuần offline: parse cookie Yelp (string hoặc cookie jar CDP)
+  → `sessionLocation` (cookie `location` + ZIP nếu có), `browserClock` (`OptanonConsent`:
+  GMT offset/tên vùng/landingPath + kiểm tra `tzMatchesState`), `recentLocations`
+  (`recentlocations` split `;;`), cluster inferred metro + confidence (`HIGH/MEDIUM/COLD`),
+  `device` (`wdi` hex-float + `bsi` page count/age), `triage` (`PASS/FAIL_TZ/WARN_STATELESS/
+  WARN_DISPERSED/COLD`). Không network, không trả cookie/token thô.
+- `src/ops/fastEnrich.js` (`enrich-fast`): đọc cookie valid từ ledger precheck → geo offline
+  → gọi `GET /user_details?userid=<USER_ID>` qua pool observer (không gửi cookie account) để
+  lấy review/friend/photo/name/avatar/elite/class → lưu `profile_json` (`currentLocation`,
+  `inferredAddress`, `geoProfile`) + cập nhật account geo còn thiếu. Nếu bất kỳ bước nhanh
+  nào fail (không có cookie/userId/public fetch/parse lỗi) → fallback `validate` cũ
+  (`--recheck --no-sheet --precheck-run`), có thể tắt bằng `--no-fallback`.
+  Fast tier cần account đã có trong `accounts` + `profileUrl` chứa `userid=`; thiếu →
+  `account_missing`/`no_user_id` và fallback `validate`. Ưu tiên `enrich-fast` sau precheck;
+  sau khi nick đã có `profileUrl` (do fallback validate), chạy lại `enrich-fast --precheck-run`
+  để bù `geoProfile` bằng đường nhanh. Sync Sheet của `enrich-fast` là update (`append:false`),
+  không tự thêm dòng mới; nick thiếu K/L bù bằng `profiles --reconcile-sheet`.
+- `profiles --reconcile-sheet [--dry-run]` backfill geo offline cho account đã có cookie
+  session/ledger (fill `Home address` best-effort nếu trống, `Current location`,
+  `Inferred address`), migrate layout Sheet cũ (bỏ `Đã đăng`, đưa `Đã review map` ra M),
+  chuẩn hoá class/status, sort `vip → normal → Trắng`, giữ legacy row không mất dữ liệu.
+
+## 11.3 Style & vận hành Sheet `Tài khoản`
+
+- Header navy chữ trắng in đậm, freeze hàng 1 + cột A, độ rộng cột riêng, viền ngoài 2px +
+  viền trong 1px, zebra hàng chẵn; `Phân loại` và `Trạng thái` có màu pastel tương phản.
+- Password/cookie dùng `CLIP`; email/tên/địa chỉ/map dùng `WRAP`.
+- Khi cần làm sạch lại dữ liệu Sheet: `profiles --reconcile-sheet --dry-run --json` trước,
+  rồi `profiles --reconcile-sheet --json` (DB backup trước nếu có thay đổi lớn).

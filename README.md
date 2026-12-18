@@ -28,14 +28,14 @@ agent/
   src/adapters/   yelp.js (facade), yelp/{browser,gql,dom}.js, mock.js (offline)
   src/browser/    loginfarm.js, http.js, cookies.js, bw-blocklist.js (CDP + login qua net/pool)
   src/core/       config, errors, forensics, geo, lock, log, logger, policy, redact,
-                  schema, util, genReview, sample, types
+                  schema, util, genReview, sample, types, yelpCookieGeo (offline cookie geo)
   src/content/    timing.js (sampleTimeVisited)
   src/ops/        hygiene.js (killTree + ProfilePolicy + cache), chrome, control, daemon,
-                  maintenance, notify, preview, sheetSync, util
+                  maintenance, notify, preview, sheetSync, fastEnrich, util
   src/net/        pool.js (keep-alive H2/TLS + openTunnel), fingerprint, exitGeo, proxyUrl
   test/           helpers.js + bridge/observer/policy-seed/circadian/execute-runner/
                   adapter-yelp/cli-ops/profiles/proxy-formats/state-v11/os-net/
-                  antidetect/gen-review .test.js + integration.test.js (offline; loopback 127.0.0.1)
+                  antidetect/gen-review/fast-enrich .test.js + integration.test.js (offline; loopback 127.0.0.1)
 tools/            bridge-archive.js, staging-smoke.js (chạy tay sau staging, KHÔNG trong npm test)
 config.yaml       cấu hình duy nhất (strict schema)
 _local/           dữ liệu/proxy/archive (gitignored, không commit)
@@ -74,7 +74,8 @@ node agent/bin/cli.js validate --email <e> --force-cold --json                  
 node agent/bin/cli.js validate --email <e> --sync-geo --no-promote --json
 node agent/bin/cli.js validate --email <e> --full-assets --json                # tắt chặn ảnh/font/media cho debug
 # địa chỉ ngoài 50 bang/không parse được: pinStatus=unmapped_geo (không fallback New York, không auto-pin; sheet giữ nguyên địa chỉ gốc)
-# sheet auto-sync gom lô 25 nick (1 token OAuth cache, 1 batchUpdate + 1 append), ghi B=pass, C=profile URL, D=class auto, I/J=map target, K=cookie, L=location|hometown gốc
+# sheet auto-sync gom lô 25 nick (1 token OAuth cache, 1 batchUpdate + 1 append), tab Tài khoản layout 13 cột A-M:
+# B=pass, C=profile URL, D=class auto, H=trạng thái (Sai pass/Valid/Used), I=cookie, J=Home, K=Current, L=Inferred, M=Đã review map
 # --skip-validated mặc định khi --accounts: bỏ qua nick state valid/dead/banned/closed đã có profile_json/home_address
 
 # geo: ghim city/tz/proxy cho account (--repin ghi đè, --auto-pin tự chọn)
@@ -106,15 +107,28 @@ node agent/bin/cli.js observe --enrich --alias <alias> --json
 node agent/bin/cli.js observe --verify --limit 50 --json
 node agent/bin/cli.js observe --report --json
 
-# fast precheck 2 tầng (warm Chrome + 1 sticky GeoNode session/chunk 250)
-node agent/bin/cli.js precheck --accounts inbox.txt --skip-lines 249 --limit 6 --workers 1 --chunk 6 --reveal --json
-node agent/bin/cli.js pipeline run --accounts inbox.txt --skip-lines 249 --limit 250 --workers 2 --chunk 250 --concurrency 5 --json
+# fast precheck (warm Chrome + sticky SocksNode/GeoNode session/chunk; chunk = limit / workers)
+node agent/bin/cli.js precheck --accounts inbox.txt --limit 6 --workers 1 --chunk 6 --reveal --json
+node agent/bin/cli.js precheck --accounts inbox.txt --limit 500 --workers 5 --chunk 100 --json --timeout-ms 5400000
 node agent/bin/cli.js pipeline status --run <runId> --json
-# precheck lưu cookie local trong ledger v13; validate --precheck-run <runId> thử cookie_reuse trước khi login
+# precheck lưu cookie local trong ledger; sau precheck ƯU TIÊN enrich-fast, KHÔNG mặc định pipeline run/validate
 
-# profile snapshot
+# enrich nhanh không login: cookie offline + public user_details?userid=; fail tự fallback validate
+# fast tier cần account đã có trong DB + profileUrl chứa userid=; nếu không sẽ fallback validate
+node agent/bin/cli.js enrich-fast --precheck-run <runId> --limit 500 --json
+node agent/bin/cli.js enrich-fast --email <e> --dry-run --json
+node agent/bin/cli.js enrich-fast --precheck-run <runId> --limit 500 --no-fallback --no-sheet --json
+
+# CHỈ khi chủ đích muốn nhánh validate (precheck -> validate -> sync Sheet).
+# Lưu ý: validate KHÔNG sinh geoProfile/currentLocation/inferredAddress -> cột K/L trên Sheet trống;
+# phải chạy enrich-fast sau đó hoặc profiles --reconcile-sheet để bù geo.
+node agent/bin/cli.js pipeline run --accounts inbox.txt --limit 500 --workers 5 --chunk 100 --concurrency 5 --json
+
+# profile snapshot + Sheet: layout 13 cột A-M, status Sai pass/Valid/Used, sort vip>normal>Trắng
 node agent/bin/cli.js profiles --json
 node agent/bin/cli.js profiles --sync-sheet --json
+node agent/bin/cli.js profiles --reconcile-sheet --dry-run --json   # xem trước migrate/sort/backfill
+node agent/bin/cli.js profiles --reconcile-sheet --json             # backfill geo offline + chuẩn hoá sheet
 
 node agent/bin/cli.js retry-dead --state DEAD --limit 3 --json
 node agent/bin/cli.js pause --reason "..." --json
@@ -131,20 +145,29 @@ duyệt nội dung và không treo lô vì một lần gọi LLM 10-50s.
 ## Profile snapshot & Sheet
 
 Mỗi lần login, engine lưu tên/bạn bè/review/ảnh + URL profile Yelp + home address (nguyên
-văn cả location và hometown) vào `accounts` (`profile_json`, `home_address`). Sau khi job xong
-(Chrome đã đóng), `sheet.autoSync` đẩy các cột B (mật khẩu), C/D/E/F/G/H, I/J, K (cookie
-string) + `Home address` lên Google Sheet. Sync thành công + `sheet.clearSessionAfterSync`
+văn cả location và hometown) vào `accounts` (`profile_json`, `home_address`). Với tầng nhanh
+`enrich-fast` (không cần login), `yelpCookieGeo.js` parse cookie ledger/precheck offline để lấy
+`sessionLocation`, `recentlocations`, timezone, inferred metro + confidence, rồi gọi
+`/user_details?userid=<USER_ID>` công khai (không gửi cookie account) để lấy tổng
+review/bạn bè/ảnh/name/class; nếu thất bại sẽ fallback `validate` cũ. Sau khi job/enrich xong,
+`sheet.autoSync` đẩy snapshot lên Google Sheet. Sync thành công + `sheet.clearSessionAfterSync`
 → xoá `accounts.session_json` (giữ profile_dir).
 
-**Tài khoản valid mới:** `validate` (và lần enrich đầu tiên của job) tự append một dòng mới
-vào tab `Tài khoản` nếu email chưa có, đúng format A-L hiện tại: A=email, B=password,
-C=URL profile Yelp dạng text thuần (lấy từ `/profile` + `/user_details`, fallback link DOM),
-D=phân loại tự động (`vip` nếu reviews ≥4 hoặc friends ≥50; `normal` nếu reviews ≥1 hoặc
-friends ≥1; còn lại `Trắng`), E=reviews, F=photos, G=friends, H=state, I=tổng số bài đã review
-các map target, J=tên quán đã map (từ `review_history`/`targets`; để trống nếu chưa map gì),
-K=cookie string, L=home address nguyên văn gồm location và hometown (nối bằng ` | ` nếu khác
-nhau). Chỉ `state=valid` mới được append; email đã có thì update tại chỗ, không tạo dòng trùng.
-C, D, I, J được auto-update mỗi lần account được sync.
+**Tab `Tài khoản` — layout 13 cột A–M:**
+A=email, B=password/mật khẩu, C=Tên profile/URL profile Yelp, D=phân loại `vip`/`normal`/`Trắng`,
+E=reviews, F=photos, G=friends, H=`Trạng thái` (`Sai pass` / `Valid` / `Used`),
+I=`Phiên` (cookie string), J=`Home address`, K=`Current location` (vị trí phiên theo cookie),
+L=`Inferred address` (vùng suy luận từ recent-locations + lịch sử), M=`Đã review map`
+(tên quán lấy từ `review_history`/`targets`, để trống nếu chưa map). Cột legacy `Đã đăng` đã bỏ.
+`Sai pass` = dead/banned/closed/removed/needs_email/invalid hoặc precheck invalid/closed/link;
+`Valid` = đúng pass chưa dùng review; `Used` = đã dùng review/có map review. Các dòng được sort
+`vip → normal → Trắng`; `profiles --reconcile-sheet [--dry-run]` backfill geo offline từ cookie
+session + precheck ledger (không login), migrate layout cũ, chuẩn hoá class/status và sort lại.
+Chỉ `state=valid` mới được append; email đã có thì update tại chỗ, không tạo dòng trùng.
+
+**Tab `Tài khoản` còn có style hiển thị:** freeze header + cột A, header navy chữ trắng, viền
+ngoài/inner, zebra, màu pastel cho `vip`/`normal`/`Trắng` và `Valid`/`Used`/`Sai pass`, căn lề và
+độ rộng cột riêng (password/cookie `CLIP`, địa chỉ/map `WRAP`).
 
 **Tab `Bài đăng`:** tự tạo lần đầu, một dòng/review (key = `encid`), update tại chỗ mỗi lần
 observer check. Cột: `alias, account, rating, encid, trạng thái, posted_at, bucket,
@@ -174,9 +197,11 @@ $env:AGENT_TELEGRAM_CHAT_ID   = "<chat-id>"
 
 Đây là **mặc định**: mỗi lần enrich xong là một lần đẩy sheet, không cần gọi tay. Nếu lần
 đẩy trước fail (mất mạng, timeout) thì job sau của cùng account sẽ thử lại; `profiles
---sync-sheet` chỉ còn là công cụ chạy tay/backfill. Tab thiếu cột `L` sẽ được tự nới rộng
-(11 → 12 cột) trước khi ghi. Counter không đọc được (0) sẽ **không** ghi đè giá trị đang có
-trên sheet.
+--sync-sheet` chỉ còn là công cụ chạy tay/backfill. Tab thiếu cột geo sẽ được tự nới rộng tới
+đủ 13 cột (A–M) trước khi ghi. Counter không đọc được (0) sẽ **không** ghi đè giá trị đang có
+trên sheet. Dùng `profiles --reconcile-sheet --dry-run` để xem trước số dòng thiếu/thay đổi và
+`profiles --reconcile-sheet` để backfill geo offline, chuẩn hoá trạng thái, bỏ cột thừa, sort
+vip → normal → Trắng (không cần login).
 Secret sheet nằm ở `agent/data/sheet.json` (gitignored) hoặc env `SPREADSHEET_ID` /
 `GOOGLE_APPLICATION_CREDENTIALS`; `config.yaml` chỉ có `sheet.tab/autoSync/clearSessionAfterSync/configFile`.
 Lỗi auth là `CONFIG_ERROR` kèm `hint`: key bị thu hồi (`invalid_grant` / "Invalid JWT
