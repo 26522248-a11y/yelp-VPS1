@@ -156,7 +156,7 @@ const COMMANDS = {
     flags: {
       accounts: { type: 'string' },
       limit: { type: 'int', min: 1, max: 10000 },
-      workers: { type: 'int', min: 1, max: 10 },
+      workers: { type: 'int', min: 1, max: 16 },
       chunk: { type: 'int', min: 1, max: 1000 },
       provider: { type: 'string', choices: ['auto', 'socksnode', 'geonode'] },
       'skip-lines': { type: 'int', min: 0, max: 100000 },
@@ -176,7 +176,7 @@ const COMMANDS = {
     flags: {
       accounts: { type: 'string' },
       limit: { type: 'int', min: 1, max: 10000 },
-      workers: { type: 'int', min: 1, max: 10 },
+      workers: { type: 'int', min: 1, max: 16 },
       chunk: { type: 'int', min: 1, max: 1000 },
       'skip-lines': { type: 'int', min: 0, max: 100000 },
       'no-dedupe': { type: 'bool' },

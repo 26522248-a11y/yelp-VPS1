@@ -325,7 +325,7 @@ function runWorker({ workerIdx, chunkFile, outFile, secretFile, session, chunkCo
 
 async function runPrecheck(ctx, opts = {}) {
   const t0 = now();
-  const workers = Math.max(1, Math.min(10, Number(opts.workers || 2)));
+  const workers = Math.max(1, Math.min(16, Number(opts.workers || 2)));
   const chunkSize = Math.max(1, Math.min(1000, Number(opts.chunk || 250)));
   const linkStopPct = opts.linkStopPct == null ? 0.15 : Number(opts.linkStopPct);
   const maxAttempts = Math.max(1, Number(opts.maxAttempts || 3));
@@ -334,6 +334,15 @@ async function runPrecheck(ctx, opts = {}) {
   // stays within the per-exit POST budget and its sticky lifetime.
   const MAX_SESSION_POSTS = Math.max(120, Number(opts.maxSessionPosts || 220));
   const MAX_SESSION_AGE_MS = Math.max(60000, Number(opts.maxSessionAgeMs || 20 * 60 * 1000));
+  // Remember exits burned in the last 3 days so probeExit skips them before paying a
+  // Chrome launch; backoff grows on consecutive burns. Chunk size/streams stay unchanged.
+  const PROBE_TRIES = 16;
+  const BURNED_TTL_MS = Math.max(3600000, Number(opts.burnedTtlMs || 3 * 24 * 3600 * 1000));
+  const burnedExits = new Set();
+  try {
+    const burnRows = ctx.bridge.db.prepare("SELECT DISTINCT exit_ip_hash FROM precheck_sessions WHERE status='burned' AND exit_ip_hash IS NOT NULL AND updated_at >= ?").all(now() - BURNED_TTL_MS);
+    for (const r of burnRows) burnedExits.add(String(r.exit_ip_hash));
+  } catch (e) { /* ledger optional */ }
   const cleanPool = [];
   let cleanSessionsReused = 0;
   const takeCleanSession = (needed) => {
@@ -577,6 +586,7 @@ async function runPrecheck(ctx, opts = {}) {
         if (canaryVerdict === 'link_device') sessionBurns++; else sessionBurns++;
         consecutiveBurns++;
         insertSession('burned', `canary:${canaryVerdict}`);
+        if (res.session && res.session.exit && res.session.exit.ipHash) burnedExits.add(String(res.session.exit.ipHash));
         chunkSummaries.push({
           chunk: res.chunkIdx, job: res.jobId, exitCode: res.code, timedOut: res.timedOut,
           rows: res.pending.length, retryRows: res.pending.length, canaryVerdict,
@@ -600,6 +610,7 @@ async function runPrecheck(ctx, opts = {}) {
         continue;
       }
       if (blockedSummary) { sessionBurns++; consecutiveBurns++; } else { consecutiveBurns = 0; }
+      if (blockedSummary && res.session && res.session.exit && res.session.exit.ipHash) burnedExits.add(String(res.session.exit.ipHash));
       const reuseSession = !blockedSummary && res.code === 0;
       const retryAttempted = [];
       const retryUntouched = [];
@@ -724,7 +735,9 @@ async function runPrecheck(ctx, opts = {}) {
     const realComparisons = real.valid + real.invalid + real.closed;
     const rawDenom = realComparisons + real.linkDevice;
     if (consecutiveBurns >= MAX_SESSION_BURNS) stopReason = 'session_burn_loop';
-    else if (rawDenom >= 20 && real.linkDevice / rawDenom > linkStopPct) stopReason = 'link_over_15pct';
+    // Continuous pool checks after every completed chunk; with many workers the first
+    // few chunks are too small a sample and can transiently trip the 15% link guard.
+    else if (rawDenom >= 300 && real.linkDevice / rawDenom > linkStopPct) stopReason = 'link_over_15pct';
   };
   const launchJob = async (job) => {
     let session = job.session;
@@ -737,7 +750,9 @@ async function runPrecheck(ctx, opts = {}) {
         reusedClean = true;
         cleanSessionsReused++;
       } else {
-        const pr = probeExit(provider, 8);
+        const backoffMs = consecutiveBurns > 0 ? Math.min(30000, 2000 * Math.pow(2, Math.min(consecutiveBurns - 1, 4))) : 0;
+        if (backoffMs > 0) await sleep(backoffMs);
+        const pr = probeExit(provider, PROBE_TRIES, burnedExits);
         probes.rejected += pr.rejected;
         probes.bytes += pr.bytes;
         session = pr.session;

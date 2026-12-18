@@ -167,6 +167,18 @@ test('precheck pool reuses proven-clean sessions and sheet dedupe reads whole co
   assert.match(src, /!A1:A`/);
 });
 
+test('precheck skips recently burned exits, backs off after burns, and allows 16 workers', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'precheck', 'run.js'), 'utf8');
+  assert.match(src, /function probeExit\(geo, maxTries = 8, burnedSet = null\)/);
+  assert.match(src, /if \(burnedSet && burnedSet\.has\(ipHash\)\) \{ rejected\+\+; continue; \}/);
+  assert.match(src, /const PROBE_TRIES = 16;/);
+  assert.match(src, /SELECT DISTINCT exit_ip_hash FROM precheck_sessions WHERE status='burned' AND exit_ip_hash IS NOT NULL AND updated_at >= \?/);
+  assert.match(src, /if \(blockedSummary && res\.session && res\.session\.exit && res\.session\.exit\.ipHash\) burnedExits\.add\(String\(res\.session\.exit\.ipHash\)\);/);
+  assert.match(src, /const backoffMs = consecutiveBurns > 0 \? Math\.min\(30000, 2000 \* Math\.pow\(2, Math\.min\(consecutiveBurns - 1, 4\)\)\) : 0;/);
+  assert.match(src, /if \(backoffMs > 0\) await sleep\(backoffMs\);/);
+  assert.match(src, /Math\.min\(16, Number\(opts\.workers \|\| 2\)\)/);
+});
+
 test('precheck worker keeps screen parity without CDP device metrics override', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'precheck', 'worker.js'), 'utf8');
   assert.ok(!/Emulation\.setDeviceMetricsOverride/.test(src.replace(/\/\/[^\n]*/g, '')),

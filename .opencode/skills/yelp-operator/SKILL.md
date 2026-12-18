@@ -329,8 +329,12 @@ mới → validate → pin geo → warm-up → active → rest → quarantine/de
     tiếp (không còn wave barrier phải chờ chunk sạch chạy hết). Session sạch (qua canary, exit 0)
     được **tái sử dụng cho job kế trong hàng đợi** tới khi chạm ~220 POST hoặc 20 phút tuổi
     session (`MAX_SESSION_POSTS`/`MAX_SESSION_AGE_MS`) để amortize chi phí burn (~60–70s/lần);
-    mỗi job tái sử dụng vẫn chạy canary lại. Session bẩn vẫn là nút thắt chính; chưa có
-    blacklist ipHash/backoff (chủ chưa duyệt).
+    mỗi job tái sử dụng vẫn chạy canary lại.
+  - **Exit bẩn có bộ nhớ:** `probeExit` bỏ qua `exit_ip_hash` đã `status='burned'` trong 3 ngày
+    gần nhất (đọc `precheck_sessions`, thử tối đa 16 session/probe), burn trong run được thêm
+    ngay vào set; sau mỗi lần burn liên tiếp có backoff 2s→4s→8s→16s→30s trước khi probe exit
+    mới. `--workers` cho phép tới **16** (chủ duyệt); chunk vẫn để 100 — cần batch ≥1600 dòng
+    mới tận dụng hết >10 worker (10 worker = 10 chunk 100 dòng). Theo dõi RAM Chrome khi >10 worker.
   - Dedupe Sheet đọc **toàn bộ cột A** (`!A1:A`, không còn giới hạn 400 dòng như trước).
   - Provider mặc định `auto` → SocksNode (GeoNode chỉ fallback khi SocksNode lỗi). Chủ đã duyệt
     thử `--provider geonode` khi SocksNode burn cao; gate thử 6 dòng `pre-20261218084038-bd1aca`:

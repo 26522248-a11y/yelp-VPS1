@@ -660,11 +660,14 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
       fetchImpl,
     });
   }
-  for (const row of appendRows) {
+  // Batch the append into one request per chunk: per-row requests blow the Sheets
+  // "Write requests per minute" quota on large batches (HTTP 429).
+  for (let i = 0; i < appendRows.length; i += 100) {
+    const chunk = appendRows.slice(i, i + 100);
     await sheetRequest({
       token, spreadsheetId: conf.spreadsheetId,
       pathname: `/values/${encodeURIComponent(`${q}!A1`)}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
-      method: 'POST', body: { values: [row] }, fetchImpl,
+      method: 'POST', body: { values: chunk }, fetchImpl,
     });
   }
   // Mirror the batch path: only mark after every write succeeded, so a failed
