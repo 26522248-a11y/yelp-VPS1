@@ -302,12 +302,25 @@ async function runFastEnrich(ctx, opts = {}) {
         let cookies = null;
         try { cookies = cand.cookieJson ? JSON.parse(cand.cookieJson) : null; } catch (e) { cookies = null; }
         if (!cookies) throw new Error('cookie_missing');
+        // Persist the precheck cookie jar as the account session so the Sheet
+        // "Phiên" column is filled without a login.
+        const curCookies = account.session && Array.isArray(account.session.cookies) ? account.session.cookies : null;
+        if (Array.isArray(cookies) && cookies.length && (!curCookies || !curCookies.length)) {
+          ctx.bridge.upsertAccount({
+            email, session: { cookies, ua: null, ip: null, savedAt: new Date().toISOString() }, cookieAt: now(),
+          });
+          account = ctx.bridge.getAccount(email) || account;
+        }
         const analysis = analyzeYelpCookies(cookies);
         const geo = geoFromCookieAnalysis(analysis);
-        if (!geo || !geo.ok) throw new Error(`geo_${(geo && geo.reason) || 'unresolved'}`);
-        const currentLocation = displayCurrentLocation(analysis, geo);
-        const inferredAddress = displayInferredAddress(analysis);
-        geoInfo = {
+        const geoOk = !!(geo && geo.ok);
+        // Offline cookie geo and public stats are independent: fill whichever is
+        // available without login. Fall back to validate only when both are missing.
+        const userId = extractUserId(account);
+        if (!geoOk && !userId) throw new Error(`geo_${(geo && geo.reason) || 'unresolved'}`);
+        const currentLocation = geoOk ? displayCurrentLocation(analysis, geo) : '';
+        const inferredAddress = geoOk ? displayInferredAddress(analysis) : '';
+        geoInfo = geoOk ? {
           city: geo.city, state: geo.state, metro: geo.metro, tz: geo.tz,
           source: geo.source, confidence: geo.confidence,
           currentLocation, inferredAddress,
@@ -316,19 +329,17 @@ async function runFastEnrich(ctx, opts = {}) {
           flags: analysis.triage ? analysis.triage.flags : [],
           browserTz: analysis.browserClock ? analysis.browserClock.ianaTz : null,
           gmtOffset: analysis.browserClock ? analysis.browserClock.gmtOffset : null,
-        };
-        // Offline cookie geo always runs. Public stats need a userid from a prior
-        // login profileUrl; without one this is a geo-only fast pass (no fallback/login).
-        const userId = extractUserId(account);
+        } : null;
         let pub = null;
-        let geoOnlyReason = null;
+        let note = null;
         if (userId) {
           const html = await getPublic(userId);
           pub = parsePublicProfileHtml(html, { userId });
           pubInfo = { reviews: pub.reviews, friends: pub.friends, photos: pub.photos, name: pub.name, location: pub.location, source: pub.source, userId: null };
         } else {
-          geoOnlyReason = 'no_user_id';
+          note = 'no_user_id';
         }
+        if (!geoOk) note = note || `geo_${(geo && geo.reason) || 'unresolved'}`;
 
         const prevProfile = (account.profile && typeof account.profile === 'object') ? account.profile : {};
         const merged = { ...prevProfile };
@@ -346,27 +357,33 @@ async function runFastEnrich(ctx, opts = {}) {
         } else {
           merged.source = merged.source || 'cookie_geo';
         }
-        merged.currentLocation = currentLocation || merged.currentLocation || '';
-        merged.inferredAddress = inferredAddress || merged.inferredAddress || '';
-        merged.geoProfile = {
-          ...analysis,
-          resolved: { city: geo.city, state: geo.state, metro: geo.metro, tz: geo.tz, source: geo.source, expectedTz: geo.expectedTz || geo.tz },
-          updatedAt: new Date().toISOString(),
-        };
+        if (currentLocation) merged.currentLocation = currentLocation;
+        if (inferredAddress) merged.inferredAddress = inferredAddress;
+        if (geoOk) {
+          merged.geoProfile = {
+            ...analysis,
+            resolved: { city: geo.city, state: geo.state, metro: geo.metro, tz: geo.tz, source: geo.source, expectedTz: geo.expectedTz || geo.tz },
+            updatedAt: new Date().toISOString(),
+          };
+        }
         const bestAddress = account.home_address
           ? null
-          : (geo.source === 'cookie_location' && geo.homeCity && geo.state ? `${geo.homeCity}, ${geo.state}` : (geo.city || null));
+          : (geoOk
+            ? (geo.source === 'cookie_location' && geo.homeCity && geo.state ? `${geo.homeCity}, ${geo.state}` : (geo.city || null))
+            : (pub && pub.location ? pub.location : null));
         ctx.bridge.saveProfile(email, { profile: merged, homeAddress: bestAddress || undefined });
         const cls = classifyProfile(merged);
         const patch = { email };
         if (cls) patch.class = cls;
-        if (!account.city) patch.city = geo.city;
-        if (!account.state && geo.state) patch.state = geo.state;
-        if (!account.metro && geo.metro) patch.metro = geo.metro;
-        if (!account.tz) { patch.tz = geo.tz; patch.locale = geo.locale || 'en-US'; }
+        if (geoOk) {
+          if (!account.city) patch.city = geo.city;
+          if (!account.state && geo.state) patch.state = geo.state;
+          if (!account.metro && geo.metro) patch.metro = geo.metro;
+          if (!account.tz) { patch.tz = geo.tz; patch.locale = geo.locale || 'en-US'; }
+        }
         if (Object.keys(patch).length > 1) ctx.bridge.upsertAccount(patch);
         ok = true;
-        reason = geoOnlyReason;
+        reason = note;
         fastCount++;
         sheetEmails.push(email);
       } catch (e) {

@@ -269,13 +269,15 @@
   `user_details?userid=` công khai qua pool observer (không gửi cookie account) để lấy
   review/bạn bè/ảnh/name/class. Lưu `currentLocation`, `inferredAddress`, `geoProfile` vào
   `profile_json`; nếu fail bước nhanh thì fallback `validate` cũ (trừ `--no-fallback`).
-  Chạy ngay sau precheck với `--accounts <file>`: tự upsert dòng valid từ ledger vào `accounts`
-  (`pass` từ file, `state=valid`). Chưa có `profileUrl` chứa `userid=` → vẫn lưu geo offline
-  (`tier=fast, ok=true, reason=no_user_id`), không fallback login; có `userid` → lấy thêm stats
-  public. Lỗi khác (cookie/geo/public fetch) mới fallback `validate` (trừ `--no-fallback`);
-  sync Sheet `append:true`. Nhánh `validate` KHÔNG sinh `geoProfile`/`currentLocation`/
-  `inferredAddress` (cột K/L Sheet trống) — vì vậy sau precheck phải ưu tiên `enrich-fast`;
-  nick còn thiếu geo bù bằng `profiles --reconcile-sheet`.
+  Precheck lấy thêm `userId` từ HTML `/profile` (request đã có sẵn) và upsert account valid đầy
+  đủ (`pass`, `state=valid`, `profileUrl`, `session={cookies}`) → Sheet có ngay Phiên + userid.
+  `enrich-fast --accounts <file>` ghi cookie ledger vào `session` (Phiên), lưu geo offline
+  (K/L), và nếu có `userid` thì gọi public lấy stats (C/E/F/G/D). Thiếu 1 trong 2 vẫn
+  `tier=fast, ok=true` (`reason=no_user_id` hoặc `geo_*`); chỉ fallback `validate` khi cả geo
+  lẫn userid đều thiếu hoặc public fetch lỗi (trừ `--no-fallback`); sync Sheet `append:true`.
+  Nhánh `validate` KHÔNG sinh `geoProfile`/`currentLocation`/`inferredAddress` (cột K/L Sheet
+  trống) — vì vậy sau precheck phải ưu tiên `enrich-fast`; nick còn thiếu geo bù bằng
+  `profiles --reconcile-sheet`.
   Không in cookie/token; không dùng đường này thay thế policy pin/validate hiện có.
 - FR-10.15 **Sheet reconcile + trình bày**: `profiles --reconcile-sheet [--dry-run]` backfill
   geo offline từ cookie session/precheck ledger, migrate layout cũ về 13 cột A–M, chuẩn hoá

@@ -161,6 +161,63 @@ test('runFastEnrich: fresh precheck valid row is imported from --accounts and en
     assert.equal(acc.profile.currentLocation, 'Austin, TX');
     assert.equal(acc.profile.inferredAddress, 'Austin, TX');
     assert.equal(acc.profile.geoProfile.inferred.primaryMetro, 'Austin');
+    // Precheck cookie jar is persisted as the account session (Sheet "Phiên" column).
+    assert.ok(acc.session && Array.isArray(acc.session.cookies) && acc.session.cookies.length >= 5);
+  } finally { bridge.close(); }
+});
+
+test('runFastEnrich: geo-unresolved cookie still uses public stats when userid exists (no login)', async () => {
+  const dir = tmpDir('fast-enrich-geo-fail');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const email = 'geofail@example.com';
+    const runId = 'pre-test-geofail';
+    bridge.upsertAccount({ email, pass: 'pw', state: 'valid', profileJson: { profileUrl: 'https://www.yelp.com/user_details?userid=uid777' } });
+    seedLedger(bridge, email, runId, [{ name: 'zss', value: 'secret-zss' }]);
+    let fallbackCalls = 0;
+    const ctx = { root: ROOT, bridge, cfg: {}, log: { info() {}, warn() {}, debug() {}, error() {} } };
+    const html = `<script>{"displayName":"Geo Fail","reviewCount":2,"friendCount":3,"photoCount":1,"displayLocation":"Denver, CO"}</script>`;
+    const res = await runFastEnrich(ctx, {
+      flags: { precheckRun: runId, limit: 5, noSheet: true },
+      deps: {
+        fetchPublic: async (uid) => { assert.equal(uid, 'uid777'); return html; },
+        runFallback: async () => { fallbackCalls++; return { ok: true, verdict: 'valid' }; },
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.summary.fast, 1);
+    assert.equal(res.summary.fallback, 0);
+    assert.equal(fallbackCalls, 0);
+    assert.match(res.data.rows[0].reason, /^geo_/);
+    const acc = bridge.getAccount(email);
+    assert.equal(acc.profile.reviews, 2);
+    assert.equal(acc.profile.friends, 3);
+    assert.equal(acc.class, 'normal');
+    assert.equal(acc.home_address, 'Denver, CO');
+    assert.ok(acc.session && acc.session.cookies.length === 1);
+  } finally { bridge.close(); }
+});
+
+test('runFastEnrich: geo-unresolved without userid falls back to validate', async () => {
+  const dir = tmpDir('fast-enrich-geo-fb');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const email = 'geofb@example.com';
+    const runId = 'pre-test-geofb';
+    bridge.upsertAccount({ email, pass: 'pw', state: 'valid' });
+    seedLedger(bridge, email, runId, [{ name: 'zss', value: 'secret-zss' }]);
+    let fallbackCalls = 0;
+    const ctx = { root: ROOT, bridge, cfg: {}, log: { info() {}, warn() {}, debug() {}, error() {} } };
+    const res = await runFastEnrich(ctx, {
+      flags: { precheckRun: runId, limit: 5, noSheet: true },
+      deps: {
+        fetchPublic: async () => { throw new Error('should_not_fetch'); },
+        runFallback: async () => { fallbackCalls++; return { ok: true, verdict: 'valid', code: 'OK', reason: null }; },
+      },
+    });
+    assert.equal(res.summary.fast, 0);
+    assert.equal(res.summary.fallback, 1);
+    assert.equal(fallbackCalls, 1);
   } finally { bridge.close(); }
 });
 

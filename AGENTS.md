@@ -252,10 +252,12 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
 - **Sau precheck ưu tiên `enrich-fast` (không login), không mặc định `pipeline run`/`validate`.**
   Nhánh `validate` chỉ lưu stats + `session` + `home_address`, KHÔNG sinh
   `geoProfile`/`currentLocation`/`inferredAddress` → cột K/L trên Sheet trống nếu chỉ đi validate.
-  `enrich-fast --precheck-run <runId> --accounts <file>` tự upsert dòng valid từ ledger; chưa có
-  `profileUrl`/`userid` vẫn lưu geo offline (`tier=fast, reason=no_user_id`, không login); có
-  `profileUrl` thì lấy thêm stats public; sync Sheet `append:true`. Nick còn thiếu K/L →
-  `profiles --reconcile-sheet [--dry-run] --json` (offline).
+  Precheck lấy thêm `userId` từ HTML `/profile` (request đã có sẵn) rồi upsert account valid
+  đầy đủ (`pass`, `state=valid`, `profile.profileUrl`, `session={cookies}`) → có sẵn Phiên +
+  userid. `enrich-fast` ghi cookie ledger vào `session` (cột Phiên), lưu geo offline (K/L), và
+  nếu có `userid` thì gọi public lấy stats (C/E/F/G/D); thiếu 1 trong 2 vẫn `tier=fast` với
+  `reason=no_user_id`/`geo_*`; chỉ fallback `validate` khi cả hai đều thiếu hoặc public fetch
+  lỗi. Sync Sheet `append:true`. Nick còn thiếu K/L → `profiles --reconcile-sheet [--dry-run] --json` (offline).
 - `enrich-fast` có hard timeout mặc định 120s (`commandMs`) khi không truyền `--timeout-ms`;
   fallback validate tốn ~18s/nick nên luôn truyền `--timeout-ms 3600000` cho batch lớn (nếu
   không sẽ bị kill trước bước sync Sheet dù nhiều nick đã lưu DB).

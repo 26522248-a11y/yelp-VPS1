@@ -189,12 +189,14 @@ bucket/link sau observer. Telegram review events (`review_done`/`review_already`
   `inferredAddress`, `geoProfile`) + cập nhật account geo còn thiếu. Nếu bất kỳ bước nhanh
   nào fail (không có cookie/userId/public fetch/parse lỗi) → fallback `validate` cũ
   (`--recheck --no-sheet --precheck-run`), có thể tắt bằng `--no-fallback`.
-  `--accounts <file>` tự upsert dòng valid từ ledger vào `accounts` (`pass` từ file,
-  `state=valid`) nên chạy được ngay sau precheck. Chưa có `profileUrl` chứa `userid=` → vẫn lưu
-  geo offline (`tier=fast, ok=true, reason=no_user_id`), không fallback login; có `userid` →
-  gọi public thêm stats. Lỗi khác (cookie/geo/public fetch) mới fallback `validate` (trừ
-  `--no-fallback`). Sync Sheet `append:true` (tự thêm dòng mới); nick thiếu K/L bù bằng
-  `profiles --reconcile-sheet`.
+  Precheck worker lấy `userId` từ link `user_details?userid=` trong HTML `/profile` (request đã
+  có sẵn để check status 200) → `run.js` upsert account valid đầy đủ (`pass`, `state=valid`,
+  `profile.profileUrl`, `session={cookies}`). `enrich-fast` (kèm `--accounts <file>` để bù ledger
+  cũ) ghi cookie ledger vào `session` (cột Phiên), lưu geo offline (`geoProfile`,
+  `currentLocation`, `inferredAddress`) và nếu có `userid` thì gọi public lấy stats/name/class.
+  Thiếu 1 trong 2 vẫn `tier=fast, ok=true` (`reason=no_user_id`/`geo_*`); chỉ fallback
+  `validate` khi cả geo lẫn userid đều thiếu hoặc public fetch lỗi (trừ `--no-fallback`).
+  Sync Sheet `append:true` (tự thêm dòng mới); nick thiếu K/L bù bằng `profiles --reconcile-sheet`.
 - `profiles --reconcile-sheet [--dry-run]` backfill geo offline cho account đã có cookie
   session/ledger (fill `Home address` best-effort nếu trống, `Current location`,
   `Inferred address`), migrate layout Sheet cũ (bỏ `Đã đăng`, đưa `Đã review map` ra M),

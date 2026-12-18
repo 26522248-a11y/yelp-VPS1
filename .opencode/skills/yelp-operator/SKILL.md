@@ -340,16 +340,19 @@ mới → validate → pin geo → warm-up → active → rest → quarantine/de
   node agent/bin/cli.js enrich-fast --email <e> --dry-run --json
   ```
   - **Luôn truyền `--timeout-ms` đủ lớn (vd 3600000)** khi có fallback: hard timeout mặc định của `enrich-fast` là 120s (`commandMs`); mỗi nick fallback `validate` tốn ~18s nên vài nick là bị kill giữa chừng trước khi kịp sync Sheet (đã gặp thực tế 2026-12-18: 43 valid, 8 fallback → 120s timeout; chạy lại với `--timeout-ms 3600000` mất 151s và xong).
-  - **Chạy ngay sau precheck:** truyền `--accounts <file>` (cùng file nguồn đã precheck) để
-    `enrich-fast` tự upsert các dòng valid từ ledger vào `accounts` (`pass` lấy từ file,
-    `state=valid`) — không cần seed/validate trước. Thiếu account và không có `--accounts` →
-    `reason=account_missing` → fallback `validate` (thường fail `NO_ACCOUNT`).
-  - **Geo-only không login:** nếu account chưa có `profile.profileUrl` chứa `userid=` thì fast
-    tier **vẫn lưu geo offline từ cookie** (`geoProfile`, `currentLocation`, `inferredAddress`,
-    city/tz) và trả `tier=fast, ok=true, reason=no_user_id` — **không** fallback login. Khi nick
-    đã có `profileUrl` (sau validate/observer) thì fast tier lấy thêm stats public
-    (`reviews/friends/photos/name/class`). Các lỗi khác (cookie hỏng, geo unresolved, public
-    fetch lỗi) vẫn fallback `validate` trừ `--no-fallback`.
+  - **Precheck giờ ghi luôn account valid đầy đủ:** worker lấy thêm `userId` từ link
+    `user_details?userid=` trong HTML `/profile` (request đã có sẵn để check status 200 — không
+    thêm request/login; cookie precheck không chứa userid); `run.js` upsert account
+    `state=valid` + `pass` + `profile.profileUrl` + `session={cookies}` ngay khi chốt verdict
+    valid. Nhờ vậy sau precheck là có sẵn cột **Phiên (I)** + **Tên profile/URL (C)**.
+  - **Chạy enrich-fast ngay sau precheck:** vẫn nên truyền `--accounts <file>` (cùng file nguồn)
+    để phòng ledger cũ chưa materialize account (tự upsert `pass` từ file).
+  - **Hai nguồn độc lập, không login:** fast tier luôn ghi cookie ledger vào
+    `accounts.session_json` (cột Phiên), parse cookie offline lấy geo (`geoProfile`,
+    `currentLocation`, `inferredAddress` → K/L) **và** nếu có `userid` thì gọi public
+    `user_details?userid=` lấy stats/name/class (C/E/F/G/D). Thiếu 1 trong 2 vẫn `tier=fast,
+    ok=true` với `reason=no_user_id` hoặc `geo_*`; chỉ khi **cả geo lẫn userid đều không có**
+    (hoặc public fetch lỗi) mới fallback `validate` (trừ `--no-fallback`).
   - **Nhánh `validate` KHÔNG sinh `geoProfile`/`currentLocation`/`inferredAddress`** — chỉ lưu
     stats (`name/reviews/photos/friends/profileUrl`) + `session` + `home_address`. Nếu chỉ đi
     validate, cột **K (Current location) / L (Inferred address)** trên Sheet sẽ trống. Bắt buộc

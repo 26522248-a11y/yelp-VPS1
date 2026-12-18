@@ -428,6 +428,18 @@ async function runPrecheck(ctx, opts = {}) {
         );
         if ((row.verdict === 'invalid' || row.verdict === 'closed') && row.pass) {
           try { ctx.bridge.upsertAccount({ email: row.email, pass: row.pass, state: 'dead' }); } catch (e) { /* ledger truth */ }
+        } else if (row.verdict === 'valid' && row.pass) {
+          // Materialize the valid account right away so Sheet/enrich-fast have the
+          // full row: password, profile URL (userid), and the precheck cookie session.
+          try {
+            const patch = { email: row.email, pass: row.pass, state: 'valid' };
+            if (row.userId) patch.profileJson = { profileUrl: `https://www.yelp.com/user_details?userid=${encodeURIComponent(row.userId)}` };
+            if (Array.isArray(row.cookies) && row.cookies.length) {
+              patch.session = { cookies: row.cookies, ua: null, ip: null, savedAt: at };
+              patch.cookieAt = at;
+            }
+            ctx.bridge.upsertAccount(patch);
+          } catch (e) { /* ledger truth */ }
         }
       });
     } catch (e) { /* keep in memory; report still truthful */ }
@@ -494,8 +506,10 @@ async function runPrecheck(ctx, opts = {}) {
       const secretRows = readJsonLines(res.secretFile);
       try { fs.rmSync(res.secretFile, { force: true }); } catch (e) {}
       const cookiesByEmail = new Map();
+      const userIdByEmail = new Map();
       for (const s of secretRows) {
         if (s && s.email && Array.isArray(s.cookies)) cookiesByEmail.set(String(s.email).toLowerCase(), s.cookies);
+        if (s && s.email && s.userId) userIdByEmail.set(String(s.email).toLowerCase(), String(s.userId));
       }
       try { fs.rmSync(res.chunkFile, { force: true }); } catch (e) {}
       const summary = publicRows.find(x => x && x.event === 'summary') || null;
@@ -675,6 +689,7 @@ async function runPrecheck(ctx, opts = {}) {
           tokenMs: wr && Number.isFinite(Number(wr.tokMs)) ? Number(wr.tokMs) : null,
           postMs: wr && Number.isFinite(Number(wr.postMs)) ? Number(wr.postMs) : null,
           zssPresent: !!(wr && Number(wr.zssLen) >= 20), cookies,
+          userId: wr && wr.userId ? String(wr.userId) : (userIdByEmail.get(key) || null),
         };
         if (verdict === 'valid' || verdict === 'invalid' || verdict === 'closed') {
           finalize({ ...base, verdict, code });
