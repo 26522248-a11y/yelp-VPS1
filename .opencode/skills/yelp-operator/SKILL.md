@@ -326,8 +326,12 @@ mới → validate → pin geo → warm-up → active → rest → quarantine/de
     động lại Chrome + canary rồi retry dòng còn treo; báo tiến độ cho chủ theo
     `pipeline status --run <runId>` (đừng báo "treo" chỉ vì lâu).
   - Scheduler là **worker pool liên tục**: chunk burn/xong giải phóng slot ngay và nhận job kế
-    tiếp (không còn wave barrier phải chờ chunk sạch chạy hết). Session bẩn vẫn là nút thắt
-    chính; chưa có blacklist ipHash/backoff (chủ chưa duyệt).
+    tiếp (không còn wave barrier phải chờ chunk sạch chạy hết). Session sạch (qua canary, exit 0)
+    được **tái sử dụng cho job kế trong hàng đợi** tới khi chạm ~220 POST hoặc 20 phút tuổi
+    session (`MAX_SESSION_POSTS`/`MAX_SESSION_AGE_MS`) để amortize chi phí burn (~60–70s/lần);
+    mỗi job tái sử dụng vẫn chạy canary lại. Session bẩn vẫn là nút thắt chính; chưa có
+    blacklist ipHash/backoff (chủ chưa duyệt).
+  - Dedupe Sheet đọc **toàn bộ cột A** (`!A1:A`, không còn giới hạn 400 dòng như trước).
   - Provider mặc định `auto` → SocksNode (GeoNode chỉ fallback khi SocksNode lỗi). Chủ đã duyệt
     thử `--provider geonode` khi SocksNode burn cao; gate thử 6 dòng `pre-20261218084038-bd1aca`:
     6/6 verdict (4 invalid, 2 closed), 2 session burn, 94,6s — mẫu nhỏ, chưa kết luận sạch hơn.

@@ -154,6 +154,19 @@ test('SocksNode provider rotates sticky session token while GeoNode legacy stays
   assert.match(g.user, /^geonode_test-country-us-session-[0-9a-f]{8}-lifetime-30$/);
 });
 
+test('precheck pool reuses proven-clean sessions and sheet dedupe reads whole column A', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'precheck', 'run.js'), 'utf8');
+  assert.match(src, /const cleanPool = \[\];/);
+  assert.match(src, /const MAX_SESSION_POSTS = /);
+  assert.match(src, /const takeCleanSession = \(needed\) => \{/);
+  assert.match(src, /if \(\(s\.usedPosts \|\| 0\) \+ Number\(needed \|\| 0\) > MAX_SESSION_POSTS\) continue;/);
+  assert.match(src, /else if \(reuseSession && res\.session\) \{\s*cleanPool\.push\(res\.session\);/);
+  assert.match(src, /const pooled = takeCleanSession\(job\.pending\.length \+ \(canary \? 1 : 0\)\);/);
+  assert.match(src, /if \(pooled\) \{\s*session = pooled;\s*reusedClean = true;\s*cleanSessionsReused\+\+;/);
+  assert.ok(!/A1:H400/.test(src), 'sheet dedupe must not stop at row 400');
+  assert.match(src, /!A1:A`/);
+});
+
 test('precheck worker keeps screen parity without CDP device metrics override', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'precheck', 'worker.js'), 'utf8');
   assert.ok(!/Emulation\.setDeviceMetricsOverride/.test(src.replace(/\/\/[^\n]*/g, '')),

@@ -164,7 +164,9 @@ bucket/link sau observer. Telegram review events (`review_done`/`review_already`
   `zss>=20` + `GET /profile` 200); public output redacted, cookie đi qua secret file tạm
   rồi import vào ledger và xoá.
 - `src/precheck/run.js`: orchestrate worker pool liên tục (`--workers` tối đa 10; chunk burn/xong
-  giải phóng slot ngay, không chờ cả wave), proxy health probe,
+  giải phóng slot ngay, không chờ cả wave; session sạch tái sử dụng cho job kế trong pool tới
+  `MAX_SESSION_POSTS=220`/`MAX_SESSION_AGE_MS=20m`, mỗi job vẫn chạy canary lại; dedupe Sheet đọc
+  toàn cột A `!A1:A`), proxy health probe,
   dedupe Sheet/DB/ledger/file, ghi `precheck_runs`/`precheck_results`/`enrich_queue`, guard
   `link > 15%`; verdict `link/unable/error` không bao giờ map thành invalid.
 - `validate --precheck-run <runId>` inject cookie precheck vào CDP trước `/profile`; nếu

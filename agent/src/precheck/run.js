@@ -113,7 +113,7 @@ async function resolveProvider(ctx, opts = {}) {
 
 // Tiny exit qualification probe (~300-1000 bytes vs ~1.3 MB full /login/ HTML).
 // Rejects non-US, IPv6, hosting/proxy exits before any Chrome/page load.
-function probeExit(geo, maxTries = 8) {
+function probeExit(geo, maxTries = 8, burnedSet = null) {
   let rejected = 0;
   let bytes = 0;
   const fields = 'status,message,query,countryCode,regionName,city,timezone,isp,as,mobile,proxy,hosting';
@@ -137,9 +137,11 @@ function probeExit(geo, maxTries = 8) {
       && j.timezone && /^(America|Pacific\/Honolulu)\//.test(String(j.timezone))
       && j.hosting !== true && j.proxy !== true);
     if (ok) {
+      const ipHash = crypto.createHash('sha1').update(String(j.query)).digest('hex').slice(0, 12);
+      if (burnedSet && burnedSet.has(ipHash)) { rejected++; continue; }
       s.tz = String(j.timezone);
       s.exit = {
-        ipHash: crypto.createHash('sha1').update(String(j.query)).digest('hex').slice(0, 12),
+        ipHash,
         country: 'US', state: j.regionName || j.region || null, city: j.city || null,
         tz: s.tz, isp: j.isp || null, asn: j.as || null, mobile: !!j.mobile,
       };
@@ -188,7 +190,7 @@ async function sheetEmails(cfg, log) {
     if (!conf.spreadsheetId) return new Set();
     const token = await ss.getAccessToken(conf);
     const tab = String(conf.tab || 'Tài khoản');
-    const r = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${conf.spreadsheetId}/values/${encodeURIComponent(tab)}!A1:H400`, { headers: { authorization: `Bearer ${token}` } });
+    const r = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${conf.spreadsheetId}/values/${encodeURIComponent(tab)}!A1:A`, { headers: { authorization: `Bearer ${token}` } });
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const j = await r.json();
     const out = new Set();
@@ -328,6 +330,22 @@ async function runPrecheck(ctx, opts = {}) {
   const linkStopPct = opts.linkStopPct == null ? 0.15 : Number(opts.linkStopPct);
   const maxAttempts = Math.max(1, Number(opts.maxAttempts || 3));
   const MAX_SESSION_BURNS = Math.max(5, Number(opts.maxSessionBurns || 30));
+  // A proven-clean sticky exit is scarce; reuse it for the next queued job while it
+  // stays within the per-exit POST budget and its sticky lifetime.
+  const MAX_SESSION_POSTS = Math.max(120, Number(opts.maxSessionPosts || 220));
+  const MAX_SESSION_AGE_MS = Math.max(60000, Number(opts.maxSessionAgeMs || 20 * 60 * 1000));
+  const cleanPool = [];
+  let cleanSessionsReused = 0;
+  const takeCleanSession = (needed) => {
+    while (cleanPool.length) {
+      const s = cleanPool.pop();
+      if (!s) continue;
+      if ((s.usedPosts || 0) + Number(needed || 0) > MAX_SESSION_POSTS) continue;
+      if (s.createdAt && (now() - s.createdAt) >= MAX_SESSION_AGE_MS) continue;
+      return s;
+    }
+    return null;
+  };
   const sel = await selectAccounts(ctx, opts);
   const emptyCounts = { valid: 0, invalid: 0, closed: 0, link: 0, unable: 0, error: 0 };
   const emptyRaw = {
@@ -472,6 +490,7 @@ async function runPrecheck(ctx, opts = {}) {
       }
       try { fs.rmSync(res.chunkFile, { force: true }); } catch (e) {}
       const summary = publicRows.find(x => x && x.event === 'summary') || null;
+      if (res.session) res.session.usedPosts = (res.session.usedPosts || 0) + (summary ? Number(summary.posted) || 0 : 0);
       const byEmail = new Map();
       for (const r of publicRows) {
         // Only actual credential records. Events such as row_unresolved also carry an
@@ -572,7 +591,7 @@ async function runPrecheck(ctx, opts = {}) {
           } : null,
         });
         sessionLog.push({
-          session: sessionRef, job: res.jobId, exit: ex, usedNew: res.usedNew,
+          session: sessionRef, job: res.jobId, exit: ex, usedNew: res.usedNew, reusedClean: !!res.reusedClean,
           blocked: true, abandonReason: `canary:${canaryVerdict}`,
           bytes: summary ? Number(summary.bytes) || 0 : 0,
         });
@@ -686,12 +705,14 @@ async function runPrecheck(ctx, opts = {}) {
       });
       sessionLog.push({
         session: sessionRef, job: res.jobId, exit: ex,
-        usedNew: res.usedNew, blocked: blockedSummary, abandonReason: abandon,
+        usedNew: res.usedNew, reusedClean: !!res.reusedClean, blocked: blockedSummary, abandonReason: abandon,
         bytes: summary ? Number(summary.bytes) || 0 : 0,
       });
       insertSession(blockedSummary ? 'burned' : 'clean', abandon);
       if (retryPending.length) {
         jobs.push(makeJob(res.chunkIdx, retryPending, nextAttempts, nextDelivery, res.session, reuseSession, null));
+      } else if (reuseSession && res.session) {
+        cleanPool.push(res.session);
       }
     }
   };
@@ -708,12 +729,23 @@ async function runPrecheck(ctx, opts = {}) {
   const launchJob = async (job) => {
     let session = job.session;
     let usedNew = false;
+    let reusedClean = false;
     if (!session || !job.reuse) {
-      const pr = probeExit(provider, 8);
-      probes.rejected += pr.rejected;
-      probes.bytes += pr.bytes;
-      session = pr.session;
-      if (session) { usedNew = true; probes.used++; session.ref = `${session.ref}#${job.jobId}`; }
+      const pooled = takeCleanSession(job.pending.length + (canary ? 1 : 0));
+      if (pooled) {
+        session = pooled;
+        reusedClean = true;
+        cleanSessionsReused++;
+      } else {
+        const pr = probeExit(provider, 8);
+        probes.rejected += pr.rejected;
+        probes.bytes += pr.bytes;
+        session = pr.session;
+        if (session) {
+          usedNew = true; probes.used++; session.ref = `${session.ref}#${job.jobId}`;
+          session.createdAt = now(); session.usedPosts = 0;
+        }
+      }
     }
     if (!session) {
       for (const cred of job.pending) {
@@ -724,7 +756,7 @@ async function runPrecheck(ctx, opts = {}) {
       }
       return null;
     }
-    const j = { ...job, session, usedNew };
+    const j = { ...job, session, usedNew, reusedClean };
     const id = String(j.jobId).padStart(4, '0');
     const chunkFile = path.join(runDir, `job-${id}.txt`);
     const outFile = path.join(runDir, `job-${id}.jsonl`);
@@ -797,7 +829,7 @@ async function runPrecheck(ctx, opts = {}) {
     selected: sel.selected.length, total: allRows.length, ...counts, definitive,
     nonDefinitive: counts.link + counts.unable + counts.error, verdictComplete,
     stopReason, elapsedMs: finishedAt - t0,
-    raw, real, canary: canaryStats, probes, sessionBurns, rowsRequeued,
+    raw, real, canary: canaryStats, probes, sessionBurns, rowsRequeued, cleanSessionsReused,
     bytesPerPost: raw.posted ? Math.round(raw.bytes / raw.posted) : 0,
     bytesPerVerdict: bytesVerdict, bytesPerValid: bytesValid,
     rawDeviceLinkRate: realDenom > 0 ? Number((real.linkDevice / realDenom).toFixed(4)) : null,
