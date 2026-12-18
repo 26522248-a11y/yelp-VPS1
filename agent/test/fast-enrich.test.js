@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
+const fs = require('fs');
 const { Bridge } = require('../src/state/bridge');
 const { tmpDir, ROOT } = require('./helpers');
 const { analyzeYelpCookies, geoFromCookieAnalysis, parseHexFloat } = require('../src/core/yelpCookieGeo');
@@ -123,6 +124,72 @@ test('runFastEnrich: fast tier updates geo + public stats without fallback', asy
     assert.equal(acc.profile.inferredAddress, 'Austin, TX');
     assert.equal(res.data.rows[0].geo.currentLocation, 'Austin, TX');
     assert.equal(res.data.rows[0].geo.inferredAddress, 'Austin, TX');
+  } finally { bridge.close(); }
+});
+
+test('runFastEnrich: fresh precheck valid row is imported from --accounts and enriched geo-only (no login)', async () => {
+  const dir = tmpDir('fast-enrich-fresh');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const email = 'fresh1@example.com';
+    const runId = 'pre-test-fresh';
+    const accountsFile = path.join(dir, 'accounts.txt');
+    fs.writeFileSync(accountsFile, `${email}:freshpw\n`);
+    seedLedger(bridge, email, runId, cookieArray());
+    let fallbackCalls = 0;
+    let publicCalls = 0;
+    const ctx = { root: ROOT, bridge, cfg: {}, log: { info() {}, warn() {}, debug() {}, error() {} } };
+    const res = await runFastEnrich(ctx, {
+      flags: { precheckRun: runId, accounts: accountsFile, limit: 5, noSheet: true },
+      deps: {
+        fetchPublic: async () => { publicCalls++; return ''; },
+        runFallback: async () => { fallbackCalls++; return { ok: false, verdict: 'error' }; },
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.summary.fast, 1);
+    assert.equal(res.summary.fallback, 0);
+    assert.equal(fallbackCalls, 0);
+    assert.equal(publicCalls, 0);
+    assert.equal(res.data.rows[0].tier, 'fast');
+    assert.equal(res.data.rows[0].reason, 'no_user_id');
+    const acc = bridge.getAccount(email);
+    assert.equal(acc.state, 'valid');
+    assert.equal(acc.pass, 'freshpw');
+    assert.equal(acc.city, 'Austin');
+    assert.equal(acc.tz, 'America/Chicago');
+    assert.equal(acc.profile.currentLocation, 'Austin, TX');
+    assert.equal(acc.profile.inferredAddress, 'Austin, TX');
+    assert.equal(acc.profile.geoProfile.inferred.primaryMetro, 'Austin');
+  } finally { bridge.close(); }
+});
+
+test('runFastEnrich: account without profileUrl gets offline geo instead of no_user_id fallback', async () => {
+  const dir = tmpDir('fast-enrich-nouser');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const email = 'nouser@example.com';
+    const runId = 'pre-test-nouser';
+    bridge.upsertAccount({ email, pass: 'pw', state: 'valid' });
+    seedLedger(bridge, email, runId, cookieArray());
+    let fallbackCalls = 0;
+    const ctx = { root: ROOT, bridge, cfg: {}, log: { info() {}, warn() {}, debug() {}, error() {} } };
+    const res = await runFastEnrich(ctx, {
+      flags: { precheckRun: runId, limit: 5, noSheet: true },
+      deps: {
+        fetchPublic: async () => { throw new Error('should_not_fetch'); },
+        runFallback: async () => { fallbackCalls++; return { ok: true, verdict: 'valid' }; },
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.summary.fast, 1);
+    assert.equal(res.summary.fallback, 0);
+    assert.equal(fallbackCalls, 0);
+    assert.equal(res.data.rows[0].tier, 'fast');
+    assert.equal(res.data.rows[0].reason, 'no_user_id');
+    const acc = bridge.getAccount(email);
+    assert.equal(acc.profile.geoProfile.inferred.primaryMetro, 'Austin');
+    assert.equal(acc.profile.currentLocation, 'Austin, TX');
   } finally { bridge.close(); }
 });
 

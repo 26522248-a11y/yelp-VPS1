@@ -323,7 +323,7 @@ function runWorker({ workerIdx, chunkFile, outFile, secretFile, session, chunkCo
 
 async function runPrecheck(ctx, opts = {}) {
   const t0 = now();
-  const workers = Math.max(1, Math.min(8, Number(opts.workers || 2)));
+  const workers = Math.max(1, Math.min(10, Number(opts.workers || 2)));
   const chunkSize = Math.max(1, Math.min(1000, Number(opts.chunk || 250)));
   const linkStopPct = opts.linkStopPct == null ? 0.15 : Number(opts.linkStopPct);
   const maxAttempts = Math.max(1, Number(opts.maxAttempts || 3));

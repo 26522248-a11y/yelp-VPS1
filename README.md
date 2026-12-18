@@ -114,8 +114,10 @@ node agent/bin/cli.js pipeline status --run <runId> --json
 # precheck lưu cookie local trong ledger; sau precheck ƯU TIÊN enrich-fast, KHÔNG mặc định pipeline run/validate
 
 # enrich nhanh không login: cookie offline + public user_details?userid=; fail tự fallback validate
-# fast tier cần account đã có trong DB + profileUrl chứa userid=; nếu không sẽ fallback validate
-node agent/bin/cli.js enrich-fast --precheck-run <runId> --limit 500 --json
+# chạy ngay sau precheck: --accounts <file> tự upsert dòng valid từ ledger vào accounts (pass từ file)
+# chưa có profileUrl/userid -> geo-only tier=fast reason=no_user_id (không login); có userid -> thêm stats public
+# sync Sheet append:true (tự thêm dòng mới)
+node agent/bin/cli.js enrich-fast --precheck-run <runId> --accounts inbox.txt --limit 500 --json
 node agent/bin/cli.js enrich-fast --email <e> --dry-run --json
 node agent/bin/cli.js enrich-fast --precheck-run <runId> --limit 500 --no-fallback --no-sheet --json
 

@@ -335,22 +335,27 @@ mới → validate → pin geo → warm-up → active → rest → quarantine/de
   `currentLocation` / `inferredAddress` / `geoProfile`; bước nhanh fail thì tự fallback
   `validate` (trừ `--no-fallback`):
   ```powershell
-  node agent/bin/cli.js enrich-fast --precheck-run <runId> --limit 500 --json
+  node agent/bin/cli.js enrich-fast --precheck-run <runId> --accounts <file> --limit 500 --json
   node agent/bin/cli.js enrich-fast --precheck-run <runId> --limit 500 --no-fallback --no-sheet --json
   node agent/bin/cli.js enrich-fast --email <e> --dry-run --json
   ```
-  - **Điều kiện đường fast:** account phải đã có trong bảng `accounts` (nếu không →
-    `reason=account_missing`) và `profile.profileUrl` phải chứa `userid=` (nếu không →
-    `reason=no_user_id`). Nick mới tinh sau precheck chưa có 2 thứ này sẽ fallback `validate`
-    từng nick; sau khi nick đã có `profileUrl`, chạy lại `enrich-fast --precheck-run <runId>`
-    để bù `geoProfile` bằng đường nhanh.
+  - **Chạy ngay sau precheck:** truyền `--accounts <file>` (cùng file nguồn đã precheck) để
+    `enrich-fast` tự upsert các dòng valid từ ledger vào `accounts` (`pass` lấy từ file,
+    `state=valid`) — không cần seed/validate trước. Thiếu account và không có `--accounts` →
+    `reason=account_missing` → fallback `validate` (thường fail `NO_ACCOUNT`).
+  - **Geo-only không login:** nếu account chưa có `profile.profileUrl` chứa `userid=` thì fast
+    tier **vẫn lưu geo offline từ cookie** (`geoProfile`, `currentLocation`, `inferredAddress`,
+    city/tz) và trả `tier=fast, ok=true, reason=no_user_id` — **không** fallback login. Khi nick
+    đã có `profileUrl` (sau validate/observer) thì fast tier lấy thêm stats public
+    (`reviews/friends/photos/name/class`). Các lỗi khác (cookie hỏng, geo unresolved, public
+    fetch lỗi) vẫn fallback `validate` trừ `--no-fallback`.
   - **Nhánh `validate` KHÔNG sinh `geoProfile`/`currentLocation`/`inferredAddress`** — chỉ lưu
     stats (`name/reviews/photos/friends/profileUrl`) + `session` + `home_address`. Nếu chỉ đi
     validate, cột **K (Current location) / L (Inferred address)** trên Sheet sẽ trống. Bắt buộc
     chạy `enrich-fast` sau đó (hoặc `profiles --reconcile-sheet`).
   - Luôn kiểm tra `summary.fast/fallback/failed`, `sheetSync`, `data.rows[].tier`, `reason`;
-    không in cookie/token. `enrich-fast` sync sheet dạng update (`append:false`) — nick chưa có
-    dòng phải được append trước (ví dụ qua `validate`/`profiles --sync-sheet --append`).
+    không in cookie/token. `enrich-fast` sync Sheet dạng `append:true` (tự thêm dòng cho nick
+    valid chưa có trên tab `Tài khoản`).
   - Nick còn thiếu K/L (ví dụ `geo_unresolved_geo`) → offline backfill bằng
     `profiles --reconcile-sheet --dry-run --json` rồi `profiles --reconcile-sheet --json`
     (không login, không mở Chrome; fallback home address).
@@ -610,7 +615,7 @@ node agent/bin/cli.js post --alias <A> --rating 5 --text auto --accounts inbox.t
 node agent/bin/cli.js batch --accounts inbox.txt --targets targets.txt --limit 3 --json
 node agent/bin/cli.js run --limit 3 --json
 node agent/bin/cli.js precheck --accounts inbox.txt --limit 500 --workers 5 --chunk 100 --json --timeout-ms 5400000
-node agent/bin/cli.js enrich-fast --precheck-run <runId> --limit 500 --json  # ƯU TIÊN sau precheck (không login), fallback validate
+node agent/bin/cli.js enrich-fast --precheck-run <runId> --accounts inbox.txt --limit 500 --json  # ƯU TIÊN sau precheck: upsert từ file + geo offline, không login
 node agent/bin/cli.js validate --accounts inbox.txt --concurrency 5 --precheck-run <runId> --recheck --json  # chỉ khi cần nhánh validate
 node agent/bin/cli.js profiles --sync-sheet --json   # BẮT BUỘC sau validate/enrich
 node agent/bin/cli.js profiles --reconcile-sheet --dry-run --json  # xem trước migrate/sort/backfill

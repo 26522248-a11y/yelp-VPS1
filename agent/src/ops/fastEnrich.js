@@ -9,7 +9,7 @@ const { spawnSync } = require('child_process');
 const { CODES, EXIT } = require('../core/errors');
 const { now } = require('../core/util');
 const { analyzeYelpCookies, geoFromCookieAnalysis } = require('../core/yelpCookieGeo');
-const { maskEmail } = require('../precheck/run');
+const { maskEmail, parseSourceAccounts } = require('../precheck/run');
 
 function maskTextEmail(e) {
   return maskEmail ? maskEmail(String(e || '')) : String(e || '');
@@ -249,6 +249,13 @@ async function runFastEnrich(ctx, opts = {}) {
   const syncSheetFn = opts.deps && opts.deps.syncSheet ? opts.deps.syncSheet : null;
 
   const candidates = validRowsFromLedger(ctx, { runId: f.precheckRun, email: f.email }).slice(0, limit);
+  // Precheck only writes the ledger; an optional source file lets fresh valid rows be
+  // materialized in `accounts` (with their password) without opening Chrome.
+  let sourcePass = null;
+  if (f.accounts) {
+    const parsed = parseSourceAccounts(String(f.accounts), {});
+    sourcePass = new Map(parsed.rows.map(r => [r.key, r.pass]));
+  }
   const t0 = now();
   let fetcher = null;
   let fetcherError = null;
@@ -284,7 +291,13 @@ async function runFastEnrich(ctx, opts = {}) {
       let geoInfo = null;
       let pubInfo = null;
       try {
-        const account = ctx.bridge.getAccount(email);
+        let account = ctx.bridge.getAccount(email);
+        if (!account) {
+          const pass = sourcePass ? sourcePass.get(email.trim().toLowerCase()) : null;
+          if (pass == null) throw new Error('account_missing');
+          ctx.bridge.upsertAccount({ email, pass, state: 'valid' });
+          account = ctx.bridge.getAccount(email);
+        }
         if (!account) throw new Error('account_missing');
         let cookies = null;
         try { cookies = cand.cookieJson ? JSON.parse(cand.cookieJson) : null; } catch (e) { cookies = null; }
@@ -304,24 +317,35 @@ async function runFastEnrich(ctx, opts = {}) {
           browserTz: analysis.browserClock ? analysis.browserClock.ianaTz : null,
           gmtOffset: analysis.browserClock ? analysis.browserClock.gmtOffset : null,
         };
+        // Offline cookie geo always runs. Public stats need a userid from a prior
+        // login profileUrl; without one this is a geo-only fast pass (no fallback/login).
         const userId = extractUserId(account);
-        if (!userId) throw new Error('no_user_id');
-        const html = await getPublic(userId);
-        const pub = parsePublicProfileHtml(html, { userId });
-        pubInfo = { reviews: pub.reviews, friends: pub.friends, photos: pub.photos, name: pub.name, location: pub.location, source: pub.source, userId: null };
+        let pub = null;
+        let geoOnlyReason = null;
+        if (userId) {
+          const html = await getPublic(userId);
+          pub = parsePublicProfileHtml(html, { userId });
+          pubInfo = { reviews: pub.reviews, friends: pub.friends, photos: pub.photos, name: pub.name, location: pub.location, source: pub.source, userId: null };
+        } else {
+          geoOnlyReason = 'no_user_id';
+        }
 
         const prevProfile = (account.profile && typeof account.profile === 'object') ? account.profile : {};
         const merged = { ...prevProfile };
-        if (pub.reviews !== null) merged.reviews = pub.reviews;
-        if (pub.friends !== null) merged.friends = pub.friends;
-        if (pub.photos !== null) merged.photos = pub.photos;
-        if (pub.name) merged.name = pub.name;
-        if (pub.location) merged.location = merged.location || pub.location;
-        if (pub.avatar !== undefined) merged.avatar = pub.avatar;
-        if (pub.elite !== undefined) merged.elite = pub.elite;
-        merged.profileUrl = merged.profileUrl || pub.profileUrl;
-        merged.source = 'observer_public';
-        merged.publicSyncedAt = new Date().toISOString();
+        if (pub) {
+          if (pub.reviews !== null) merged.reviews = pub.reviews;
+          if (pub.friends !== null) merged.friends = pub.friends;
+          if (pub.photos !== null) merged.photos = pub.photos;
+          if (pub.name) merged.name = pub.name;
+          if (pub.location) merged.location = merged.location || pub.location;
+          if (pub.avatar !== undefined) merged.avatar = pub.avatar;
+          if (pub.elite !== undefined) merged.elite = pub.elite;
+          merged.profileUrl = merged.profileUrl || pub.profileUrl;
+          merged.source = 'observer_public';
+          merged.publicSyncedAt = new Date().toISOString();
+        } else {
+          merged.source = merged.source || 'cookie_geo';
+        }
         merged.currentLocation = currentLocation || merged.currentLocation || '';
         merged.inferredAddress = inferredAddress || merged.inferredAddress || '';
         merged.geoProfile = {
@@ -342,6 +366,7 @@ async function runFastEnrich(ctx, opts = {}) {
         if (!account.tz) { patch.tz = geo.tz; patch.locale = geo.locale || 'en-US'; }
         if (Object.keys(patch).length > 1) ctx.bridge.upsertAccount(patch);
         ok = true;
+        reason = geoOnlyReason;
         fastCount++;
         sheetEmails.push(email);
       } catch (e) {
@@ -375,7 +400,7 @@ async function runFastEnrich(ctx, opts = {}) {
       } else {
         const sheetSyncMod = require('./sheetSync');
         const res = await sheetSyncMod.syncAccounts({
-          cfg: ctx.cfg, bridge: ctx.bridge, emails: sheetEmails, append: false,
+          cfg: ctx.cfg, bridge: ctx.bridge, emails: sheetEmails, append: true,
           includeAddress: true, log: ctx.log,
         });
         for (const email of res.synced || []) ctx.bridge.kvSet(`sheet:synced:${email}`, String(now()));

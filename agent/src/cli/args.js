@@ -156,7 +156,7 @@ const COMMANDS = {
     flags: {
       accounts: { type: 'string' },
       limit: { type: 'int', min: 1, max: 10000 },
-      workers: { type: 'int', min: 1, max: 8 },
+      workers: { type: 'int', min: 1, max: 10 },
       chunk: { type: 'int', min: 1, max: 1000 },
       provider: { type: 'string', choices: ['auto', 'socksnode', 'geonode'] },
       'skip-lines': { type: 'int', min: 0, max: 100000 },
@@ -176,7 +176,7 @@ const COMMANDS = {
     flags: {
       accounts: { type: 'string' },
       limit: { type: 'int', min: 1, max: 10000 },
-      workers: { type: 'int', min: 1, max: 8 },
+      workers: { type: 'int', min: 1, max: 10 },
       chunk: { type: 'int', min: 1, max: 1000 },
       'skip-lines': { type: 'int', min: 0, max: 100000 },
       'no-dedupe': { type: 'bool' },
@@ -197,6 +197,7 @@ const COMMANDS = {
     summary: 'fast enrich: offline cookie geo + public userid stats (no login), fallback to validate on failure',
     flags: {
       'precheck-run': { type: 'string' },
+      accounts: { type: 'string' },
       email: { type: 'string' },
       limit: { type: 'int', min: 1, max: 10000 },
       'no-fallback': { type: 'bool' },
