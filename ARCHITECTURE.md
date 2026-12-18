@@ -163,7 +163,8 @@ bucket/link sau observer. Telegram review events (`review_done`/`review_already`
   GeoNode session/chunk 250 dòng, capture cookie jar chỉ khi `valid` (`success:true` +
   `zss>=20` + `GET /profile` 200); public output redacted, cookie đi qua secret file tạm
   rồi import vào ledger và xoá.
-- `src/precheck/run.js`: orchestrate waves (`--workers` mặc định 2), proxy health probe,
+- `src/precheck/run.js`: orchestrate worker pool liên tục (`--workers` tối đa 10; chunk burn/xong
+  giải phóng slot ngay, không chờ cả wave), proxy health probe,
   dedupe Sheet/DB/ledger/file, ghi `precheck_runs`/`precheck_results`/`enrich_queue`, guard
   `link > 15%`; verdict `link/unable/error` không bao giờ map thành invalid.
 - `validate --precheck-run <runId>` inject cookie precheck vào CDP trước `/profile`; nếu

@@ -322,9 +322,15 @@ mới → validate → pin geo → warm-up → active → rest → quarantine/de
     `link=0`, `error=0`). Gặp `link` thì báo chủ, không tự đánh dấu invalid.
   - `precheck` ghi ledger SQLite (`precheck_runs/precheck_results/enrich_queue`) và lưu
     cookie local-only cho các dòng `valid`; `link/unable/error` không bao giờ map thành invalid.
-  - `precheck` tốn thời gian vì mỗi lần session SocksNode bị reject/route-noise phải burn
-    session, khởi động lại Chrome + canary rồi retry dòng còn treo; báo tiến độ cho chủ theo
+  - `precheck` tốn thời gian vì mỗi lần session bị reject/route-noise phải burn session, khởi
+    động lại Chrome + canary rồi retry dòng còn treo; báo tiến độ cho chủ theo
     `pipeline status --run <runId>` (đừng báo "treo" chỉ vì lâu).
+  - Scheduler là **worker pool liên tục**: chunk burn/xong giải phóng slot ngay và nhận job kế
+    tiếp (không còn wave barrier phải chờ chunk sạch chạy hết). Session bẩn vẫn là nút thắt
+    chính; chưa có blacklist ipHash/backoff (chủ chưa duyệt).
+  - Provider mặc định `auto` → SocksNode (GeoNode chỉ fallback khi SocksNode lỗi). Chủ đã duyệt
+    thử `--provider geonode` khi SocksNode burn cao; gate thử 6 dòng `pre-20261218084038-bd1aca`:
+    6/6 verdict (4 invalid, 2 closed), 2 session burn, 94,6s — mẫu nhỏ, chưa kết luận sạch hơn.
   - `pipeline run` = precheck → **validate** (cookie_reuse/fallback login) cho chỉ dòng valid
     → sync Sheet. **Chỉ dùng khi chủ đích muốn nhánh validate**; KHÔNG dùng làm bước mặc định
     sau precheck (xem mục dưới).

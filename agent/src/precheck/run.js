@@ -459,48 +459,7 @@ async function runPrecheck(ctx, opts = {}) {
   const jobs = chunks.map((c, i) => makeJob(i, c.slice(), new Map(), new Map(), null, false, null));
 
   let activeChunk = null;
-  while (jobs.length && !stopReason) {
-    const wave = jobs.splice(0, workers);
-    const waveJobs = wave.map(job => {
-      let session = job.session;
-      let usedNew = false;
-      if (!session || !job.reuse) {
-        const pr = probeExit(provider, 8);
-        probes.rejected += pr.rejected;
-        probes.bytes += pr.bytes;
-        session = pr.session;
-        if (session) { usedNew = true; probes.used++; session.ref = `${session.ref}#${job.jobId}`; }
-      }
-      return { ...job, session, usedNew };
-    });
-    const badJobs = waveJobs.filter(j => !j.session);
-    for (const j of badJobs) {
-      for (const cred of j.pending) {
-        finalize({
-          ...cred, verdict: 'error', code: 'PROXY_UNAVAILABLE',
-          attempts: (j.attempts.get(cred.key) || 0) + 1,
-        });
-      }
-    }
-    if (badJobs.length) { stopReason = 'proxy_unavailable'; break; }
-    const launched = waveJobs.map(j => {
-      const id = String(j.jobId).padStart(4, '0');
-      const chunkFile = path.join(runDir, `job-${id}.txt`);
-      const outFile = path.join(runDir, `job-${id}.jsonl`);
-      const secretFile = path.join(runDir, `.secret-${id}.jsonl`);
-      const lines = j.pending.map(x => `${x.email}:${x.pass}`);
-      if (canary) lines.unshift(`${canary.email}:${canary.pass}`);
-      fs.writeFileSync(chunkFile, lines.join('\n') + '\n');
-      return { ...j, chunkFile, outFile, secretFile, hasCanary: !!canary };
-    });
-    const results = await Promise.all(launched.map(async j => {
-      const r = await runWorker({
-        workerIdx: j.jobId % workers, chunkFile: j.chunkFile, outFile: j.outFile, secretFile: j.secretFile,
-        session: j.session, chunkCount: j.pending.length + (canary ? 1 : 0), timeoutMs: opts.workerTimeoutMs, opts,
-        canaryFirst: !!j.hasCanary,
-      });
-      return { ...j, ...r };
-    }));
+  const handleResults = (results) => {
     for (const res of results) {
       const publicRows = readJsonLines(res.outFile);
       const secretRows = readJsonLines(res.secretFile);
@@ -735,10 +694,85 @@ async function runPrecheck(ctx, opts = {}) {
         jobs.push(makeJob(res.chunkIdx, retryPending, nextAttempts, nextDelivery, res.session, reuseSession, null));
       }
     }
+  };
+
+  // Continuous worker pool: a burned or finished chunk frees its slot immediately and
+  // the next queued job starts without waiting for slower chunks in the same wave.
+  const checkStop = () => {
+    if (stopReason) return;
     const realComparisons = real.valid + real.invalid + real.closed;
     const rawDenom = realComparisons + real.linkDevice;
-    if (consecutiveBurns >= MAX_SESSION_BURNS) { stopReason = 'session_burn_loop'; break; }
-    if (rawDenom >= 20 && real.linkDevice / rawDenom > linkStopPct) { stopReason = 'link_over_15pct'; break; }
+    if (consecutiveBurns >= MAX_SESSION_BURNS) stopReason = 'session_burn_loop';
+    else if (rawDenom >= 20 && real.linkDevice / rawDenom > linkStopPct) stopReason = 'link_over_15pct';
+  };
+  const launchJob = async (job) => {
+    let session = job.session;
+    let usedNew = false;
+    if (!session || !job.reuse) {
+      const pr = probeExit(provider, 8);
+      probes.rejected += pr.rejected;
+      probes.bytes += pr.bytes;
+      session = pr.session;
+      if (session) { usedNew = true; probes.used++; session.ref = `${session.ref}#${job.jobId}`; }
+    }
+    if (!session) {
+      for (const cred of job.pending) {
+        finalize({
+          ...cred, verdict: 'error', code: 'PROXY_UNAVAILABLE',
+          attempts: (job.attempts.get(cred.key) || 0) + 1,
+        });
+      }
+      return null;
+    }
+    const j = { ...job, session, usedNew };
+    const id = String(j.jobId).padStart(4, '0');
+    const chunkFile = path.join(runDir, `job-${id}.txt`);
+    const outFile = path.join(runDir, `job-${id}.jsonl`);
+    const secretFile = path.join(runDir, `.secret-${id}.jsonl`);
+    const lines = j.pending.map(x => `${x.email}:${x.pass}`);
+    if (canary) lines.unshift(`${canary.email}:${canary.pass}`);
+    fs.writeFileSync(chunkFile, lines.join('\n') + '\n');
+    Object.assign(j, { chunkFile, outFile, secretFile, hasCanary: !!canary });
+    const r = await runWorker({
+      workerIdx: j.jobId % workers, chunkFile: j.chunkFile, outFile: j.outFile, secretFile: j.secretFile,
+      session: j.session, chunkCount: j.pending.length + (canary ? 1 : 0), timeoutMs: opts.workerTimeoutMs, opts,
+      canaryFirst: !!j.hasCanary,
+    });
+    return { ...j, ...r };
+  };
+  const inFlight = new Set();
+  let resolveIdle = null;
+  const maybeFinish = () => {
+    checkStop();
+    if (inFlight.size === 0 && (stopReason || jobs.length === 0) && resolveIdle) {
+      const r = resolveIdle; resolveIdle = null; r();
+    }
+  };
+  const launchMore = () => {
+    checkStop();
+    while (!stopReason && jobs.length && inFlight.size < workers) {
+      const job = jobs.shift();
+      let p;
+      p = (async () => {
+        const res = await launchJob(job);
+        if (res) handleResults([res]);
+        else stopReason = stopReason || 'proxy_unavailable';
+      })().catch((e) => {
+        try { if (ctx.log && typeof ctx.log.warn === 'function') ctx.log.warn('precheck_job_error', { err: String((e && e.message) || e).slice(0, 160) }); } catch (x) { /* ignore */ }
+        for (const cred of job.pending) {
+          finalize({ ...cred, verdict: 'error', code: 'JOB_ERROR', attempts: (job.attempts.get(cred.key) || 0) + 1 });
+        }
+      }).finally(() => {
+        inFlight.delete(p);
+        launchMore();
+        maybeFinish();
+      });
+      inFlight.add(p);
+    }
+    maybeFinish();
+  };
+  if (!stopReason && jobs.length) {
+    await new Promise((resolve) => { resolveIdle = resolve; launchMore(); maybeFinish(); });
   }
 
   if (stopReason) {
