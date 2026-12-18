@@ -335,10 +335,11 @@ mới → validate → pin geo → warm-up → active → rest → quarantine/de
   `currentLocation` / `inferredAddress` / `geoProfile`; bước nhanh fail thì tự fallback
   `validate` (trừ `--no-fallback`):
   ```powershell
-  node agent/bin/cli.js enrich-fast --precheck-run <runId> --accounts <file> --limit 500 --json
+  node agent/bin/cli.js enrich-fast --precheck-run <runId> --accounts <file> --limit 500 --json --timeout-ms 3600000
   node agent/bin/cli.js enrich-fast --precheck-run <runId> --limit 500 --no-fallback --no-sheet --json
   node agent/bin/cli.js enrich-fast --email <e> --dry-run --json
   ```
+  - **Luôn truyền `--timeout-ms` đủ lớn (vd 3600000)** khi có fallback: hard timeout mặc định của `enrich-fast` là 120s (`commandMs`); mỗi nick fallback `validate` tốn ~18s nên vài nick là bị kill giữa chừng trước khi kịp sync Sheet (đã gặp thực tế 2026-12-18: 43 valid, 8 fallback → 120s timeout; chạy lại với `--timeout-ms 3600000` mất 151s và xong).
   - **Chạy ngay sau precheck:** truyền `--accounts <file>` (cùng file nguồn đã precheck) để
     `enrich-fast` tự upsert các dòng valid từ ledger vào `accounts` (`pass` lấy từ file,
     `state=valid`) — không cần seed/validate trước. Thiếu account và không có `--accounts` →

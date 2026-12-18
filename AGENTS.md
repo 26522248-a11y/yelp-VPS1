@@ -256,6 +256,9 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
   `profileUrl`/`userid` vẫn lưu geo offline (`tier=fast, reason=no_user_id`, không login); có
   `profileUrl` thì lấy thêm stats public; sync Sheet `append:true`. Nick còn thiếu K/L →
   `profiles --reconcile-sheet [--dry-run] --json` (offline).
+- `enrich-fast` có hard timeout mặc định 120s (`commandMs`) khi không truyền `--timeout-ms`;
+  fallback validate tốn ~18s/nick nên luôn truyền `--timeout-ms 3600000` cho batch lớn (nếu
+  không sẽ bị kill trước bước sync Sheet dù nhiều nick đã lưu DB).
 - Output CLI `--json` rút gọn mảng dài còn 20 phần tử + `"…+N"`: đừng đếm từ `data.missing`/
   `data.rows`, dùng `summary.*` hoặc kiểm tra read-only riêng.
   Tab `Bài đăng` tự tạo, 1 dòng/encid (alias/account/rating/encid/trạng thái/posted_at/

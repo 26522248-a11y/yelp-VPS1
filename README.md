@@ -117,7 +117,8 @@ node agent/bin/cli.js pipeline status --run <runId> --json
 # chạy ngay sau precheck: --accounts <file> tự upsert dòng valid từ ledger vào accounts (pass từ file)
 # chưa có profileUrl/userid -> geo-only tier=fast reason=no_user_id (không login); có userid -> thêm stats public
 # sync Sheet append:true (tự thêm dòng mới)
-node agent/bin/cli.js enrich-fast --precheck-run <runId> --accounts inbox.txt --limit 500 --json
+# luôn thêm --timeout-ms 3600000: mặc định hard timeout 120s, vài nick fallback validate (~18s/nick) sẽ bị kill trước khi sync Sheet
+node agent/bin/cli.js enrich-fast --precheck-run <runId> --accounts inbox.txt --limit 500 --json --timeout-ms 3600000
 node agent/bin/cli.js enrich-fast --email <e> --dry-run --json
 node agent/bin/cli.js enrich-fast --precheck-run <runId> --limit 500 --no-fallback --no-sheet --json
 
