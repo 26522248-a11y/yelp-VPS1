@@ -170,7 +170,11 @@ test('star rating is clicked with CDP mouse and verified against React state', a
   };
   const out = await adapter._selectStar(B, { sid: 'S1' }, 5);
   assert.equal(out.selected, true);
-  assert.deepEqual(sent.map(e => e.type), ['mouseMoved', 'mousePressed', 'mouseReleased']);
+  // Human mouse path: multiple curved mouseMoved points, then press + release.
+  const types = sent.map(e => e.type);
+  assert.ok(types.length >= 4, `expected a curved move path, got ${types.length} events`);
+  assert.ok(types.slice(0, -2).every(t => t === 'mouseMoved'), 'path consists of mouseMoved steps');
+  assert.deepEqual(types.slice(-2), ['mousePressed', 'mouseReleased']);
 });
 
 
@@ -299,7 +303,9 @@ test('a widget without a rating label accepts the checked radio state', async ()
   const out = await adapter._selectStar(B, { sid: 'S1' }, 4);
   assert.equal(out.selected, true);
   assert.equal(out.attempt.acceptedBy, 'checked');
-  assert.equal(sent.length, 3);
+  const types = sent.map(e => e.type);
+  assert.ok(types.length >= 4, 'curved move path + click');
+  assert.deepEqual(types.slice(-2), ['mousePressed', 'mouseReleased']);
 });
 
 
@@ -318,7 +324,10 @@ test('a rolled-back star rating fails loud instead of clicking Post', async () =
   const out = await adapter._selectStar(B, { sid: 'S1' }, 5);
   assert.equal(out.selected, false);
   assert.equal(out.attempt.retries, 1);
-  assert.equal(sent.length, 6);
+  // Two click attempts, each with a curved move path ending in press + release.
+  assert.equal(sent.filter(e => e.type === 'mousePressed').length, 2);
+  assert.equal(sent.filter(e => e.type === 'mouseReleased').length, 2);
+  assert.ok(sent.length >= 8, 'each attempt moved along a path');
 });
 
 

@@ -21,7 +21,7 @@ agent:
     loginMs: 180000
     precheckMs: 10000
     createMs: 20000
-    browserCreateMs: 90000
+    browserCreateMs: 150000           # human-like per-key typing can take ~50s + journey
     probeMs: 8000
     idlePollMs: 250
     idleExitMs: 30000

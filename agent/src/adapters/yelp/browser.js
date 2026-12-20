@@ -9,6 +9,7 @@
 const { AppError, DriftError, CODES } = require('../../core/errors');
 const { now, truncate, sleep, withTimeout } = require('../../core/util');
 const { createSeededRng } = require('../../core/sample');
+const human = require('../../browser/humanize');
 const { launchStagger, closeBrowserAndProfile, isCdpDisconnectError, killBrowserTree, profileDirOfChild } = require('../../ops/chrome');
 const gql = require('./gql');
 const dom = require('./dom');
@@ -86,10 +87,17 @@ const methods = {
   async _browseJourney(B, lane, sid, input, navMs) {
     const C = this.cfg.chrome || {};
     const steps = [];
-    const rng = createSeededRng(`journey:${input.id || input.alias || 'unknown'}`);
+    const rng = human.liveRng(`journey:${input.id || input.alias || 'unknown'}`);
     const minDwell = Math.max(0, Number(C.dwellMinMs || 2500));
     const maxDwell = Math.max(minDwell + 1, Number(C.dwellMaxMs || 7000));
-    const dwell = () => sleep(rng.int(minDwell, maxDwell));
+    const dwell = async () => {
+      const ms = rng.int(minDwell, maxDwell);
+      if (ms <= 0) return;
+      if (sid && B && typeof B.send === 'function') {
+        try { await human.idleJitter(B, sid, ms, { rnd: () => rng.float(), sleepFn: sleep }); return; } catch (e) { /* fall back to plain sleep */ }
+      }
+      await sleep(ms);
+    };
     // Per-step wait: navigation is one timeout, the DOM settle is another. A
     // single 20s budget for both is what left the journey with no steps when a
     // tracker stalled the load.
@@ -120,7 +128,7 @@ const methods = {
       const searchUrl = `https://${HOST}/search?find_desc=${q}${loc ? `&find_loc=${loc}` : ''}`;
       await go(searchUrl);
       await dwell();
-      await withTimeout(B.ev(lane, 'window.scrollBy(0, Math.round(window.innerHeight*0.6))'), 3000, CODES.TIMEOUT).catch(() => {});
+      await human.humanScroll(B, lane, { direction: 1, fraction: 0.6, rnd: () => rng.float(), sleepFn: sleep }).catch(() => {});
       // Prefer a real click on the business card: the browser then sends the
       // /search Referer itself. A direct Page.navigate is the fallback and must
       // carry the referrer explicitly.
@@ -140,7 +148,7 @@ const methods = {
       } else {
         bizState = await go(`https://${HOST}/biz/${encodeURIComponent(input.alias)}`, 'h1', searchUrl);
       }
-      await withTimeout(B.ev(lane, 'window.scrollBy(0, Math.round(window.innerHeight*0.45))'), 3000, CODES.TIMEOUT).catch(() => {});
+      await human.humanScroll(B, lane, { direction: 1, fraction: 0.45, rnd: () => rng.float(), sleepFn: sleep }).catch(() => {});
       await dwell();
       const probe = await withTimeout(B.ev(lane, journeyProbeJs()), 6000, CODES.TIMEOUT).catch(() => null);
       let info = {};
@@ -195,6 +203,7 @@ const methods = {
   async _selectStar(B, lane, rating) {
     const want = Math.max(1, Math.min(5, Number(rating) || 5));
     const sid = lane && lane.sid;
+    const clickRng = human.liveRng(`star:${want}`);
     // Rating label text lives outside the UL, usually 1-2 containers up.
     const LABEL_TEXT_FN = `(function (ul) {
       if (!ul) return '';
@@ -284,14 +293,10 @@ const methods = {
       attempt.hitSummary = c.hitSummary;
       attempt.retries = i;
       try {
-        await B.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: c.x, y: c.y }, sid).catch(() => null);
-        await sleep(60);
-        await B.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: c.x, y: c.y, button: 'left', clickCount: 1 }, sid).catch(() => null);
-        await sleep(40);
-        await B.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: c.x, y: c.y, button: 'left', clickCount: 1 }, sid).catch(() => null);
+        await human.clickHuman(B, sid, { x: c.x, y: c.y }, { rnd: () => clickRng.float(), sleepFn: sleep });
       } catch (e) { /* try the next candidate */ }
       // eslint-disable-next-line no-await-in-loop
-      await sleep(250);
+      await sleep(180 + clickRng.int(0, 180));
       // eslint-disable-next-line no-await-in-loop
       const after = await readJson(verifyJs);
       attempt.checkedAfter = !!(after && after.checked);
@@ -362,7 +367,7 @@ const methods = {
   // G1 helper: click the CTA, wait for the editor, report the selectors the
   // submit path will use. Never types, never submits.
   async _openReviewForm(B, lane, input) {
-    const rng = createSeededRng(`open:${input.id || input.alias || 'unknown'}`);
+    const rng = human.liveRng(`open:${input.id || input.alias || 'unknown'}`);
     const pickRaw = await B.ev(lane, REVIEW_CTA_PICK_FN).catch(() => null);
     let cand = null;
     try { cand = JSON.parse(pickRaw || 'null'); } catch (e) { cand = null; }
@@ -528,7 +533,7 @@ const methods = {
   // No page monkey-patching: overriding window.fetch both misses XHR/bound
   // fetch/other endpoints and is an anti-bot tell.
   async _submitViaDom(B, lane, input, timeoutMs) {
-    const rng = createSeededRng(`dom:${input.id || input.alias || 'unknown'}`);
+    const rng = human.liveRng(`dom:${input.id || input.alias || 'unknown'}`);
     const rating = Math.max(1, Math.min(5, Number(input.rating) || 5));
     const sid = lane.sid;
 
@@ -593,6 +598,7 @@ const methods = {
     const editorInitialLen = editorInitial.length;
     let editorCleared = false;
     let editorSkippedTyping = false;
+    let typingSummary = null;
     if (editorInitial === want) {
       editorSkippedTyping = true;
     } else {
@@ -638,17 +644,11 @@ const methods = {
         }
         editorCleared = true;
       }
-      // Small chunks + seeded pauses: large inserts are the usual cause of a
-      // truncated contenteditable state.
-      for (let i = 0; i < text.length;) {
-        const size = rng.int(10, 20);
-        const chunk = text.slice(i, i + size);
-        i += chunk.length;
-        // eslint-disable-next-line no-await-in-loop
-        await B.send('Input.insertText', { text: chunk }, sid).catch(() => {});
-        // eslint-disable-next-line no-await-in-loop
-        await sleep(60 + rng.int(0, 140));
-      }
+      // Human typing: rawKeyDown -> Input.insertText -> keyUp per character,
+      // skewed inter-key delays, punctuation pauses, occasional typo + Backspace.
+      typingSummary = await human.humanType(B, sid, text, {
+        rnd: () => rng.float(), sleepFn: sleep, budgetMs: 50000,
+      });
     }
 
     let have = editorSkippedTyping ? want : await editorText();
@@ -718,6 +718,7 @@ const methods = {
       editorAfterLen: null,
       editorCleared,
       editorSkippedTyping,
+      typing: typingSummary,
       posts: [],
       domErrors: [],
       modal: null,
@@ -744,10 +745,8 @@ const methods = {
       tap = this._networkTap(B, sid);
       // Window starts here: only requests triggered by the Post click count.
       if (tap && typeof tap.reset === 'function') tap.reset();
-      await B.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y }, sid);
-      await sleep(80 + rng.int(0, 120));
-      await B.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 }, sid).catch(() => null);
-      await B.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 }, sid).catch(() => null);
+      // Human click: curved path + hover + press/release with jitter.
+      await human.clickHuman(B, sid, { x: box.x, y: box.y }, { rnd: () => rng.float(), sleepFn: sleep });
     } catch (e) {
       // Fall back to a DOM click; capture still runs because Network.enable was
       // attempted before the click.

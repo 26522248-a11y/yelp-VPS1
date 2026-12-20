@@ -760,3 +760,12 @@ daemon có thể đang giữ lock. Đừng hoảng, cũng đừng tự unpause.
   - `config.yaml`: `posting.autoFetchProxy: true` (đặt `false` để tắt tự fetch).
 - `identity --action import --auto-pin` và `identity --action pin`: cũng verify proxy theo address/metro; metadata tĩnh nếu có, pool country-only thì check live; proxy explicit lệch bị từ chối.
 - Lưu ý secret: không in nội dung `agent/data/socksnode.json`, `geonode.json`, `gpmlogin.json`, `proxies.txt`; chỉ in số lượng/host:port/keyHint.
+
+### 16.4. Hành vi giống người (A/B/D, 2026-12-20)
+- Module `agent/src/browser/humanize.js`:
+  - **Gõ phím từng ký tự:** mỗi ký tự gửi `Input.dispatchKeyEvent` rawKeyDown → `Input.insertText` (đúng `sid` lane) → keyUp; delay lệch 30–120ms (log-skew), chậm hơn với chữ hoa/số/ký hiệu, **pause sau dấu câu** (`.` 160–520ms, `,` 90–300ms, `! ?` 170–520ms), thỉnh thoảng hesitation; **typo + Backspace sửa lỗi** (chỉ chữ cái, tối đa 2 lần/bài, rate ~1.8%); tổng thời gian gõ được scale vừa budget 50s (`browserCreateMs` config.yaml đã nâng 150000 để đủ chỗ cho gõ + journey).
+  - **Chuột cong:** `mousePath` tạo 7–18 điểm theo đường cong (bend ngẫu nhiên) + overshoot 1–3px rồi về đích; `clickHuman` = nhiều `mouseMoved` (8–26ms/điểm) → hover 35–110ms → `mousePressed` → giữ 35–95ms → `mouseReleased`; dùng cho chọn sao và nút Post (và các retry).
+  - **Scroll từng bước:** `humanScroll` 3–5 bước nhỏ mỗi lần (120–320ms pause), thay cho một lệnh `scrollBy` lớn; dùng trong journey (search + biz page).
+  - **Idle jitter:** trong lúc dwell 2.5–7s, chia nhỏ chờ và thỉnh thoảng nhích chuột nhẹ.
+  - **RNG runtime:** `liveRng(seed)` trộn Date.now + Math.random + hrtime cho journey/open/submit/star — retry cùng item không lặp lại cùng nhịp dwell/scroll.
+- Chưa có (nếu chủ muốn làm tiếp): warm-up account mới trước bài đầu (browse feed/xem quán vài ngày), mouse path cho click card ở trang search (hiện vẫn JS click), captcha solver.
