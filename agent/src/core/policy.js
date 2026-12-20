@@ -647,7 +647,14 @@ function preflight({ cfg, account, target, alias, text, nowMs, bridge, allowSmal
       }
     }
     if (!parseHours(tg.hours_json)) warnings.push('missing_hours');
-    if (tg.city && acc.city && !sameArea(acc.city, tg.city)) warnings.push('cross_metro');
+    const strictMetro = !!(cfg && cfg.seed && cfg.seed.requireSameMetro !== false);
+    if (strictMetro) {
+      if (!tg.city) {
+        blockers.push({ code: 'METRO_MISMATCH', waitMs: 0, message: 'target has no city; cannot verify same-metro account pairing' });
+      } else if (acc.city && !sameArea(acc.city, tg.city)) {
+        blockers.push({ code: 'METRO_MISMATCH', waitMs: 0, message: `account metro ${acc.city} != target metro ${tg.city}` });
+      }
+    } else if (tg.city && acc.city && !sameArea(acc.city, tg.city)) warnings.push('cross_metro');
 
     const s = (cfg && cfg.seed) || {};
     const fragileMax = Number(s.fragileTargetMaxReviews == null ? 20 : s.fragileTargetMaxReviews);

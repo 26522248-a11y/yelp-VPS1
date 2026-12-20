@@ -15,7 +15,7 @@ const { now, sha1 } = require('../core/util');
 const GEO_TTL_MS = 6 * 3600e3;
 const ERROR_TTL_MS = 10 * 60e3;
 const GEO_HOST = 'ipinfo.io';
-const GEO_PATH = '/json?fields=ip,region,country,timezone';
+const GEO_PATH = '/json?fields=ip,region,city,country,timezone';
 
 function normState(s) {
   return String(s || '').trim().toLowerCase().replace(/_/g, ' ');

@@ -397,6 +397,8 @@ class Seeder {
       // A thin page (< fragileTargetMaxReviews) never receives an out-of-metro
       // account unless allowCrossMetroOnSmall is explicitly enabled: those are
       // the pages Yelp audits hardest at T+30.
+      const strictMetro = this.seedCfg.requireSameMetro !== false;
+      if (strictMetro && !meta.city) { skipped.noCity = (skipped.noCity || 0) + Math.max(1, Number(q.need || 1)); continue; }
       const fragile = Number(meta.review_count || 0) < Number(this.seedCfg.fragileTargetMaxReviews == null ? 20 : this.seedCfg.fragileTargetMaxReviews);
       const allowCrossSmall = this.seedCfg.allowCrossMetroOnSmall === true;
       const blockThin = this.seedCfg.blockFragileTargetsForThin !== false && fragile;
@@ -419,12 +421,15 @@ class Seeder {
         })
         .filter(({ a, rank, ipBlocked }) => {
           if (ipBlocked) return false;
+          // Strict metro rule: only accounts in the same metro as the target.
+          if (strictMetro && rank !== 0) return false;
           if (blockThin && !allowSmallTarget) {
             // Thin page: only a seasoned same-metro account, unless the
             // operator explicitly allowed a small target for this run.
             if (Number(a.review_count || 0) < 5) return false;
             if (rank !== 0) return false;
           }
+          if (strictMetro) return rank === 0;
           return rank < 2 || (allowCross && (!fragile || allowCrossSmall) && !assignedAccounts.has(a.email) && (crossDone.get(a.email) || 0) < 1);
         })
         .sort((x, y) => x.rank - y.rank);

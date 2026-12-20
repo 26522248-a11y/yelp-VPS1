@@ -87,8 +87,8 @@ test('target with biz only passes; a 15-char text is refused', async () => {
   pinAccount(dir); pinTarget(dir, 'biz-1', { city: null, hoursJson: null });
   seedItem(dir);
   const adapter = profileAdapter();
-  const { res } = await runJobWith(dir, adapter);
-  assert.equal(res.state, 'DONE');
+  const { res } = await runJobWith(dir, adapter, { cfg: c => { c.seed.requireSameMetro = false; } });
+  assert.equal(res.state, 'DONE', 'legacy biz-only target still works when strict metro is disabled');
   assert.equal(adapter.state.creates, 1);
 
   const dir2 = tmpDir('short-text');
@@ -479,7 +479,8 @@ test('an inconclusive profile check is retryable and closes the browser', async 
 
 test('review_share navigation result counts as a mutation and schedules cohorts', async () => {
   const dir = tmpDir('nav-encid');
-  pinAccount(dir); pinTarget(dir, 'biz-n', { biz: '70CmRSDl5Tj6iVOdEIgn1A', city: 'Norfolk' }); seedItem(dir, 'user1@example.com', 'biz-n');
+  pinAccount(dir, 'user1@example.com', { city: 'Norfolk', tz: 'America/New_York' });
+  pinTarget(dir, 'biz-n', { biz: '70CmRSDl5Tj6iVOdEIgn1A', city: 'Norfolk' }); seedItem(dir, 'user1@example.com', 'biz-n');
   const url = 'https://www.yelp.com/review_share/70CmRSDl5Tj6iVOdEIgn1A/review/njsMsMqMDgR4-eylE-hTYA';
   const adapter = {
     openProfile: async () => ({ loggedIn: true, loginRequired: false, browser: fakeBrowser(), session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),

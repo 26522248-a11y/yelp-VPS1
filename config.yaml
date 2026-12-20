@@ -71,7 +71,8 @@ agent:
     targetMonthlyCapLarge: 20       # >=150 reviews
     targetNrrSpikeThreshold: 2      # >2 distinct filtered reviews in 7d = cooldown
     targetNrrSpikeWindowDays: 7
-    allowCrossMetro: true
+    allowCrossMetro: false
+    requireSameMetro: true          # account must be in the same metro as the target; proxy must match account address/metro
     fragileTargetMaxReviews: 20     # <20 reviews = thin/fragile page
     allowCrossMetroOnSmall: false   # never pair an out-of-metro account on a thin page
     blockFragileTargetsForThin: true

@@ -141,7 +141,10 @@ const DEFAULTS = {
     targetMonthlyCapLarge: 20,
     targetNrrSpikeThreshold: 2,
     targetNrrSpikeWindowDays: 7,
-    allowCrossMetro: true,
+    allowCrossMetro: false,
+    // Strict rule: the account chosen for a target must be in the SAME metro as
+    // the target (same placeKey/metro alias). Cross-metro pairs are never seeded.
+    requireSameMetro: true,
     // A thin page (<20 reviews) is fragile: do not let an out-of-metro account
     // rank=2 review it unless the operator explicitly opts in.
     fragileTargetMaxReviews: 20,
@@ -298,7 +301,7 @@ const SCHEMA = {
     fragileTargetMaxReviews: D.num, allowCrossMetroOnSmall: D.bool,
     blockFragileTargetsForThin: D.bool, accountWeeklyCapThin: D.num,
     autoRatingWeights: { 4: D.num, 5: D.num },
-    allowCrossMetro: D.bool, requireTargetCity: D.bool,
+    allowCrossMetro: D.bool, requireTargetCity: D.bool, requireSameMetro: D.bool,
   },
   policy: {
     activeHours: { enabled: D.bool, start: D.num, end: D.num },

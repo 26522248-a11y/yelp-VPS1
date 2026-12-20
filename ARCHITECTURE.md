@@ -223,3 +223,8 @@ bucket/link sau observer. Telegram review events (`review_done`/`review_already`
 - `browser/gpmloginEngagement.js`: +1/+3/+5/+7 day light interaction (home + scroll + /profile, no clicks), retried next day once on failure.
 - `runner.js`: worker pool of `posting.concurrency` engines/adapters (offline/mock stays sequential); SQLite claim already blocks two RUNNING items for the same account.
 - Failure codes: `GPM_SESSION_FAILED` (exact message in `gpmlogin.sessionFailureMessage`, item PENDING), `GPM_INFRA` (unreachable/crash/ProxyCheckFailed), `GPM_TZ_MISMATCH`. All keep the item PENDING; no delete_profile call is ever made.
+
+### Strict geo matching (2026-12-20)
+
+- Account selection: `seed.requireSameMetro: true` (config.yaml) restricts seeding to accounts in the same metro as the target (`sameArea`/`placeKey`); targets without a city are skipped; `policy.preflight` blocks `METRO_MISMATCH` at run time. Legacy cross-metro requires `requireSameMetro: false` + `allowCrossMetro: true`.
+- Proxy selection: `agent/src/net/proxyMatch.js` matches the exit geo (live through the exit: ipinfo region/city/timezone/ip) against the account city/metro/tz. `execute._resolveGpmProxy` runs before preflight on the GPMLogin path: keeps a pinned proxy only if it still verifies, otherwise picks the least-used matching proxy from the pool, auto-pins `sticky_proxy_id` and `last_ip`. No matching exit -> `PROXY_GEO_MISMATCH` (item PENDING, never uses a wrong proxy). `identity --action import --auto-pin` / `identity --action pin` use static state/city tokens first and live verification for country-only pools.

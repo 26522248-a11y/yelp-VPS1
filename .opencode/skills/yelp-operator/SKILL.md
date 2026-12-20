@@ -740,3 +740,8 @@ daemon có thể đang giữ lock. Đừng hoảng, cũng đừng tự unpause.
 - Sau moi job `stop_profile`. Sau khi dang thanh cong co encid -> lich engagement +1/+3/+5/+7 ngay (mo yelp.com, scroll nhe, /profile, khong click/submit).
 - Lenh: `node agent/bin/cli.js gpmlogin --action status|probe|stop-all --json`, `doctor --probe --json` co check gpmlogin.
 - Test: `node --test agent/test/gpmlogin.test.js` (fake MCP, khong goi GPMLogin that).
+
+### Strict geo matching (2026-12-20)
+
+- Account selection: `seed.requireSameMetro: true` (config.yaml) restricts seeding to accounts in the same metro as the target (`sameArea`/`placeKey`); targets without a city are skipped; `policy.preflight` blocks `METRO_MISMATCH` at run time. Legacy cross-metro requires `requireSameMetro: false` + `allowCrossMetro: true`.
+- Proxy selection: `agent/src/net/proxyMatch.js` matches the exit geo (live through the exit: ipinfo region/city/timezone/ip) against the account city/metro/tz. `execute._resolveGpmProxy` runs before preflight on the GPMLogin path: keeps a pinned proxy only if it still verifies, otherwise picks the least-used matching proxy from the pool, auto-pins `sticky_proxy_id` and `last_ip`. No matching exit -> `PROXY_GEO_MISMATCH` (item PENDING, never uses a wrong proxy). `identity --action import --auto-pin` / `identity --action pin` use static state/city tokens first and live verification for country-only pools.

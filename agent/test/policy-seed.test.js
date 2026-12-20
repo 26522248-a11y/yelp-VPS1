@@ -98,7 +98,7 @@ test('seed and execute read one cooldown policy (no 24h/5min drift)', () => {
 });
 
 
-test('seed prefers same metro, allows one cross-metro pair, and keeps the account geo', () => {
+test('seed strict metro: only same-metro accounts are paired; cross-metro legacy is opt-out', () => {
   const dir = tmpDir('seed-pair');
   for (let i = 1; i <= 4; i++) pinAccount(dir, `user${i}@example.com`);
   for (let i = 1; i <= 3; i++) pinTarget(dir, `biz-${i}`);
@@ -109,17 +109,15 @@ test('seed prefers same metro, allows one cross-metro pair, and keeps the accoun
   fs.writeFileSync(targets, [1, 2, 3].map(i => `biz-${i}|1|5|${TEXT} ${i}`).join('\n') + `\nbiz-ny|1|5|${TEXT} NY\n`);
   const res = runCli(['seed', '--accounts', accounts, '--targets', targets, '--no-legacy', '--no-auto-enrich', '--all', '--data', dir, '--json']);
   assert.equal(res.status, 0, res.stdout + res.stderr);
-  assert.equal(res.json.data.items, 4);
+  assert.equal(res.json.data.items, 3, 'strict same-metro: biz-ny gets no San Francisco account');
   const b = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
     const rows = b.db.prepare("SELECT target, account, payload_json FROM items WHERE state='PENDING'").all();
-    const cross = rows.filter(r => r.target === 'biz-ny');
-    assert.equal(cross.length, 1);
-    const p = JSON.parse(cross[0].payload_json);
-    assert.ok(p.softWarnings.includes('cross_metro'));
+    assert.equal(rows.filter(r => r.target === 'biz-ny').length, 0);
+    const p = JSON.parse(rows.find(r => r.target === 'biz-1').payload_json);
     assert.equal(p.city, 'San Francisco');
     assert.equal(p.tz, 'America/Los_Angeles');
-    assert.equal(b.getAccount(cross[0].account).sticky_proxy_id, '127.0.0.1:9000');
+    assert.equal(b.getAccount(rows[0].account).sticky_proxy_id, '127.0.0.1:9000');
   } finally { b.close(); }
 });
 
@@ -370,7 +368,7 @@ test('seed never blanks real account history (P0)', () => {
 // ---------- P0 regression: observer lifecycle ----------
 
 // ---------- Phu luc P0: identity import keeps hiddenRate for new accounts ----------
-test('identity import applies hiddenRate/reviews for a brand-new account (P0)', () => {
+test('identity import applies hiddenRate/reviews for a brand-new account (P0)', async () => {
   const { cmdIdentity } = require('../src/cli/planCommands');
   const dir = tmpDir('identity-new');
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
@@ -379,7 +377,7 @@ test('identity import applies hiddenRate/reviews for a brand-new account (P0)', 
     const csv = path.join(dir, 'ids.csv');
     fs.writeFileSync(csv, 'email,city,proxy,ageDays,reviews,hiddenRate,social\nnew@example.com,San Francisco,127.0.0.1:9000,400,12,0.25,\n');
     const ctx = { cfg, bridge, log: { info() {}, warn() {}, debug() {} }, args: { flags: { action: 'import', email: csv } } };
-    const out = cmdIdentity(ctx);
+    const out = await cmdIdentity(ctx);
     assert.equal(out.ok, true);
     const acc = bridge.getAccount('new@example.com');
     assert.equal(acc.hidden_rate, 0.25);
@@ -449,12 +447,16 @@ test('a fragile target rejects cross-metro accounts unless allowCrossMetroOnSmal
     assert.ok(thin.skipped.targetTooSmall >= 1);
 
     bridge.upsertTarget({ alias: 'biz-ok', biz: 'BO', city: 'Beaverton', reviewCount: 25 });
-    const ok = seeder.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-ok', TEXT + ' bigger page')], limit: 1 });
-    assert.equal(ok.items, 1, JSON.stringify(ok.skipped));
+    const strictOk = seeder.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-ok', TEXT + ' bigger page')], limit: 1 });
+    assert.equal(strictOk.items, 0, 'strict metro rejects cross-metro account even on a bigger page');
 
     const opted = loadConfig({ dataDir: dir });
+    opted.seed.requireSameMetro = false;
+    opted.seed.allowCrossMetro = true;
     opted.seed.allowCrossMetroOnSmall = true;
     const seeder2 = new Seeder({ cfg: opted, bridge, log: { info() {}, warn() {}, debug() {} } });
+    const ok = seeder2.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-ok', TEXT + ' bigger page 2')], limit: 1 });
+    assert.equal(ok.items, 1, 'legacy opt-out allows cross-metro again');
     bridge.upsertTarget({ alias: 'biz-thin-2', biz: 'BT2', city: 'Beaverton', reviewCount: 10 });
     const allowed = seeder2.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-thin-2', TEXT + ' opt in')], limit: 1, allowSmallTarget: true });
     assert.equal(allowed.items, 1, 'explicit opt-in allows the fragile pairing');

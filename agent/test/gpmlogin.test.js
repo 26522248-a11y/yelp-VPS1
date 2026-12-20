@@ -229,6 +229,81 @@ test('gpmlogin raw proxy uses colon form for HTTP proxies; engagements schedule 
   assert.equal(sum.done, 1);
 });
 
+test('proxyMatch: static/live metro+state+timezone rules and least-used selection', async () => {
+  const pm = require('../src/net/proxyMatch');
+  const sf = { city: 'San Francisco', metro: 'San Francisco', tz: 'America/Los_Angeles' };
+  // static tokens
+  assert.equal(pm.matchStatic({ host: 'g', port: 1, meta: { country: 'us', state: 'california', city: 'oakland' } }, sf).ok, true);
+  assert.equal(pm.matchStatic({ host: 'g', port: 1, meta: { country: 'us', state: 'oregon' } }, sf).ok, false);
+  assert.equal(pm.matchStatic({ host: 'g', port: 1, meta: { country: 'us', state: 'california', city: 'los angeles' } }, sf).ok, false);
+  assert.equal(pm.matchStatic({ host: 'p', port: 1, meta: { country: 'us' } }, sf).known, false, 'country-only needs live verification');
+  // live geo
+  assert.equal(pm.matchGeo({ country: 'US', region: 'California', city: 'Oakland', timezone: 'America/Los_Angeles' }, sf).ok, true);
+  assert.equal(pm.matchGeo({ country: 'US', region: 'California', city: 'Los Angeles', timezone: 'America/Los_Angeles' }, sf).ok, false);
+  assert.equal(pm.matchGeo({ country: 'US', region: 'California', city: 'San Diego', timezone: 'America/Los_Angeles' }, sf).ok, false);
+  assert.equal(pm.matchGeo({ country: 'US', region: 'Texas', city: 'Austin', timezone: 'America/Chicago' }, sf).ok, false);
+  assert.equal(pm.matchGeo({ country: 'US', region: 'California', city: 'San Francisco', timezone: 'America/Chicago' }, sf).ok, false);
+  // selection probes live when metadata is country-only
+  const pool = {
+    alive: () => [
+      { key: 'p1', host: 'h', port: 1, meta: { country: 'us' } },
+      { key: 'p2', host: 'h', port: 2, meta: { country: 'us' } },
+    ],
+    score: () => 1,
+  };
+  const geoMap = { p1: { country: 'US', region: 'California', city: 'Los Angeles', timezone: 'America/Los_Angeles', ip: '1.1.1.1' }, p2: { country: 'US', region: 'California', city: 'Oakland', timezone: 'America/Los_Angeles', ip: '2.2.2.2' } };
+  const exitGeo = { geoFor: async px => geoMap[px.key] || null };
+  const picked = await pm.selectMatchingProxy({ pool, exitGeo, account: sf, forceLive: true });
+  assert.equal(picked.proxy.key, 'p2');
+  assert.equal(picked.geo.city, 'Oakland');
+  assert.equal(await pm.selectMatchingProxy({ pool, exitGeo, account: sf, forceLive: true, excludeKeys: ['p2'] }), null);
+});
+
+test('execute._resolveGpmProxy auto-pins a matching proxy and replaces a mismatching pin', async () => {
+  const { ExecuteEngine } = require('../src/engines/execute');
+  const { YelpAdapter } = require('../src/adapters/yelp');
+  const dir = tmpDir('gpm-proxymatch');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertAccount({ email: 'sf@example.com', pass: 'p', state: 'valid', city: 'San Francisco', metro: 'San Francisco', tz: 'America/Los_Angeles' });
+    const cfg = loadConfig({ dataDir: dir });
+    const proxies = [
+      { key: 'p-la', host: 'h', port: 1, meta: { country: 'us' } },
+      { key: 'p-oak', host: 'h', port: 2, meta: { country: 'us' } },
+    ];
+    const pool = {
+      alive: () => proxies, all: () => proxies,
+      byId: id => proxies.find(p => p.key === id) || null,
+      healthFor: () => ({ alive: true, dead: false, until: 0 }),
+      score: () => 1,
+    };
+    const geos = {
+      'p-la': { country: 'US', region: 'California', city: 'Los Angeles', timezone: 'America/Los_Angeles', ip: '1.1.1.1' },
+      'p-oak': { country: 'US', region: 'California', city: 'Oakland', timezone: 'America/Los_Angeles', ip: '2.2.2.2' },
+    };
+    const adapter = Object.create(YelpAdapter.prototype);
+    adapter.cfg = cfg;
+    const engine = new ExecuteEngine({ cfg, bridge, adapter, proxies: pool, forensics: null, offline: false, log: { info() {}, warn() {}, error() {}, debug() {} } });
+    engine.exitGeo = { geoFor: async px => geos[px.key] || null };
+    const acc = bridge.getAccount('sf@example.com');
+    const p1 = await engine._resolveGpmProxy(acc);
+    assert.equal(p1.key, 'p-oak');
+    assert.equal(bridge.getAccount('sf@example.com').sticky_proxy_id, 'p-oak');
+    assert.equal(bridge.getAccount('sf@example.com').last_ip, '2.2.2.2');
+    // Wrong pinned proxy gets replaced by the matching one.
+    bridge.upsertAccount({ email: 'sf2@example.com', pass: 'p', state: 'valid', city: 'San Francisco', metro: 'San Francisco', tz: 'America/Los_Angeles', stickyProxyId: 'p-la' });
+    const acc2 = bridge.getAccount('sf2@example.com');
+    const p2 = await engine._resolveGpmProxy(acc2);
+    assert.equal(p2.key, 'p-oak');
+    assert.equal(bridge.getAccount('sf2@example.com').sticky_proxy_id, 'p-oak');
+    // No matching exit -> PROXY_GEO_MISMATCH (blocked, never uses a wrong proxy).
+    const onlyLa = { ...pool, alive: () => [proxies[0]], all: () => [proxies[0]], byId: id => (id === 'p-la' ? proxies[0] : null) };
+    bridge.upsertAccount({ email: 'sf3@example.com', pass: 'p', state: 'valid', city: 'San Francisco', metro: 'San Francisco', tz: 'America/Los_Angeles', stickyProxyId: 'p-la' });
+    engine.proxies = onlyLa;
+    await assert.rejects(engine._resolveGpmProxy(bridge.getAccount('sf3@example.com')), e => e.code === CODES.PROXY_GEO_MISMATCH);
+  } finally { bridge.close(); }
+});
+
 test('openProfileForPosting: no session source reports exact message and never opens a browser', async () => {
   const dir = tmpDir('gpm-nosession');
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});

@@ -59,12 +59,10 @@ function parseIdentityCsv(text) {
   return { rows, errors };
 }
 
-// Least-used healthy exit in the account's state. Never guesses geo: an exit
-// without a state token is skipped, not assigned by timezone.
-function pickLeastUsedProxy(ctx, city) {
-  const metro = findMetro(city);
-  const state = stateName(metro && metro.state);
-  if (!state) return null;
+// Least-used healthy exit whose exit geo matches the account city/metro.
+// Static state/city tokens are preferred (fast, offline, test-friendly); a
+// country-only pool (GeoNode) is verified live through each exit up to 12 tries.
+async function pickLeastUsedProxy(ctx, city, tz = null) {
   const file = ctx.cfg.proxiesFile;
   if (!file || !fs.existsSync(file)) return null;
   const pool = ProxyPool.fromFile(file);
@@ -73,18 +71,63 @@ function pickLeastUsedProxy(ctx, city) {
     const id = String(a.sticky_proxy_id);
     usage.set(id, (usage.get(id) || 0) + 1);
   }
-  const wanted = String(state).toLowerCase().replace(/_/g, ' ');
-  const candidates = pool.alive().filter(px => {
-    const geo = parseProxyGeo(px);
-    return !!(geo && geo.state === wanted);
+  const account = { city, metro: city, tz: tz || null };
+  const { matchStatic, selectMatchingProxy } = require('../net/proxyMatch');
+  const alive = pool.alive ? pool.alive() : pool.all();
+  const staticMatches = alive.filter(px => {
+    const m = matchStatic(px, account);
+    return m.known && m.ok;
   });
-  if (!candidates.length) return null;
-  candidates.sort((a, b) => (
+  const rank = list => list.sort((a, b) => (
     (usage.get(a.key) || 0) - (usage.get(b.key) || 0)
     || pool.score(b) - pool.score(a)
     || String(a.key).localeCompare(String(b.key))
   ));
-  return candidates[0];
+  if (staticMatches.length) return rank(staticMatches)[0];
+  let exitGeo = null;
+  try {
+    const { createExitGeo } = require('../net/exitGeo');
+    exitGeo = createExitGeo({ cfg: ctx.cfg, log: ctx.log, offline: false });
+  } catch (e) { exitGeo = null; }
+  if (!exitGeo) return null;
+  try {
+    const picked = await selectMatchingProxy({
+      pool, exitGeo, account, forceLive: true, maxProbe: 12, usageOf: id => usage.get(id) || 0,
+    });
+    return picked ? picked.proxy : null;
+  } finally {
+    try { exitGeo.close(); } catch (e) { /* ignore */ }
+  }
+}
+
+// Live verification of a pool proxy against a city/metro/tz. Static metadata
+// that is present is authoritative (and rejects mismatches without network);
+// country-only rows are checked through the exit itself.
+async function verifyPinProxy(ctx, px, city, tz) {
+  const { matchStatic, proxyMatchesAccountLive } = require('../net/proxyMatch');
+  const account = { city, metro: city, tz: tz || null };
+  const st = matchStatic(px, account);
+  if (st.known) return st;
+  let exitGeo = null;
+  try {
+    const { createExitGeo } = require('../net/exitGeo');
+    exitGeo = createExitGeo({ cfg: ctx.cfg, log: ctx.log, offline: false });
+  } catch (e) { return { ok: false, reason: 'exit_geo_unavailable' }; }
+  try {
+    return await proxyMatchesAccountLive(px, account, { exitGeo });
+  } finally {
+    try { exitGeo.close(); } catch (e) { /* ignore */ }
+  }
+}
+
+function poolProxyByKey(ctx, key) {
+  try {
+    const file = ctx.cfg.proxiesFile;
+    if (!file || !fs.existsSync(file)) return null;
+    const pool = ProxyPool.fromFile(file);
+    const all = pool.all ? pool.all() : [];
+    return all.find(px => String(px.key) === String(key) || `${px.host}:${px.port}` === String(key)) || null;
+  } catch (e) { return null; }
 }
 
 // Resolve --proxy through the pool so a bare host:port on a shared gateway is
@@ -117,7 +160,7 @@ function resolvePinProxy(ctx, value, city) {
   return { key: candidates[0].key, session: candidates[0].u || null, resolved: true };
 }
 
-function syncAccountGeo(ctx, row, isNew = false) {
+async function syncAccountGeo(ctx, row, isNew = false) {
   const email = String(row.email);
   const account = ctx.bridge.getAccount(email) || {};
   const hadPin = !!(account.metro || account.sticky_proxy_id);
@@ -129,11 +172,24 @@ function syncAccountGeo(ctx, row, isNew = false) {
   let proxySession = null;
   let autoPinned = false;
   if (!proxy && ctx.args.flags.autoPin && !hadPin) {
-    const px = pickLeastUsedProxy(ctx, p.city);
+    const px = await pickLeastUsedProxy(ctx, p.city, p.tz);
     if (px) {
       proxy = px.key;
       proxySession = px.u || null;
       autoPinned = true;
+    }
+  } else if (proxy) {
+    try {
+      const resolved = resolvePinProxy(ctx, proxy, p.city);
+      proxy = resolved.key;
+      proxySession = resolved.session || null;
+    } catch (e) {
+      return { error: 'proxy_geo_mismatch', hadPin };
+    }
+    const px = poolProxyByKey(ctx, proxy);
+    if (px) {
+      const chk = await verifyPinProxy(ctx, px, p.city, p.tz);
+      if (!chk.ok) return { error: `proxy_geo_mismatch:${chk.reason || ''}`, hadPin };
     }
   }
   const numOr = v => (v === undefined || v === null || v === '' ? undefined : Number(v));
@@ -159,7 +215,7 @@ function syncAccountGeo(ctx, row, isNew = false) {
   return { synced: true, hadPin, autoPinned };
 }
 
-function cmdIdentity(ctx) {
+async function cmdIdentity(ctx) {
   const f = ctx.args.flags;
   const action = f.action || 'summary';
 
@@ -204,6 +260,13 @@ function cmdIdentity(ctx) {
     if (f.proxy) {
       const cur = ctx.bridge.getAccount(f.email) || {};
       const resolved = resolvePinProxy(ctx, f.proxy, patch.city || f.city);
+      const cityEff = patch.city || cur.city || null;
+      const tzEff = patch.tz || cur.tz || null;
+      const pxObj = poolProxyByKey(ctx, resolved.key);
+      if (pxObj && cityEff) {
+        const chk = await verifyPinProxy(ctx, pxObj, cityEff, tzEff);
+        if (!chk.ok) bad(`proxy ${String(f.proxy).slice(0, 60)} does not match account address/metro ${cityEff}: ${chk.reason || 'mismatch'}`);
+      }
       patch.stickyProxyId = resolved.key;
       if (cur.sticky_proxy_id !== resolved.key || (resolved.session && resolved.session !== cur.proxy_session)) {
         patch.proxySession = resolved.session || null;
@@ -239,28 +302,21 @@ function cmdIdentity(ctx) {
     if (!file) bad('identity --action import requires --email <file.csv>');
     if (!fs.existsSync(file)) bad(`identity file not found: ${file}`);
     const { rows, errors } = parseIdentityCsv(fs.readFileSync(file, 'utf8'));
-    const stats = ctx.bridge._tx(() => {
-      let imported = 0;
-      let synced = 0;
-      let keptPin = 0;
-      let repinned = 0;
-      let autoPinned = 0;
-      for (const r of rows) {
-        // CSV is a geo map, not a password file: create a pass-less account row
-        // when missing, but never reset state/link_attempts/strikes/hidden_rate.
-        const isNew = !ctx.bridge.getAccount(r.email);
-        if (isNew) ctx.bridge.upsertAccount({ email: r.email, state: 'new' });
-        imported++;
-        if (!r.city) continue;
-        const out = syncAccountGeo(ctx, r, isNew);
-        if (out.error) { errors.push(`${r.email}:${out.error}`); continue; }
-        if (out.skipped) { keptPin++; continue; }
-        synced++;
-        if (out.hadPin && f.repin) repinned++;
-        if (out.autoPinned) autoPinned++;
-      }
-      return { imported, synced, keptPin, repinned, autoPinned };
-    });
+    const stats = { imported: 0, synced: 0, keptPin: 0, repinned: 0, autoPinned: 0 };
+    for (const r of rows) {
+      // CSV is a geo map, not a password file: create a pass-less account row
+      // when missing, but never reset state/link_attempts/strikes/hidden_rate.
+      const isNew = !ctx.bridge.getAccount(r.email);
+      if (isNew) ctx.bridge.upsertAccount({ email: r.email, state: 'new' });
+      stats.imported++;
+      if (!r.city) continue;
+      const out = await syncAccountGeo(ctx, r, isNew);
+      if (out.error) { errors.push(`${r.email}:${out.error}`); continue; }
+      if (out.skipped) { stats.keptPin++; continue; }
+      stats.synced++;
+      if (out.hadPin && f.repin) stats.repinned++;
+      if (out.autoPinned) stats.autoPinned++;
+    }
     return ok(
       { ...stats, errors: errors.length },
       { ...stats, errors: errors.slice(0, 10) },

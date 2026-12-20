@@ -138,6 +138,80 @@ class ExecuteEngine {
     return px;
   }
 
+  // GPMLogin posting proxy selection: the exit MUST match the account address
+  // metro (same metro/state/timezone). A pinned proxy that no longer verifies
+  // is replaced by a matching proxy from the pool (least-used first) and the
+  // account is re-pinned to it. Throws PROXY_GEO_MISMATCH when none matches.
+  async _resolveGpmProxy(acc) {
+    const { selectMatchingProxy, proxyMatchesAccountLive } = require('../net/proxyMatch');
+    const pool = this.proxies;
+    if (!pool) throw new AppError(CODES.PROXY_EXHAUSTED, 'proxy pool is empty');
+    let usage = null;
+    const usageOf = (id) => {
+      if (!usage) {
+        usage = new Map();
+        try {
+          for (const r of this.bridge.db.prepare(
+            "SELECT sticky_proxy_id id, COUNT(*) n FROM accounts WHERE sticky_proxy_id IS NOT NULL AND sticky_proxy_id != '' GROUP BY sticky_proxy_id",
+          ).all()) usage.set(String(r.id), Number(r.n || 0));
+        } catch (e) { usage = new Map(); }
+      }
+      return usage.get(String(id)) || 0;
+    };
+    let pinned = null;
+    if (acc.sticky_proxy_id) {
+      try { pinned = typeof pool.byId === 'function' ? pool.byId(acc.sticky_proxy_id) : null; } catch (e) { pinned = null; }
+      if (!pinned) this.log.warn('gpm_pinned_proxy_missing', { email: acc.email, proxyId: acc.sticky_proxy_id });
+    }
+    if (pinned) {
+      let healthy = true;
+      try {
+        if (typeof pool.healthFor === 'function') {
+          const h = pool.healthFor(pinned);
+          healthy = !(h && (h.missing || h.dead));
+        }
+      } catch (e) { healthy = true; }
+      if (healthy) {
+        const chk = /** @type {any} */ (await proxyMatchesAccountLive(pinned, acc, { exitGeo: this.exitGeo }));
+        if (chk && chk.ok) {
+          const ip = chk.geo && chk.geo.ip ? String(chk.geo.ip) : '';
+          if (ip && ip !== acc.last_ip) {
+            try { this.bridge.upsertAccount({ email: acc.email, lastIp: ip }); } catch (e) { /* best effort */ }
+            acc.last_ip = ip;
+          }
+          this.log.info('gpm_proxy_matched', {
+            email: acc.email, source: chk.source || 'pinned', proxy: String(pinned.key || '').slice(0, 40),
+            region: (chk.geo && chk.geo.region) || null, city: (chk.geo && chk.geo.city) || null,
+          });
+          return pinned;
+        }
+        this.log.warn('gpm_pinned_proxy_mismatch', { email: acc.email, reason: (chk && chk.reason) || 'mismatch' });
+      }
+    }
+    const picked = /** @type {any} */ (await selectMatchingProxy({
+      pool, exitGeo: this.exitGeo, account: acc,
+      excludeKeys: pinned ? [pinned.key] : [], forceLive: true, maxProbe: 16, usageOf,
+    }));
+    if (!picked) {
+      throw new AppError(CODES.PROXY_GEO_MISMATCH, `no proxy in pool matches account address/metro (${acc.city})`, {
+        hint: 'Add a proxy whose exit geo matches the account city/metro (pin with identity --action pin --force-geo if needed).',
+      });
+    }
+    const px = picked.proxy;
+    const ip = picked.geo && picked.geo.ip ? String(picked.geo.ip) : (acc.last_ip || null);
+    this.bridge.upsertAccount({ email: acc.email, stickyProxyId: px.key, proxySession: px.u || null, lastIp: ip });
+    acc.sticky_proxy_id = px.key;
+    acc.proxy_session = px.u || null;
+    if (ip) acc.last_ip = ip;
+    this.log.info('gpm_proxy_auto_pinned', {
+      email: acc.email, accountCity: acc.city, metro: acc.metro || null,
+      proxy: String(px.key || '').slice(0, 40), source: picked.source,
+      region: (picked.geo && picked.geo.region) || null, city: (picked.geo && picked.geo.city) || null,
+      tz: (picked.geo && picked.geo.timezone) || null,
+    });
+    return px;
+  }
+
   _linkRetryDelay() {
     const base = Math.max(5000, Number(this.cfg.recon.linkRotateMs) || 30000);
     const spread = Math.min(30000, Math.floor(base * 0.2));
@@ -274,7 +348,7 @@ class ExecuteEngine {
         hint: 'Geo-jumping is a hard signal. Re-pin the account deliberately, never let it drift.',
       });
     }
-    if (!acc.city || !acc.tz || !acc.sticky_proxy_id) {
+    if (!acc.city || !acc.tz || (!acc.sticky_proxy_id && !this._useGpm())) {
       throw new AppError(CODES.ACCOUNT_GEO_UNPINNED, `account ${acc.email} is missing city/tz/sticky_proxy_id`, {
         hint: 'Run: node agent/bin/cli.js identity --action pin --email <e> --city "<city>" --proxy <host:port>',
       });
@@ -1380,7 +1454,9 @@ class ExecuteEngine {
       if (!textCheck.ok) throw new AppError(CODES.NO_TEXT, textCheck.reason);
 
       const acc = this._loadAccount(item);
-      const proxy = this._proxyFor(acc);
+      let proxy;
+      if (this._useGpm()) proxy = await this._resolveGpmProxy(acc);
+      else proxy = this._proxyFor(acc);
       profileDir = this._useGpm() ? null : this._profileDir(acc);
       const target = this.bridge.getTarget(alias);
       if (!target || !target.biz) {
@@ -1641,6 +1717,12 @@ class ExecuteEngine {
         const waitMs = info.code === CODES.GPM_TZ_MISMATCH ? 30 * 60 * 1000 : 2 * 60 * 1000;
         try { this.bridge.retry(item.id, { code: info.code, message: info.message, nextRunAt: now() + waitMs }); } catch (x) { /* raced */ }
         this.log.warn('gpm_infra_failed', { id: item.id, account: item.account, code: info.code, err: truncate(info.message, 160) });
+        return { id: item.id, state: 'PENDING', code: info.code, message: info.message, retryAfterMs: waitMs, ms: now() - t0, mutated };
+      }
+      if (info.code === CODES.PROXY_GEO_MISMATCH && this._useGpm()) {
+        const waitMs = 15 * 60 * 1000;
+        try { this.bridge.retry(item.id, { code: info.code, message: info.message, nextRunAt: now() + waitMs }); } catch (x) { /* raced */ }
+        this.log.warn('gpm_proxy_unmatched', { id: item.id, account: item.account, err: truncate(info.message, 160) });
         return { id: item.id, state: 'PENDING', code: info.code, message: info.message, retryAfterMs: waitMs, ms: now() - t0, mutated };
       }
       if (info.code === CODES.LINK_ROTATE_RETRY) {
