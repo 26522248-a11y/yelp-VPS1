@@ -15,7 +15,7 @@ const { now, sha1 } = require('../core/util');
 const GEO_TTL_MS = 6 * 3600e3;
 const ERROR_TTL_MS = 10 * 60e3;
 const GEO_HOST = 'ipinfo.io';
-const GEO_PATH = '/json?fields=ip,region,city,country,timezone';
+const GEO_PATH = '/json?fields=ip,region,city,loc,country,timezone';
 
 function normState(s) {
   return String(s || '').trim().toLowerCase().replace(/_/g, ' ');
@@ -91,12 +91,19 @@ function createExitGeo(opts = {}) {
     try {
       const j = await lookup(px);
       if (j && (j.country || j.region || j.timezone)) {
+        let lat = null;
+        let lon = null;
+        if (typeof j.loc === 'string' && j.loc.includes(',')) {
+          const [la, lo] = j.loc.split(',').map(Number);
+          if (Number.isFinite(la) && Number.isFinite(lo)) { lat = la; lon = lo; }
+        }
         geo = {
           country: j.country || null,
           region: j.region || null,
           timezone: j.timezone || null,
           city: j.city || null,
           ip: j.ip || null,
+          lat, lon,
         };
       }
     } catch (e) {

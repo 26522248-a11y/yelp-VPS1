@@ -247,6 +247,10 @@ test('proxyMatch: static/live metro+state+timezone rules and least-used selectio
   assert.equal(pm.matchGeo({ country: 'US', region: 'California', city: 'San Diego', timezone: 'America/Los_Angeles' }, sf).ok, false);
   assert.equal(pm.matchGeo({ country: 'US', region: 'Texas', city: 'Austin', timezone: 'America/Chicago' }, sf).ok, false);
   assert.equal(pm.matchGeo({ country: 'US', region: 'California', city: 'San Francisco', timezone: 'America/Chicago' }, sf).ok, false);
+  // Metro area radius: suburb IPs near the metro centre count; other metros in the same state do not.
+  assert.equal(pm.matchGeo({ country: 'US', region: 'California', city: 'San Leandro', timezone: 'America/Los_Angeles', lat: 37.7249, lon: -122.1561 }, sf).ok, true);
+  assert.equal(pm.matchGeo({ country: 'US', region: 'California', city: 'Oakland', timezone: 'America/Los_Angeles' }, sf).ok, true);
+  assert.equal(pm.matchGeo({ country: 'US', region: 'California', city: 'Fresno', timezone: 'America/Los_Angeles', lat: 36.7378, lon: -119.7871 }, sf).ok, false);
   // selection probes live when metadata is country-only
   const pool = {
     alive: () => [

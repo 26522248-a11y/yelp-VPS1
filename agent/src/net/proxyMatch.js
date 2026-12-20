@@ -7,8 +7,14 @@
 // via exitGeo.geoFor(proxy), which now also returns the city.
 
 const { parseProxyGeo } = require('../state/proxies');
-const { findMetro, stateOfCity, stateAbbr, placeKey } = require('../core/geo');
+const { findMetro, stateOfCity, stateAbbr, placeKey, haversineKm } = require('../core/geo');
 const { sameArea } = require('../core/policy');
+
+// Metro area radius (km) around the account metro centre. Geo-IP city names
+// are often suburbs (San Leandro / El Sobrante for San Francisco); those still
+// belong to the same metro area. 80 km rejects other metros in the same state
+// (Los Angeles is ~560 km from San Francisco).
+const METRO_RADIUS_KM = 80;
 
 function normCountry(v) {
   const c = String(v || '').trim().toLowerCase();
@@ -60,8 +66,17 @@ function matchGeo(geo, account) {
   }
   const gCity = geo.city ? String(geo.city).trim() : '';
   let cityMatch = false;
+  let distanceKm = null;
   if (gCity) {
     cityMatch = citiesMatch(city, gCity);
+    if (!cityMatch && geo.lat != null && geo.lon != null) {
+      const center = findMetro(city);
+      if (center) {
+        const d = haversineKm({ lat: center.lat, lon: center.lon }, { lat: Number(geo.lat), lon: Number(geo.lon) });
+        if (Number.isFinite(d)) distanceKm = Math.round(d);
+        if (Number.isFinite(d) && d <= METRO_RADIUS_KM) cityMatch = true;
+      }
+    }
     if (!cityMatch) return { ok: false, reason: `proxy_city_${gCity}_not_${city}` };
   }
   const accTz = String((account && account.tz) || '');
@@ -73,6 +88,7 @@ function matchGeo(geo, account) {
   if (!cityMatch && !gTz) return { ok: false, reason: 'proxy_city_unknown' };
   return {
     ok: true, country: country || 'us', state: pState, city: gCity || null, timezone: gTz || null,
+    distanceKm,
     warnings: cityMatch ? [] : ['proxy_city_missing'],
   };
 }
@@ -164,4 +180,4 @@ async function selectMatchingProxy({ pool, exitGeo = null, account, excludeKeys 
   return null;
 }
 
-module.exports = { matchGeo, matchStatic, proxyMatchesAccountLive, selectMatchingProxy, accountCityOf, normCountry, normStateOf, citySlug, citiesMatch };
+module.exports = { METRO_RADIUS_KM, matchGeo, matchStatic, proxyMatchesAccountLive, selectMatchingProxy, accountCityOf, normCountry, normStateOf, citySlug, citiesMatch };

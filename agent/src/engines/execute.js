@@ -138,10 +138,103 @@ class ExecuteEngine {
     return px;
   }
 
-  // Provider auto-fetch: when the pool has no matching exit, ask the SocksNode
-  // API (key in env / agent/data/socksnode.json) for a sticky proxy targeted to
-  // the account's state + city, append it to the pool file and verify it.
+  // Append one provider credential to the pool file, reload the pool in memory
+  // and return the parsed proxy entry. Never logs credentials.
+  async _reloadPoolWithProviderItem(item) {
+    const proxiesApi = require('../state/proxiesApi');
+    const { ProxyPool, parseProxies } = require('../state/proxies');
+    const appended = proxiesApi.appendProxies(this.cfg.proxiesFile, [item]);
+    const fresh = ProxyPool.fromFile(this.cfg.proxiesFile);
+    if (this.proxies && typeof this.proxies === 'object') {
+      this.proxies.items = fresh.items;
+      if (fresh.file) this.proxies.file = fresh.file;
+      this.proxies.health = { ...(this.proxies.health || {}), ...(fresh.health || {}) };
+    }
+    const parsed = parseProxies(proxiesApi.lineOf(item))[0];
+    if (!parsed) return { px: null, added: appended.added };
+    const px = ((this.proxies && this.proxies.items) || []).find(p => p.key === parsed.key) || parsed;
+    return { px, added: appended.added };
+  }
+
+  // Priority provider: GeoNode (credentials in agent/data/geonode.json). New
+  // sessions only rotate the -session-<hex> token (no API call needed); each
+  // candidate is verified live through the exit (ipinfo city/region/tz) and
+  // only a metro-matching session is appended to the pool and pinned. Random
+  // GeoNode US exits that do not match the account metro are discarded.
+  async _fetchMatchingGeoNodeProxy(acc) {
+    const fs = require('fs');
+    const path = require('path');
+    const crypto = require('crypto');
+    const file = this.cfg && this.cfg.proxiesFile;
+    if (!file) return null;
+    let g = null;
+    try {
+      const dataDir = this.cfg.dataDir && path.isAbsolute(this.cfg.dataDir)
+        ? this.cfg.dataDir
+        : path.resolve(__dirname, '..', '..', '..', this.cfg.dataDir || 'agent/data');
+      g = JSON.parse(fs.readFileSync(path.join(dataDir, 'geonode.json'), 'utf8'));
+    } catch (e) { g = null; }
+    if (!g || !g.username || !g.password) return null;
+    const { matchGeo } = require('../net/proxyMatch');
+    const { keyOf } = require('../state/proxies');
+    const tries = Math.max(1, Math.min(30, Number((this.cfg.posting && this.cfg.posting.geoNodeFetchTries) || 12)));
+    const geo = this.exitGeo || createExitGeo({ cfg: this.cfg, log: this.log, offline: false });
+    // GeoNode gateway accepts geo-target tokens in the username
+    // (verified live: "-country-us-state-california-city-sanfrancisco-session-...").
+    const acctMetro = findMetro(acc.metro || acc.city || '');
+    const cityName = acctMetro ? acctMetro.city : String(acc.city || '').split(',')[0].trim();
+    const stateCode = acctMetro ? acctMetro.state : stateOfCity(acc.city);
+    const stateFull = stateCode ? (stateName(stateCode) || stateCode) : '';
+    const citySlug = String(cityName || '').toLowerCase().replace(/[\s_-]+/g, '');
+    const stateSlug = String(stateFull || '').toLowerCase().replace(/[\s_-]+/g, '');
+    const targetTokens = stateSlug && citySlug ? `-state-${stateSlug}-city-${citySlug}` : '';
+    const host = 'us.proxy.geonode.io';
+    const port = 10000;
+    const mk = () => {
+      const rnd = crypto.randomBytes(4).toString('hex');
+      const u = `${g.username}-country-us${targetTokens}-session-${rnd}-lifetime-30`;
+      const px = { host, port, kind: 'http', u, p: g.password };
+      px.key = keyOf(px);
+      return px;
+    };
+    let attempts = 0;
+    let lastReason = null;
+    for (let batch = 0; batch < tries && attempts < tries; batch += 4) {
+      const slot = Math.min(4, tries - attempts);
+      const cands = [];
+      for (let i = 0; i < slot; i++) cands.push(mk());
+      attempts += cands.length;
+      const results = await Promise.all(cands.map(async px => {
+        let geoObj = null;
+        try { geoObj = await geo.geoFor(px); } catch (e) { geoObj = null; }
+        return { px, geoObj };
+      }));
+      for (const { px, geoObj } of results) {
+        if (!geoObj) { lastReason = 'geo_lookup_failed'; continue; }
+        const m = matchGeo(geoObj, acc);
+        if (!m.ok) { lastReason = m.reason || 'mismatch'; continue; }
+        const { px: saved, added } = await this._reloadPoolWithProviderItem({
+          host: px.host, port: px.port, username: px.u, password: px.p, protocol: 'http',
+        });
+        if (!saved) continue;
+        this.log.info('gpm_proxy_geonode_fetched', {
+          email: acc.email, accountCity: acc.city, attempts, added,
+          proxy: `${saved.host}:${saved.port}`,
+          region: geoObj.region || null, city: geoObj.city || null, tz: geoObj.timezone || null,
+        });
+        return { proxy: saved, geo: geoObj, source: 'geonode:live' };
+      }
+    }
+    this.log.warn('gpm_proxy_geonode_no_match', { email: acc.email, accountCity: acc.city, attempts, lastReason });
+    return null;
+  }
+
+  // Provider auto-fetch when the pool has no matching exit: GeoNode first
+  // (rotate session token, live-verify metro), then SocksNode API (key in env /
+  // agent/data/socksnode.json) with targeted state+city sticky proxy.
   async _fetchMatchingProxyFromApi(acc) {
+    const geoPick = await this._fetchMatchingGeoNodeProxy(acc);
+    if (geoPick) return geoPick;
     const proxiesApi = require('../state/proxiesApi');
     const key = proxiesApi.readKey(this.cfg);
     const file = this.cfg && this.cfg.proxiesFile;
@@ -170,18 +263,9 @@ class ExecuteEngine {
       this.log.warn('gpm_proxy_autofetch_empty', { email: acc.email, city: acc.city, state: stateFull });
       return null;
     }
-    const appended = proxiesApi.appendProxies(file, [item]);
     try {
-      const { ProxyPool, parseProxies } = require('../state/proxies');
-      const fresh = ProxyPool.fromFile(file);
-      if (this.proxies && typeof this.proxies === 'object') {
-        this.proxies.items = fresh.items;
-        if (fresh.file) this.proxies.file = fresh.file;
-        this.proxies.health = { ...(this.proxies.health || {}), ...(fresh.health || {}) };
-      }
-      const parsed = parseProxies(proxiesApi.lineOf(item))[0];
-      if (!parsed) return null;
-      const px = (this.proxies && this.proxies.items || []).find(p => p.key === parsed.key) || parsed;
+      const { px, added } = await this._reloadPoolWithProviderItem(item);
+      if (!px) return null;
       const { matchStatic, proxyMatchesAccountLive } = require('../net/proxyMatch');
       const st = matchStatic(px, acc);
       let geo = st.geo || null;
@@ -197,7 +281,7 @@ class ExecuteEngine {
       }
       this.log.info('gpm_proxy_autofetched', {
         email: acc.email, accountCity: acc.city, state: stateFull,
-        proxy: String(px.key || '').slice(0, 40), added: appended.added, source,
+        proxy: String(px.key || '').slice(0, 40), added, source,
       });
       return { proxy: px, geo, source };
     } catch (e) {
