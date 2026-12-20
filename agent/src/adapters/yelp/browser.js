@@ -836,14 +836,21 @@ const methods = {
   },
 
   async _createInBrowser(ctx, input) {
-    let openBrowser;
-    let setupTab;
-    try {
-      ({ openBrowser, setupTab } = require('../../browser/loginfarm'));
-    } catch (e) {
-      throw new AppError(CODES.CONFIG_ERROR, `browser transport unavailable: ${e.message}`, {
-        hint: 'Chrome + pipeline/lib dependencies are required for actionTransport=browser',
-      });
+    let openBrowser = null;
+    let setupTab = null;
+    const useGpm = !!(this.cfg.posting && this.cfg.posting.driver === 'gpmlogin');
+    if (useGpm) {
+      // GPMLogin owns the browser + fingerprint. Never apply the local-login
+      // fingerprint overrides; only enable the CDP domains for the lane.
+      ({ setupLane: setupTab } = require('../../browser/gpmlogin'));
+    } else {
+      try {
+        ({ openBrowser, setupTab } = require('../../browser/loginfarm'));
+      } catch (e) {
+        throw new AppError(CODES.CONFIG_ERROR, `browser transport unavailable: ${e.message}`, {
+          hint: 'Chrome + pipeline/lib dependencies are required for actionTransport=browser',
+        });
+      }
     }
     const C = this.cfg.chrome || {};
     const cdpConnectMs = Math.max(5000, Number(C.cdpConnectMs || 25000));
@@ -864,6 +871,11 @@ const methods = {
       },
     };
     try {
+      if (owned && useGpm) {
+        throw new AppError(CODES.CONFIG_ERROR, 'GPMLogin driver requires an active profile handle passed by the session opener', {
+          hint: 'Run posting through run/post/batch so the session is seeded into GPMLogin before submit.',
+        });
+      }
       if (owned) await launchStagger({ cfg: this.cfg, log: this.log });
       const opening = owned ? openBrowser({
         proxy: ctx.proxy(),
@@ -884,7 +896,7 @@ const methods = {
         })).catch(() => {});
         throw e;
       }
-      udd = profileDirOfChild(B.chrome);
+      udd = B && B.chrome ? profileDirOfChild(B.chrome) : null;
       if (input.signal) {
         if (input.signal.aborted) {
           aborted = true;

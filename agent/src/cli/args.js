@@ -298,6 +298,11 @@ const COMMANDS = {
     flags: { probe: { type: 'bool' } },
     positional: 0,
   },
+  gpmlogin: {
+    summary: 'GPMLogin driver: status (read-only), probe (connectivity), stop-all (orphans owned by dead PIDs)',
+    flags: { action: { type: 'string', choices: ['status', 'probe', 'stop-all'] } },
+    positional: 0,
+  },
   snapshot: {
     summary: 'print latest drift metadata and a short sanitized outline',
     flags: { lines: { type: 'int', min: 5, max: 200 } },

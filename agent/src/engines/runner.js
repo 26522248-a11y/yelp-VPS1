@@ -35,6 +35,7 @@ class Runner {
     this.signal = opts.signal || null;
     this.lock = null;
     this.engine = null;
+    this.engines = [];
     this.stopping = false;
     this.timedOut = false;
     this.infraStreak = 0;
@@ -90,20 +91,25 @@ class Runner {
     return { adapter, engine };
   }
 
+  _abortEngines() {
+    const list = this.engines && this.engines.length ? this.engines : (this.engine ? [this.engine] : []);
+    for (const e of list) { try { e.abort(); } catch (x) { /* ignore */ } }
+  }
+
   _installSignals() {
     if (this._signalHandler) return;
     this._signalHandler = () => {
       if (this.stopping) return;
       this.stopping = true;
-      this.log.warn('runner_stop_signal', { inflight: !!this.engine });
-      try { if (this.engine) this.engine.abort(); } catch (e) { /* ignore */ }
+      this.log.warn('runner_stop_signal', { inflight: !!(this.engines && this.engines.length) || !!this.engine });
+      this._abortEngines();
     };
     process.once('SIGINT', this._signalHandler);
     process.once('SIGTERM', this._signalHandler);
     // Windows Ctrl+Break arrives as SIGBREAK, not SIGINT.
     try { process.once('SIGBREAK', this._signalHandler); } catch (e) { /* unsupported */ }
     if (this.signal && typeof this.signal.addEventListener === 'function') {
-      this._abortHandler = () => { try { if (this.engine) this.engine.abort(); } catch (e) { /* ignore */ } };
+      this._abortHandler = () => { this._abortEngines(); };
       try { this.signal.addEventListener('abort', this._abortHandler); } catch (e) { /* not an AbortSignal */ }
     }
   }
@@ -174,19 +180,58 @@ class Runner {
       } catch (e) {
         this.log.warn('retention_prune_failed', { error: String(e.message || e).slice(0, 160) });
       }
+      if (!this.offline && this.cfg.posting && this.cfg.posting.driver === 'gpmlogin') {
+        // Stop only profiles this tool left running under a dead owner PID;
+        // manually opened profiles (no ownerPid) and live workers are untouched.
+        try {
+          const gpmlogin = require('../browser/gpmlogin');
+          const cleaned = await gpmlogin.stopOrphans(this.cfg, this.log);
+          if (cleaned.stopped.length) this.log.info('gpm_orphans_cleaned', cleaned);
+        } catch (e) {
+          this.log.warn('gpm_orphans_cleanup_failed', { err: String((e && e.message) || e).slice(0, 160) });
+        }
+        // Light engagement (+1/+3/+5/+7 days) runs before the posting pool with
+        // the same GPMLogin driver; a failure never blocks posting.
+        try {
+          const eng = require('../browser/gpmloginEngagement');
+          const er = await eng.runDueEngagements({
+            cfg: this.cfg, bridge: this.bridge, proxies: this.proxies, exitGeo: null, log: this.log, limit: 1,
+          });
+          if (er && (er.done.length || er.failed.length)) {
+            this.log.info('engagement_tick', { done: er.done.length, failed: er.failed.length, skipped: er.skipped.length });
+          }
+        } catch (e) {
+          this.log.warn('engagement_tick_failed', { err: String((e && e.message) || e).slice(0, 160) });
+        }
+      }
 
-      const { adapter, engine } = this._makeEngine();
-      this.engine = engine;
+      // Worker pool: N engines/browsers in parallel when posting.concurrency > 1
+      // on a real run. Offline/mock runs stay sequential for deterministic tests.
+      const concurrency = this.offline ? 1 : Math.max(1, Math.min(16, Math.floor(Number(this.cfg.posting && this.cfg.posting.concurrency) || 1)));
+      const pool = [];
+      for (let i = 0; i < concurrency; i++) pool.push(this._makeEngine());
+      this.engines = pool.map(x => x.engine);
+      this.engine = this.engines[0] || null;
       let processed = 0;
       let stopped = 'no_work';
-      try {
-        while (processed < limit) {
-          if (this.stopping || (this.signal && this.signal.aborted)) { stopped = 'signal'; break; }
-          if (now() >= endAt) { stopped = 'timeout'; this.timedOut = true; break; }
-          if (this.bridge.isPaused()) { stopped = 'paused'; break; }
-          const item = this.bridge.claim(filter);
-          if (!item) { stopped = 'no_work'; break; }
-          processed++;
+      let infraStop = false;
+      let sawSignal = false;
+      let sawPaused = false;
+      let sawTimeout = false;
+      const nextItem = () => {
+        if (this.stopping || (this.signal && this.signal.aborted)) { sawSignal = true; return null; }
+        if (now() >= endAt) { sawTimeout = true; return null; }
+        if (this.bridge.isPaused()) { sawPaused = true; return null; }
+        if (processed >= limit) return null;
+        const item = this.bridge.claim(filter);
+        if (!item) return null;
+        processed++;
+        return item;
+      };
+      const worker = async (engine) => {
+        while (!infraStop) {
+          const item = nextItem();
+          if (!item) return;
           let res;
           try {
             res = await engine.runJob(item);
@@ -200,18 +245,31 @@ class Runner {
           else if (this._infraFailure(res)) this.infraStreak++;
           else this.infraStreak = 0;
           if (this.infraStreak >= 5) {
+            infraStop = true;
             stopped = 'infra_failures';
             this.log.warn('runner_infra_stop', { streak: this.infraStreak, last: res.code });
-            break;
+            this._abortEngines();
+            return;
           }
           if (gapMs) await sleep(jitter(gapMs, 0.1)).catch(() => {});
         }
-        if (processed >= limit && stopped === 'no_work') stopped = 'budget';
+      };
+      try {
+        await Promise.all(pool.map(x => worker(x.engine)));
       } finally {
+        this.engines = [];
         this.engine = null;
-        try { engine.close(); } catch (e) { /* exitGeo best effort */ }
-        try { adapter.close(); } catch (e) { /* ignore */ }
+        for (const x of pool) {
+          try { x.engine.close(); } catch (e) { /* exitGeo best effort */ }
+          try { x.adapter.close(); } catch (e) { /* ignore */ }
+        }
       }
+      if (infraStop) stopped = 'infra_failures';
+      else if (sawSignal || this.stopping) stopped = 'signal';
+      else if (sawPaused || this.bridge.isPaused()) stopped = 'paused';
+      else if (sawTimeout) { stopped = 'timeout'; this.timedOut = true; }
+      else if (processed >= limit) stopped = 'budget';
+      else stopped = 'no_work';
 
       const ms = now() - startedAt;
       const state = (() => {

@@ -65,6 +65,24 @@ const DEFAULTS = {
     preSubmitMs: 400,
   },
   worker: { recycleAfter: 40 },
+  // Posting flow driver. gpmlogin replaces local Chrome for review posting;
+  // precheck/validate keep their local Chrome path unchanged.
+  posting: {
+    driver: 'gpmlogin',      // gpmlogin | local (local kept only for offline/mock)
+    concurrency: 1,          // worker pool size; config.yaml sets 2 for real runs
+  },
+  gpmlogin: {
+    url: 'http://127.0.0.1:9495/mcp',
+    tokenEnv: 'GPMLOGIN_TOKEN',
+    tokenFile: 'agent/data/gpmlogin.json',
+    mappingFile: 'agent/data/gpmlogin-profiles.json',
+    startTimeoutMs: 30000,
+    stopTimeoutMs: 10000,
+    sessionFailureMessage: 'đăng nhập qua gpm login bằng session không thành công',
+    sheetFallback: 'on-missing', // off | on-missing | always
+    precheckLedgerFallback: true,
+    engagementDays: [1, 3, 5, 7],
+  },
   log: { level: 'info', maxBytes: 5 * 1024 * 1024, keepFiles: 4, maxTotalBytes: 200 * 1024 * 1024, retainDays: 14 },
   snapshot: { maxBytes: 200000, maxNodes: 600, keep: 40 },
   retention: { vacuumDays: 7, chromeCacheHours: 24, chromeProfileHours: 6, snapshotsDays: 7, archiveDoneDays: 30, archiveQuarantineDays: 60, backupKeep: 7 },
@@ -253,6 +271,12 @@ const SCHEMA = {
     dwellMinMs: D.num, dwellMaxMs: D.num, preSubmitMs: D.num, assets: D.bool,
   },
   worker: { recycleAfter: D.num },
+  posting: { driver: D.str, concurrency: D.num },
+  gpmlogin: {
+    url: D.str, tokenEnv: D.str, tokenFile: D.str, mappingFile: D.str,
+    startTimeoutMs: D.num, stopTimeoutMs: D.num, sessionFailureMessage: D.str,
+    sheetFallback: D.str, precheckLedgerFallback: D.bool, engagementDays: D.nums,
+  },
   log: { level: D.str, maxBytes: D.num, keepFiles: D.num, maxTotalBytes: D.num, retainDays: D.num },
   snapshot: { maxBytes: D.num, maxNodes: D.num, keep: D.num },
   retention: {

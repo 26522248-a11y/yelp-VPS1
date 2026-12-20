@@ -41,6 +41,11 @@ function hasCookies(session) {
   return !!(session && Array.isArray(session.cookies) && session.cookies.length);
 }
 
+function gpmloginSessionMessage(cfg) {
+  return (cfg && cfg.gpmlogin && cfg.gpmlogin.sessionFailureMessage)
+    || 'đăng nhập qua gpm login bằng session không thành công';
+}
+
 class ExecuteEngine {
   constructor(opts = {}) {
     this.cfg = opts.cfg;
@@ -1048,7 +1053,69 @@ class ExecuteEngine {
     return now() - at > 24 * 3600e3;
   }
 
+  _useGpm() {
+    if (this.offline) return false;
+    if (!(this.cfg && this.cfg.posting && this.cfg.posting.driver === 'gpmlogin')) return false;
+    // Only the real Yelp adapter uses the GPMLogin driver. Injected test doubles
+    // and the mock adapter keep the original openProfile/login path.
+    try {
+      const { YelpAdapter } = require('../adapters/yelp');
+      return this.adapter instanceof YelpAdapter;
+    } catch (e) { return false; }
+  }
+
+  // GPMLogin path for posting: session-only (DB -> Sheet -> precheck), never a
+  // password login. The profile is opened by GPMLogin and closed via stop_profile.
+  async _openSessionGpm(acc, proxy) {
+    const gpmlogin = require('../browser/gpmlogin');
+    const sessionSeed = require('../browser/sessionSeed');
+    const sheetSync = require('../ops/sheetSync');
+    const gcfg = this.cfg.gpmlogin || {};
+    const allowSheet = (gcfg.sheetFallback || 'on-missing') !== 'off';
+    const sheetReader = allowSheet ? (email) => sheetSync.readAccountCookie({ cfg: this.cfg, email }) : null;
+    const budget = Number(gcfg.startTimeoutMs || 30000) * 3 + 60000;
+    const opening = gpmlogin.openProfileForPosting({
+      cfg: this.cfg, bridge: this.bridge, log: this.log,
+      account: acc, proxy, exitGeo: this.exitGeo, sheetReader,
+    });
+    let opened;
+    try {
+      opened = await withTimeout(opening, budget, CODES.GPM_INFRA);
+    } catch (e) {
+      opening.then(late => { try { if (late && late.browser) hygiene.closeBrowser(late.browser, { log: this.log }); } catch (x) { /* ignore */ } }).catch(() => {});
+      if (e && [CODES.GPM_SESSION_FAILED, CODES.GPM_INFRA, CODES.GPM_TZ_MISMATCH].includes(e.code)) throw e;
+      const info = classifyError(e);
+      throw new AppError(CODES.GPM_INFRA, `GPMLogin open failed: ${truncate(info.message, 160)}`);
+    }
+    const sess = (opened && opened.session) || {};
+    const cookies = Array.isArray(sess.cookies) ? sess.cookies : [];
+    if (!hasCookies({ cookies })) {
+      try { if (opened && opened.browser) await opened.browser.close(); } catch (e) { /* ignore */ }
+      throw new AppError(CODES.GPM_SESSION_FAILED, gpmlogin.conf(this.cfg).sessionFailureMessage, { detail: 'empty_capture' });
+    }
+    const ctx = this._ctxFor({ proxy, acc, cookies, userAgent: sess.ua || sess.user_agent || '' });
+    ctx.ip = sess.ip || '';
+    if (sess.tz) ctx.tz = sess.tz;
+    const dbSession = gpmlogin.storedSession(sess, proxy, acc);
+    const newFp = sessionSeed.cookiesFingerprint(cookies);
+    const oldCookies = acc.session && Array.isArray(acc.session.cookies) ? acc.session.cookies : [];
+    const oldFp = oldCookies.length ? sessionSeed.cookiesFingerprint(oldCookies) : '';
+    const changed = !oldFp || oldFp !== newFp || opened.source !== 'db';
+    if (changed) {
+      this.bridge.upsertAccount({ email: acc.email, session: dbSession, cookieAt: now() });
+      this.log.info('gpm_session_refreshed', { email: acc.email, source: opened.source, cookies: cookies.length });
+    }
+    if (this.proxies && typeof this.proxies.report === 'function') {
+      try { this.proxies.report(proxy, true, '200'); } catch (e) { /* health is best effort */ }
+    }
+    this.log.info('gpm_profile_opened', {
+      email: acc.email, profileId: opened.profileId || null, source: opened.source || null, tz: opened.browserTz || null,
+    });
+    return { ctx, browser: opened.browser, profile: null, homeAddress: null, reused: true, sessionChanged: changed };
+  }
+
   async _openSession(acc, proxy, profileDir) {
+    if (this._useGpm()) return this._openSessionGpm(acc, proxy);
     let opened = null;
     let browser = null;
     const readStats = this._profileStale(acc);
@@ -1216,6 +1283,17 @@ class ExecuteEngine {
     }
   }
 
+  // Light engagement at +1/+3/+5/+7 days after a posted review (GPMLogin only).
+  _scheduleEngagement(item, encid) {
+    if (!this._useGpm() || !encid) return;
+    try {
+      const gpmlogin = require('../browser/gpmlogin');
+      gpmlogin.scheduleEngagement(this.cfg, item.account, encid, now());
+    } catch (e) {
+      this.log.warn('engagement_schedule_failed', { id: item.id, err: truncate(e && e.message, 120) });
+    }
+  }
+
   _scheduleObserver(item, encid) {
     try {
       if (!encid) return;
@@ -1263,6 +1341,7 @@ class ExecuteEngine {
     this.bridge.complete(item.id, result);
     this.bridge.touchAccountAction(item.account);
     if (encid) this._scheduleObserver(item, encid);
+    if (encid) this._scheduleEngagement(item, encid);
     const payload = item.payload || {};
     const target = this.bridge.getTarget(item.target) || {};
     this._pendingReviewEvent = {
@@ -1302,7 +1381,7 @@ class ExecuteEngine {
 
       const acc = this._loadAccount(item);
       const proxy = this._proxyFor(acc);
-      profileDir = this._profileDir(acc);
+      profileDir = this._useGpm() ? null : this._profileDir(acc);
       const target = this.bridge.getTarget(alias);
       if (!target || !target.biz) {
         throw new AppError(CODES.TARGET_NOT_ENRICHED, `target ${alias} is missing biz`, {
@@ -1358,6 +1437,7 @@ class ExecuteEngine {
       ctx = session.ctx;
       browser = session.browser;
       this.active = browser;
+      if (session.sessionChanged) sheetSyncEmail = item.account;
       dims = this._dimensions(acc, target, session, item);
       // Snapshot the profile locally first (DB only, no network); the sheet
       // write is deferred to finally, after this Chrome is closed. Every
@@ -1498,6 +1578,7 @@ class ExecuteEngine {
         this._bumpAccount(item, res.verdict === 'created');
         this.bridge.touchAccountAction(item.account);
         this._scheduleObserver(item, res.encid);
+        this._scheduleEngagement(item, res.encid);
         this._reportProxy(ctx, true, String(res.status));
         reviewEvent = {
           id: item.id,
@@ -1544,6 +1625,23 @@ class ExecuteEngine {
         try { this.bridge.upsertAccount({ email: item.account, state: 'needs_email' }); } catch (x) { /* ignore */ }
         try { this.bridge.dead(item.id, { code: info.code, message: info.message }); } catch (x) { /* ignore */ }
         return { id: item.id, state: 'DEAD', code: info.code, ms: now() - t0, mutated };
+      }
+      // GPMLogin session-only policy: a missing/dead session is reported with the
+      // exact configured message; the item stays PENDING (never password-login).
+      if (info.code === CODES.GPM_SESSION_FAILED) {
+        const msg = String((e && e.message) || gpmloginSessionMessage(this.cfg));
+        const waitMs = 15 * 60 * 1000;
+        try { this.bridge.retry(item.id, { code: info.code, message: msg, nextRunAt: now() + waitMs }); } catch (x) { /* raced */ }
+        this.log.warn('gpm_session_failed', {
+          id: item.id, account: item.account, detail: (e && e.meta && e.meta.detail) || null,
+        });
+        return { id: item.id, state: 'PENDING', code: CODES.GPM_SESSION_FAILED, message: msg, retryAfterMs: waitMs, ms: now() - t0, mutated };
+      }
+      if (info.code === CODES.GPM_INFRA || info.code === CODES.GPM_TZ_MISMATCH) {
+        const waitMs = info.code === CODES.GPM_TZ_MISMATCH ? 30 * 60 * 1000 : 2 * 60 * 1000;
+        try { this.bridge.retry(item.id, { code: info.code, message: info.message, nextRunAt: now() + waitMs }); } catch (x) { /* raced */ }
+        this.log.warn('gpm_infra_failed', { id: item.id, account: item.account, code: info.code, err: truncate(info.message, 160) });
+        return { id: item.id, state: 'PENDING', code: info.code, message: info.message, retryAfterMs: waitMs, ms: now() - t0, mutated };
       }
       if (info.code === CODES.LINK_ROTATE_RETRY) {
         const waitMs = Math.max(5000, Number(e.meta && e.meta.retryAfterMs) || this._linkRetryDelay());

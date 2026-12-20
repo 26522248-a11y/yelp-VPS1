@@ -213,3 +213,13 @@ bucket/link sau observer. Telegram review events (`review_done`/`review_already`
 - Password/cookie dùng `CLIP`; email/tên/địa chỉ/map dùng `WRAP`.
 - Khi cần làm sạch lại dữ liệu Sheet: `profiles --reconcile-sheet --dry-run --json` trước,
   rồi `profiles --reconcile-sheet --json` (DB backup trước nếu có thay đổi lớn).
+
+## GPMLogin posting driver (2026-12-20)
+
+- Posting flow (run/post/batch/daemon) opens the account's GPMLogin profile instead of local Chrome when `posting.driver: gpmlogin`. Precheck/validate keep local Chrome and `browser/loginfarm.js` is unchanged.
+- `browser/gpmlogin.js`: MCP Streamable HTTP client (`127.0.0.1:9495/mcp`, bearer token from `GPMLOGIN_TOKEN` or `agent/data/gpmlogin.json`), private CDP handle (send/sendS/ev/on/close over `websocket_debugging_url`), `setupLane` with no fingerprint overrides (GPMLogin owns the fingerprint), `checkSessionWithSeed` (inject cookies -> /profile -> /user_details -> capture), `openProfileForPosting` (session-only, no password login).
+- `browser/sessionSeed.js`: DB `accounts.session_json` -> Sheet column I (only when DB lacks a live session) -> `precheck_results.cookie_json`; ms->s expiry conversion; fingerprint compare.
+- `browser/gpmloginProfiles.js`: `agent/data/gpmlogin-profiles.json` mapping email -> profileId/status/ownerPid/last_proxy_hash/engagements; atomic writes; orphan cleanup by dead ownerPid only.
+- `browser/gpmloginEngagement.js`: +1/+3/+5/+7 day light interaction (home + scroll + /profile, no clicks), retried next day once on failure.
+- `runner.js`: worker pool of `posting.concurrency` engines/adapters (offline/mock stays sequential); SQLite claim already blocks two RUNNING items for the same account.
+- Failure codes: `GPM_SESSION_FAILED` (exact message in `gpmlogin.sessionFailureMessage`, item PENDING), `GPM_INFRA` (unreachable/crash/ProxyCheckFailed), `GPM_TZ_MISMATCH`. All keep the item PENDING; no delete_profile call is ever made.

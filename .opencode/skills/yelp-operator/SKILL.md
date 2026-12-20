@@ -730,3 +730,13 @@ daemon có thể đang giữ lock. Đừng hoảng, cũng đừng tự unpause.
 - [ ] Sự cố có hành động, owner và next step.
 - [ ] Báo cáo ngày đã gửi (nếu đến giờ).
 - [ ] Handover 3 dòng: `State / Next / Watch`.
+
+## 16. GPMLogin posting driver (2026-12-20)
+
+- Luong dang review dung GPMLogin thay local Chrome (`posting.driver: gpmlogin`, `posting.concurrency: 2`). Precheck/validate khong doi.
+- Chi dang nhap bang session co san: DB `accounts.session_json` -> Sheet cot I (chi khi DB thieu/het han) -> `precheck_results.cookie_json`. Khong login password. That bai -> item `PENDING`, error_code `GPM_SESSION_FAILED`, message `??ng nh?p qua gpm login b?ng session kh?ng th?nh c?ng`, log `gpm_session_failed`.
+- Mapping: `agent/data/gpmlogin-profiles.json` (gitignored). Profile tao lazy, ten = email, group Default group; khong bao gio goi delete_profile; profile loi 3 lan -> tao profile moi `email-<timestamp>`, giu profile cu.
+- Proxy: dong bo `_proxyFor(acc)` moi lan start, raw_proxy dang colon `host:port:user:pass`. Timezone browser phai khop timezone IP proxy (lech -> update_profile timezone + restart 1 lan).
+- Sau moi job `stop_profile`. Sau khi dang thanh cong co encid -> lich engagement +1/+3/+5/+7 ngay (mo yelp.com, scroll nhe, /profile, khong click/submit).
+- Lenh: `node agent/bin/cli.js gpmlogin --action status|probe|stop-all --json`, `doctor --probe --json` co check gpmlogin.
+- Test: `node --test agent/test/gpmlogin.test.js` (fake MCP, khong goi GPMLogin that).

@@ -2070,6 +2070,28 @@ async function cmdDoctor(ctx) {
     return 'not_configured (GQL fallback)';
   })();
   add('fusion', true, fusion, 'Optional: agent/data/fusion.json {"apiKey":"..."} or YELP_FUSION_API_KEY', false);
+  // GPMLogin driver: never fatal here; --probe performs the live MCP handshake.
+  try {
+    const gpm = require('../browser/gpmlogin');
+    const driver = (ctx.cfg.posting && ctx.cfg.posting.driver) || 'gpmlogin';
+    const tokenPresent = !!gpm.tokenOf(ctx.cfg);
+    if (driver !== 'gpmlogin') {
+      add('gpmlogin', true, `driver=${driver} (not used)`, '', false);
+    } else if (!tokenPresent) {
+      add('gpmlogin', false, 'token not configured', 'Set GPMLOGIN_TOKEN or agent/data/gpmlogin.json {"token":"..."}', false);
+    } else if (ctx.args.flags.probe && !ctx.cfg.offline) {
+      try {
+        const gs = await gpm.status(ctx.cfg, { timeoutMs: 4000 });
+        add('gpmlogin', true, `reachable (${gs.server && gs.server.version || '?'}; ${gs.profilesTotal} profiles; ${gs.mapped} mapped)`, '', false);
+      } catch (e) {
+        add('gpmlogin', false, `unreachable: ${gpm.redact((e && e.message) || e)}`, 'Start GPMLogin and check gpmlogin.url', false);
+      }
+    } else {
+      add('gpmlogin', true, 'token configured (run doctor --probe for live MCP check)', '', false);
+    }
+  } catch (e) {
+    add('gpmlogin', false, String((e && e.message) || e).slice(0, 160), 'Check agent/src/browser/gpmlogin.js', false);
+  }
   // Google Sheet export: non-fatal, but a revoked service-account key must be
   // visible here instead of surfacing as a mysterious 400 during a job.
   try {
@@ -2230,6 +2252,7 @@ const REGISTRY = {
   status: { run: cmdStatus, lock: false, readOnly: true },
   health: { run: cmdHealth, lock: false, readOnly: true },
   inspect: { run: cmdInspect, lock: false, readOnly: true },
+  gpmlogin: { run: cmdGpmlogin, lock: false },
   seed: { run: cmdSeed, lock: false },
   gen: { run: cmdGen, lock: false, readOnly: true },
   identity: { run: cmdIdentity, lock: false },
@@ -2274,9 +2297,35 @@ async function cmdEnrichFast(ctx) {
   return runFastEnrich(ctx, { flags: ctx.args.flags });
 }
 
+async function cmdGpmlogin(ctx) {
+  const f = ctx.args.flags;
+  const action = String(f.action || 'status');
+  const gpm = require('../browser/gpmlogin');
+  if (action === 'stop-all') {
+    const res = await gpm.stopOrphans(ctx.cfg, ctx.log);
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { action, stopped: res.stopped.length, skipped: res.skipped },
+      data: res,
+      next: ['node agent/bin/cli.js gpmlogin --action status --json'],
+    };
+  }
+  const s = await gpm.status(ctx.cfg, { timeoutMs: action === 'probe' ? 8000 : 5000 });
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: {
+      action, reachable: 'yes', server: s.server && s.server.version || null,
+      chromiumTop: s.chromium && s.chromium[0] || null, profiles: s.profilesTotal,
+      mapped: s.mapped, running: s.running, driver: (ctx.cfg.posting && ctx.cfg.posting.driver) || null,
+    },
+    data: s,
+    next: ['node agent/bin/cli.js status --json', 'node agent/bin/cli.js doctor --probe --json'],
+  };
+}
+
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
-  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion, cmdValidate, cmdPrecheck, cmdPipeline, cmdEnrichFast,
+  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion, cmdValidate, cmdPrecheck, cmdPipeline, cmdEnrichFast, cmdGpmlogin,
   cmdIdentity, cmdObserve, cmdProfiles, cmdGen, genContext,
   planAndMaybeGenerate, generateForPairs, firstSix, recentPairTexts,
   selectResourceCode,

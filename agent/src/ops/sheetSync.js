@@ -499,6 +499,40 @@ function cookieStringOf(session) {
     .join('; ');
 }
 
+// Read the session cookie string (column I) for one account from the Sheet.
+// Used only as fallback when the DB has no live session. Never logs the cookie.
+/**
+ * @param {{ cfg?: any, email?: string, fetchImpl?: typeof fetch, tokenProvider?: Function|null }} [opts]
+ */
+async function readAccountCookie({ cfg, email, fetchImpl = fetch, tokenProvider = null } = {}) {
+  const mail = String(email || '').trim().toLowerCase();
+  if (!mail) return null;
+  const conf = loadSheetConfig(cfg);
+  if (!conf.spreadsheetId) throw new Error('sheet spreadsheetId is not configured (agent/data/sheet.json or SPREADSHEET_ID)');
+  let token;
+  if (typeof tokenProvider === 'function') {
+    token = await tokenProvider(conf);
+  } else {
+    if (!conf.credentialsFile || !fs.existsSync(conf.credentialsFile)) {
+      throw new Error(`sheet credentials file not found: ${conf.credentialsFile || '(unset)'}`);
+    }
+    token = await getAccessToken(conf, fetchImpl);
+  }
+  const tab = String(conf.tab || DEFAULT_TAB);
+  const q = `'${tab.replace(/'/g, "''")}'`;
+  const res = await sheetRequest({
+    token, spreadsheetId: conf.spreadsheetId,
+    pathname: `/values/${encodeURIComponent(`${q}!A1:I`)}`, fetchImpl,
+  });
+  const rows = (res && res.values) || [];
+  for (const r of rows) {
+    if (String((r && r[0]) || '').trim().toLowerCase() === mail) {
+      return String((r && r[8]) || '').trim() || null;
+    }
+  }
+  return null;
+}
+
 // Sync the given emails (or every account with a profile) into the sheet.
 // Returns { updated, skipped, appended, addressColumn, missing }.
 /**
@@ -1196,5 +1230,5 @@ module.exports = {
   SCOPE, DEFAULT_TAB, DEFAULT_REVIEW_TAB, REVIEW_HEADERS, ACCOUNT_HEADERS,
   loadSheetConfig, getAccessToken, clearTokenCache, columnLetter, ensureColumns, ensureNamedTab, normalizeTabTitle,
   syncAccounts, syncAccountsBatch, syncReviewRows, reconcileAccountSheet, buildAddress, buildCurrentLocation, buildInferredAddress,
-  normalizeClass, statusForAccount, backfillGeoFromStoredCookies, cookieStringOf, markSheetSynced, makeRetryingFetch,
+  normalizeClass, statusForAccount, backfillGeoFromStoredCookies, cookieStringOf, readAccountCookie, markSheetSynced, makeRetryingFetch,
 };
