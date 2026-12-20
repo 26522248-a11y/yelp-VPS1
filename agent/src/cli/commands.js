@@ -845,7 +845,7 @@ async function cmdProfiles(ctx) {
   const emails = f.email ? [String(f.email)] : null;
   const res = await sheetSync.syncAccounts({
     cfg: ctx.cfg, bridge: ctx.bridge, emails, append: !!f.append,
-    includeAddress: !f.noAddress, log: ctx.log,
+    includeAddress: !f.noAddress, forceAll: !!f.forceAll, log: ctx.log,
   });
   for (const email of res.synced || []) ctx.bridge.kvSet(`sheet:synced:${email}`, String(now()));
   let cleared = 0;
@@ -857,6 +857,9 @@ async function cmdProfiles(ctx) {
     summary: {
       mode: 'sheet',
       updated: res.updated,
+      unchanged: res.unchanged,
+      changedCells: res.changedCells,
+      forceAll: !!res.forceAll,
       skipped: res.skipped,
       appended: res.appended,
       addressColumn: res.addressColumn,

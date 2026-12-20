@@ -256,3 +256,63 @@ test('Used status shows a 5-day countdown and flips to Valid after the window', 
   assert.equal(formatUsedCountdown(90 * 60 * 1000), '1h 30m');
   assert.equal(usedStatusAt(nowMs - 3 * 24 * 3600 * 1000, nowMs), 'Used (còn 2d 0h)');
 });
+
+test('syncAccounts is diff-only by default and forceAll rewrites every cell', async () => {
+  const dir = tmpDir('sheet-diff-only');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.sheet.configFile = path.join(dir, 'sheet.json');
+  fs.writeFileSync(cfg.sheet.configFile, JSON.stringify({
+    spreadsheetId: 'SHEET-DIFF', credentialsFile: '/tmp/not-used.json',
+  }));
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const HEADERS = [
+    'Tài khoản', 'Mật khẩu', 'Tên profile', 'Phân loại', 'Review', 'Ảnh', 'Bạn bè',
+    'Trạng thái', 'Phiên', 'Home address', 'Current location', 'Inferred address', 'Đã review map',
+  ];
+  let sheetRow = ['d@example.com'];
+  const batches = [];
+  const fetchImpl = async (url, opts = {}) => {
+    const u = decodeURIComponent(String(url));
+    const method = String(opts.method || 'GET').toUpperCase();
+    if (u.includes('fields=sheets')) {
+      return { ok: true, json: async () => ({ sheets: [{ properties: { sheetId: 7, title: cfg.sheet.tab, gridProperties: { columnCount: 15, rowCount: 100 } } }] }) };
+    }
+    if (u.includes('values:batchUpdate')) {
+      batches.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({ replies: [{}] }) };
+    }
+    if (method === 'GET' && u.includes('!A1:Z1')) return { ok: true, json: async () => ({ values: [HEADERS] }) };
+    if (method === 'GET') return { ok: true, json: async () => ({ values: [sheetRow] }) };
+    return { ok: true, json: async () => ({}) };
+  };
+  const colIndex = (letters) => letters.split('').reduce((n, ch) => n * 26 + (ch.charCodeAt(0) - 64), 0) - 1;
+  try {
+    bridge.upsertAccount({
+      email: 'd@example.com', pass: 'pw', state: 'valid',
+      profileJson: { name: 'D', reviews: 5, photos: 1, friends: 2, profileUrl: 'https://www.yelp.com/user_details?userid=d' },
+      reviewCount: 7,
+    });
+    bridge.upsertTarget({ alias: 'biz-d', name: 'Cafe D', biz: 'BIZD' });
+    bridge.recordReview({ account: 'd@example.com', target: 'biz-d', verdict: 'created', postedAt: Date.now() + 60000 });
+    const first = await syncAccounts({ cfg, bridge, emails: ['d@example.com'], fetchImpl, tokenProvider: async () => 'tok' });
+    assert.ok(first.changedCells > 0 && batches.length === 1);
+    sheetRow = Array(HEADERS.length).fill('');
+    sheetRow[0] = 'd@example.com';
+    for (const d of batches[0].data) {
+      const m = /![A-Z]+(\d+)$/.exec(d.range);
+      if (m && Number(m[1]) === 2) {
+        const letters = /!([A-Z]+)\d+$/.exec(d.range)[1];
+        sheetRow[colIndex(letters)] = d.values[0][0];
+      }
+    }
+    const second = await syncAccounts({ cfg, bridge, emails: ['d@example.com'], fetchImpl, tokenProvider: async () => 'tok' });
+    assert.equal(batches.length, 1, 'unchanged row causes no batchUpdate');
+    assert.equal(second.updated, 0);
+    assert.equal(second.unchanged, 1);
+    assert.equal(second.changedCells, 0);
+    const forced = await syncAccounts({ cfg, bridge, emails: ['d@example.com'], forceAll: true, fetchImpl, tokenProvider: async () => 'tok' });
+    assert.equal(batches.length, 2, 'forceAll writes even unchanged cells');
+    assert.ok(forced.changedCells > 0);
+    assert.equal(forced.forceAll, true);
+  } finally { bridge.close(); }
+});

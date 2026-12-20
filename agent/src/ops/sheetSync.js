@@ -603,7 +603,7 @@ function accountAppendRow({ email, cols, addrCol, currentCol, inferredCol, v }) 
 /**
  * @param {any} [opts]
  */
-async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyValid = false, includeAddress = true, log = null, fetchImpl = fetch, tokenProvider = null } = {}) {
+async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyValid = false, includeAddress = true, forceAll = false, log = null, fetchImpl = fetch, tokenProvider = null } = {}) {
   const conf = loadSheetConfig(cfg);
   if (!conf.spreadsheetId) throw new Error('sheet spreadsheetId is not configured (agent/data/sheet.json or SPREADSHEET_ID)');
   if (!tokenProvider && (!conf.credentialsFile || !fs.existsSync(conf.credentialsFile))) {
@@ -652,6 +652,12 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
     const email = String((r && r[0]) || '').trim().toLowerCase();
     if (email) rowOf.set(email, i + 2);
   });
+  const sheetRowAt = rowIndex => rows[rowIndex - 2] || [];
+  const sameCell = (a, b) => {
+    const sa = a === null || a === undefined ? '' : String(a);
+    const sb = b === null || b === undefined ? '' : String(b);
+    return sa === sb;
+  };
 
   const wanted = emails && emails.length
     ? [...new Set(emails.map(e => String(e).trim()).filter(Boolean))]
@@ -662,6 +668,7 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
   const missing = [];
   const synced = [];
   let updated = 0;
+  let unchanged = 0;
   let skipped = 0;
 
   for (const email of wanted) {
@@ -684,31 +691,38 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
       continue;
     }
 
-    const put = (col, value) => {
+    const existingRow = sheetRowAt(rowIndex);
+    const put = (colIdx, value) => {
+      if (colIdx < 0) return;
       if (value === '' || value === null || value === undefined) return;
       // A parsed 0 is real data (a brand-new account, or a removed review) and
       // must be written once the profile has been synced at least once. Only an
       // unknown value (null) is skipped. Name/address are always safe.
       if (typeof value === 'number' && !(value > 0) && !acc.profile_synced_at) return;
-      data.push({ range: `${q}!${col}${rowIndex}`, values: [[value]] });
+      // Diff-only by default: leave unchanged cells alone (quota + audit safe).
+      // A full rewrite happens only with an explicit forceAll from the caller.
+      if (!forceAll && sameCell(existingRow[colIdx], value)) return;
+      data.push({ range: `${q}!${letter(colIdx)}${rowIndex}`, values: [[value]] });
     };
     const before = data.length;
-    put(letter(cols.pass), v.pass);
-    put(letter(cols.profile), v.profileUrl);
-    put(letter(cols.klass), v.klass);
-    put(letter(cols.reviews), v.reviews);
-    put(letter(cols.photos), v.photos);
-    put(letter(cols.friends), v.friends);
-    put(letter(cols.status), v.status);
-    put(letter(cols.cookie), v.cookie);
-    put(letter(cols.map), v.map.names);
-    if (addrLetter) put(addrLetter, v.addr);
-    if (currentLetter) put(currentLetter, v.currentLoc);
-    if (inferredLetter) put(inferredLetter, v.inferredAddr);
+    put(cols.pass, v.pass);
+    put(cols.profile, v.profileUrl);
+    put(cols.klass, v.klass);
+    put(cols.reviews, v.reviews);
+    put(cols.photos, v.photos);
+    put(cols.friends, v.friends);
+    put(cols.status, v.status);
+    put(cols.cookie, v.cookie);
+    put(cols.map, v.map.names);
+    put(addrCol, v.addr);
+    put(currentCol, v.currentLoc);
+    put(inferredCol, v.inferredAddr);
     // Only a row that actually produced at least one cell counts as synced.
     if (data.length > before) {
       updated++;
       synced.push(email);
+    } else {
+      unchanged++;
     }
   }
 
@@ -742,8 +756,8 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
   // Mirror the batch path: only mark after every write succeeded, so a failed
   // sync is retried by the next validate/enrich run without opening Chrome.
   if (synced.length) markSheetSynced(bridge, synced, now());
-  if (log) log.info('sheet_sync', { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, at: new Date(now()).toISOString() });
-  return { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, missing, synced };
+  if (log) log.info('sheet_sync', { updated, unchanged, skipped, appended: appendRows.length, forceAll: !!forceAll, changedCells: data.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, at: new Date(now()).toISOString() });
+  return { updated, unchanged, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, missing, synced, changedCells: data.length, forceAll: !!forceAll };
 }
 
 function markSheetSynced(bridge, emails, at = now()) {
@@ -804,7 +818,7 @@ function makeRetryingFetch(fetchImpl, opts = {}) {
 /**
  * @param {any} [opts]
  */
-async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, includeAddress = true, log = null, fetchImpl = fetch, tokenProvider = null, sleepImpl = null, retryDelaysMs = null } = {}) {
+async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, includeAddress = true, forceAll = false, log = null, fetchImpl = fetch, tokenProvider = null, sleepImpl = null, retryDelaysMs = null } = {}) {
   const conf = loadSheetConfig(cfg);
   if (!conf.spreadsheetId) throw new Error('sheet spreadsheetId is not configured (agent/data/sheet.json or SPREADSHEET_ID)');
   if (!tokenProvider && (!conf.credentialsFile || !fs.existsSync(conf.credentialsFile))) {
@@ -856,8 +870,14 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
   const missing = [];
   const synced = [];
   let updated = 0;
+  let unchanged = 0;
   let skipped = 0;
   let requests = 2; // whole-tab read + grid metadata read
+  const sameCell = (a, b) => {
+    const sa = a === null || a === undefined ? '' : String(a);
+    const sb = b === null || b === undefined ? '' : String(b);
+    return sa === sb;
+  };
   for (const hw of headerWrites) {
     data.push({ range: `${q}!${columnLetter(hw.col)}1`, values: [[hw.value]] });
   }
@@ -875,24 +895,27 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
       continue;
     }
     const before = data.length;
-    const put = (col, value) => {
+    const existingRow = bodyRows[rowIndex - 2] || [];
+    const put = (colIdx, value) => {
+      if (colIdx < 0) return;
       if (value === '' || value === null || value === undefined) return;
       if (typeof value === 'number' && !(value > 0) && !acc.profile_synced_at) return;
-      data.push({ range: `${q}!${col}${rowIndex}`, values: [[value]] });
+      if (!forceAll && sameCell(existingRow[colIdx], value)) return;
+      data.push({ range: `${q}!${letter(colIdx)}${rowIndex}`, values: [[value]] });
     };
-    put(letter(cols.pass), v.pass);
-    put(letter(cols.profile), v.profileUrl);
-    put(letter(cols.klass), v.klass);
-    put(letter(cols.reviews), v.reviews);
-    put(letter(cols.photos), v.photos);
-    put(letter(cols.friends), v.friends);
-    put(letter(cols.status), v.status);
-    put(letter(cols.cookie), v.cookie);
-    put(letter(cols.map), v.map.names);
-    if (addrLetter) put(addrLetter, v.addr);
-    if (currentLetter) put(currentLetter, v.currentLoc);
-    if (inferredLetter) put(inferredLetter, v.inferredAddr);
-    if (data.length > before) { updated++; synced.push(email); }
+    put(cols.pass, v.pass);
+    put(cols.profile, v.profileUrl);
+    put(cols.klass, v.klass);
+    put(cols.reviews, v.reviews);
+    put(cols.photos, v.photos);
+    put(cols.friends, v.friends);
+    put(cols.status, v.status);
+    put(cols.cookie, v.cookie);
+    put(cols.map, v.map.names);
+    put(addrCol, v.addr);
+    put(currentCol, v.currentLoc);
+    put(inferredCol, v.inferredAddr);
+    if (data.length > before) { updated++; synced.push(email); } else { unchanged++; }
   }
   if (data.length) {
     requests++;
@@ -917,8 +940,8 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
   // Only mark after every write call succeeded; a failed batch keeps the
   // accounts unmarked so --skip-validated resyncs them next run without Chrome.
   if (synced.length) markSheetSynced(bridge, synced, now());
-  if (log) log.info('sheet_sync_batch', { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, at: new Date(now()).toISOString() });
-  return { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, missing, synced, requests };
+  if (log) log.info('sheet_sync_batch', { updated, unchanged, skipped, appended: appendRows.length, forceAll: !!forceAll, changedCells: data.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, at: new Date(now()).toISOString() });
+  return { updated, unchanged, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, missing, synced, requests, changedCells: data.length, forceAll: !!forceAll };
 }
 
 // Create the review tab on first use. The account tab is operator-owned and

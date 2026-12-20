@@ -116,10 +116,11 @@ const COMMANDS = {
     mutating: true,
   },
   profiles: {
-    summary: 'account profile snapshots; --sync-sheet exports full inventory (pass, cookie, address)',
+    summary: 'account profile snapshots; --sync-sheet syncs inventory diff-only (pass, cookie, address); --force-all rewrites all cells (owner approval only)',
     flags: {
       email: { type: 'string' },
       'sync-sheet': { type: 'bool' },
+      'force-all': { type: 'bool' },
       'clear-session': { type: 'bool' },
       append: { type: 'bool' },
       reveal: { type: 'bool' },
