@@ -785,6 +785,8 @@ daemon có thể đang giữ lock. Đừng hoảng, cũng đừng tự unpause.
 9. Kiểm chứng sau chạy:
    - `node agent/bin/cli.js status --json` + `inspect --id <id> --json`: item `DONE` kèm `encid` (created/already).
    - Sheet tab `Bài đăng` có dòng encid; tab `Tài khoản` cập nhật cột I (cookie) / M (map quán); nếu nghi lệch chạy `profiles --sync-sheet --json` (bắt buộc sync sau batch).
+   - **BẮT BUỘC sau MỖI review (kể cả `already`):** chạy `node agent/bin/cli.js profiles --sync-sheet --json` để đồng bộ trạng thái account trên tab `Tài khoản` thành **Used (đã review)** (cột H, kèm M map quán), rồi kiểm/xác nhận tab `Bài đăng` đã có dòng encid + link (review_sheet_sync tự append/update khi đăng; nếu thiếu chạy lại sync). Thứ tự: sync trạng thái account → sync kết quả bài đăng → báo chủ. Không chờ chủ nhắc.
+   - **Countdown cột H (2026-12-20):** account `Used` hiển thị `Used (còn Xd Yh)` (hoặc `Xh Ym` nếu <1 ngày) tính từ `review_history.posted_at` mới nhất; đủ **5 ngày** thì lần sync kế tiếp tự trả về `Valid`. Đây là logic trong `agent/src/ops/sheetSync.js` (`statusForAccount`/`usedStatusAt`), không phải Apps Script; muốn cập nhật số đếm thì chạy `profiles --sync-sheet --json` (sau mỗi review hoặc khi cần).
    - Observer +1/+3/+7/+30 đã lên lịch (`observe --report --json` / `review_history`); engagement +1/+3/+5/+7 nằm trong `agent/data/gpmlogin-profiles.json`.
    - Báo chủ ngắn: đã đăng xong bao nhiêu/N, verdict, link, lỗi còn lại (nếu có), next.
 10. Thiếu item vì cooldown/cap → hẹn chạy phần còn lại sau cooldown (hoặc để daemon), không seed trùng.

@@ -301,12 +301,35 @@ function normalizeClass(value) {
   return v;
 }
 
-// Account status shown in the sheet: Sai pass / Valid / Used.
-function statusForAccount(acc, map) {
+// Used accounts cool down for 5 days from their latest review, then flip back
+// to Valid. The sheet cell shows the remaining time while the window is open.
+const USED_COOLDOWN_MS = 5 * 24 * 60 * 60 * 1000;
+
+function formatUsedCountdown(ms) {
+  const totalMin = Math.max(0, Math.ceil(Number(ms) / 60000));
+  const d = Math.floor(totalMin / 1440);
+  const h = Math.floor((totalMin % 1440) / 60);
+  const m = totalMin % 60;
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+function usedStatusAt(lastPostedAt, nowMs) {
+  const last = Number(lastPostedAt);
+  if (!Number.isFinite(last) || last <= 0) return 'Used';
+  const remaining = last + USED_COOLDOWN_MS - Number(nowMs);
+  if (remaining <= 0) return 'Valid';
+  return `Used (còn ${formatUsedCountdown(remaining)})`;
+}
+
+// Account status shown in the sheet: Sai pass / Valid / Used (còn Xd Yh).
+function statusForAccount(acc, map, nowMs = Date.now()) {
   const st = String((acc && acc.state) || '').toLowerCase();
   if (/dead|banned|closed|removed|needs_email|invalid/.test(st)) return 'Sai pass';
   const used = !!(map && Number(map.count) > 0);
-  return used ? 'Used' : 'Valid';
+  if (!used) return 'Valid';
+  return usedStatusAt(map.lastPostedAt, nowMs);
 }
 
 // Resolve all semantic column positions from the header so both the legacy
@@ -473,7 +496,7 @@ function classifyAccount(profile) {
 function reviewMapOf(bridge, email) {
   try {
     const rows = bridge.db.prepare(`
-      SELECT rh.target AS target, t.name AS name
+      SELECT rh.target AS target, rh.posted_at AS posted_at, t.name AS name
       FROM review_history rh
       LEFT JOIN targets t ON t.alias = rh.target
       WHERE rh.account = ?
@@ -481,13 +504,16 @@ function reviewMapOf(bridge, email) {
     `).all(String(email));
     const names = [];
     const seen = new Set();
+    let lastPostedAt = 0;
     for (const row of rows) {
       const label = String((row && (row.name || row.target)) || '').trim();
       if (label && !seen.has(label)) { seen.add(label); names.push(label); }
+      const at = Number(row && row.posted_at);
+      if (Number.isFinite(at) && at > lastPostedAt) lastPostedAt = at;
     }
-    return { count: rows.length, names: names.join(', ') };
+    return { count: rows.length, names: names.join(', '), lastPostedAt };
   } catch (e) {
-    return { count: 0, names: '' };
+    return { count: 0, names: '', lastPostedAt: 0 };
   }
 }
 
@@ -535,7 +561,7 @@ async function readAccountCookie({ cfg, email, fetchImpl = fetch, tokenProvider 
 
 // Per-account sheet values shared by syncAccounts and syncAccountsBatch so the
 // two write paths can never drift in class/status/counter/geo semantics.
-function accountSheetValues({ acc, bridge, cols, includeAddress }) {
+function accountSheetValues({ acc, bridge, cols, includeAddress, nowMs = Date.now() }) {
   const profile = acc.profile || null;
   const name = profile && profile.name ? String(profile.name).trim() : '';
   const profileUrl = profile && profile.profileUrl ? String(profile.profileUrl).trim() : '';
@@ -544,7 +570,7 @@ function accountSheetValues({ acc, bridge, cols, includeAddress }) {
   const friends = profile && Number.isFinite(Number(profile.friends)) ? Number(profile.friends) : null;
   const klass = normalizeClass(classifyAccount(profile) || (acc.class ? String(acc.class) : ''));
   const map = reviewMapOf(bridge, acc.email);
-  const status = statusForAccount(acc, map);
+  const status = statusForAccount(acc, map, nowMs);
   const pass = acc.pass ? String(acc.pass) : '';
   const cookie = cookieStringOf(acc.session);
   const addr = includeAddress ? buildAddress(profile, acc) : '';
@@ -1097,6 +1123,7 @@ async function reconcileAccountSheet({ cfg, bridge, enrich = true, dryRun = fals
 
   const legacyRows = [];
   const records = [];
+  const nowMs = now();
   let enrichedGeo = 0;
   for (let i = 0; i < oldRows.length; i++) {
     const r = oldRows[i] || [];
@@ -1147,7 +1174,8 @@ async function reconcileAccountSheet({ cfg, bridge, enrich = true, dryRun = fals
       // "Đã review map" (legacy or current) is evidence the account was used
       // for a review even after legacy "Đã đăng" counts are dropped.
       const used = Number(map.count) > 0 || Number(oldPosted) > 0 || !!String(mapNames).trim() || /đã\s*đánh\s*giá|used/i.test(oldStatus);
-      const status = /dead|banned|closed|removed|needs_email|invalid/.test(st) ? 'Sai pass' : (used ? 'Used' : 'Valid');
+      const usedStatus = Number(map.count) > 0 ? usedStatusAt(map.lastPostedAt, nowMs) : 'Used';
+      const status = /dead|banned|closed|removed|needs_email|invalid/.test(st) ? 'Sai pass' : (used ? usedStatus : 'Valid');
       out = [email, pass, profileUrl || name || oldName, klass, reviews, photos, friends, status, cookie, home, current, inferred, mapNames];
     } else {
       legacyRows.push(email);
@@ -1213,5 +1241,6 @@ module.exports = {
   SCOPE, DEFAULT_TAB, DEFAULT_REVIEW_TAB, REVIEW_HEADERS, ACCOUNT_HEADERS,
   loadSheetConfig, getAccessToken, clearTokenCache, columnLetter, ensureColumns, ensureNamedTab, normalizeTabTitle,
   syncAccounts, syncAccountsBatch, syncReviewRows, reconcileAccountSheet, buildAddress, buildCurrentLocation, buildInferredAddress,
-  normalizeClass, statusForAccount, backfillGeoFromStoredCookies, cookieStringOf, readAccountCookie, markSheetSynced, makeRetryingFetch,
+  normalizeClass, statusForAccount, usedStatusAt, formatUsedCountdown, USED_COOLDOWN_MS,
+  backfillGeoFromStoredCookies, cookieStringOf, readAccountCookie, markSheetSynced, makeRetryingFetch,
 };

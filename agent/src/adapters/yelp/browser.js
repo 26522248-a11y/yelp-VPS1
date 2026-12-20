@@ -144,7 +144,36 @@ const methods = {
       })()`).catch(() => false);
       let bizState;
       if (clicked) {
-        bizState = await this._waitStable(B, lane, { timeoutMs: stepMs, marker: 'h1' });
+        // The search page already has an <h1>, so _waitStable alone returns the
+        // old document before the click navigation commits. Wait for the URL to
+        // reach /biz/ first, then let the real business page settle.
+        const navEnd = now() + Math.min(stepMs, 8000);
+        let lastState = null;
+        let onBiz = false;
+        while (now() < navEnd) {
+          // eslint-disable-next-line no-await-in-loop
+          lastState = await this._pageState(B, lane);
+          if (lastState && lastState.status !== 403 && !lastState.cmsg && /\/biz\//i.test(String(lastState.url || ''))) {
+            onBiz = true;
+            break;
+          }
+          // eslint-disable-next-line no-await-in-loop
+          await sleep(200);
+        }
+        if (onBiz) {
+          const step = {
+            url: lastState.url, title: '', status: 0, readyState: 'navigate', bytes: 0,
+            marker: 'h1', at: now(), via: 'click',
+          };
+          steps.push(step);
+          bizState = await this._waitStable(B, lane, { timeoutMs: stepMs, marker: 'h1' });
+          Object.assign(step, {
+            url: bizState.url || lastState.url, title: bizState.title, status: bizState.status,
+            readyState: bizState.readyState, bytes: bizState.bytes,
+          });
+        } else {
+          bizState = await go(`https://${HOST}/biz/${encodeURIComponent(input.alias)}`, 'h1', searchUrl);
+        }
       } else {
         bizState = await go(`https://${HOST}/biz/${encodeURIComponent(input.alias)}`, 'h1', searchUrl);
       }

@@ -10,7 +10,7 @@ const path = require('path');
 
 const { load: loadConfig } = require('../src/core/config');
 const { Bridge } = require('../src/state/bridge');
-const { syncAccounts } = require('../src/ops/sheetSync');
+const { syncAccounts, statusForAccount, usedStatusAt, formatUsedCountdown, USED_COOLDOWN_MS } = require('../src/ops/sheetSync');
 const { send, reviewDoneText, reviewAlreadyText, reviewNrText, reviewRemovedText, reviewLink } = require('../src/ops/notify');
 const { tmpDir } = require('./helpers');
 
@@ -109,12 +109,12 @@ test('syncAccounts updates J (Đã review map) on an existing row', async () => 
       reviewCount: 7,
     });
     bridge.upsertTarget({ alias: 'biz-j', name: 'Cafe J', biz: 'BIZJ' });
-    bridge.recordReview({ account: 'j@example.com', target: 'biz-j', verdict: 'created', postedAt: 123 });
+    bridge.recordReview({ account: 'j@example.com', target: 'biz-j', verdict: 'created', postedAt: Date.now() });
     await syncAccounts({ cfg, bridge, emails: ['j@example.com'], fetchImpl, tokenProvider: async () => 'tok' });
     const byRange = Object.fromEntries((batch && batch.data || []).map(d => [d.range.split('!')[1], d.values[0][0]]));
     assert.equal(byRange.J2, 'Cafe J', 'J lists mapped business names');
     assert.equal(byRange.I2, undefined, 'legacy Đã đăng count column is no longer written');
-    assert.equal(byRange.H2, 'Used', 'status is Used once a review was created');
+    assert.match(String(byRange.H2), /^Used \(còn 5d 0h\)$/, 'status is Used with a 5-day countdown once a review was created');
   } finally { bridge.close(); }
 });
 
@@ -243,4 +243,16 @@ test('notify send uses payload.text and reviewOnly suppresses infrastructure eve
     if (prevHook === undefined) delete process.env.AGENT_TEST_NOTIFY_HOOK;
     else process.env.AGENT_TEST_NOTIFY_HOOK = prevHook;
   }
+});
+
+test('Used status shows a 5-day countdown and flips to Valid after the window', () => {
+  const nowMs = 1_800_000_000_000;
+  assert.equal(USED_COOLDOWN_MS, 5 * 24 * 60 * 60 * 1000);
+  assert.equal(statusForAccount({ state: 'valid' }, { count: 0 }, nowMs), 'Valid');
+  assert.equal(statusForAccount({ state: 'valid' }, { count: 1, lastPostedAt: nowMs }, nowMs), 'Used (còn 5d 0h)');
+  assert.equal(statusForAccount({ state: 'valid' }, { count: 1, lastPostedAt: nowMs - 24 * 3600 * 1000 }, nowMs), 'Used (còn 4d 0h)');
+  assert.equal(statusForAccount({ state: 'valid' }, { count: 1, lastPostedAt: nowMs - 5 * 24 * 3600 * 1000 }, nowMs), 'Valid');
+  assert.equal(statusForAccount({ state: 'dead' }, { count: 1, lastPostedAt: nowMs }, nowMs), 'Sai pass');
+  assert.equal(formatUsedCountdown(90 * 60 * 1000), '1h 30m');
+  assert.equal(usedStatusAt(nowMs - 3 * 24 * 3600 * 1000, nowMs), 'Used (còn 2d 0h)');
 });
