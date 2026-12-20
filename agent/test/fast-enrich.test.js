@@ -250,6 +250,100 @@ test('runFastEnrich: account without profileUrl gets offline geo instead of no_u
   } finally { bridge.close(); }
 });
 
+test('runFastEnrich: --accounts scopes candidates to emails in that file', async () => {
+  const dir = tmpDir('fast-enrich-scope');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const inFile = 'inscope@example.com';
+    const outside = 'outside@example.com';
+    const runId = 'pre-test-scope';
+    const accountsFile = path.join(dir, 'accounts.txt');
+    fs.writeFileSync(accountsFile, `${inFile}:pw1\n`);
+    for (const email of [inFile, outside]) {
+      bridge.upsertAccount({ email, pass: 'pw', state: 'valid', profileJson: { profileUrl: `https://www.yelp.com/user_details?userid=${email.split('@')[0]}` } });
+      seedLedger(bridge, email, runId, cookieArray());
+    }
+    const fetched = [];
+    const html = `<script>{"displayName":"Scope User","reviewCount":3,"friendCount":2,"photoCount":1,"displayLocation":"Austin, TX"}</script>`;
+    const ctx = { root: ROOT, bridge, cfg: {}, log: { info() {}, warn() {}, debug() {}, error() {} } };
+    const res = await runFastEnrich(ctx, {
+      flags: { accounts: accountsFile, limit: 10, noSheet: true },
+      deps: { fetchPublic: async (uid) => { fetched.push(uid); return html; }, runFallback: async () => ({ ok: false }) },
+    });
+    assert.equal(res.summary.selected, 1);
+    assert.equal(res.summary.fast, 1);
+    assert.equal(res.summary.skippedOutsideAccounts, 1);
+    assert.deepEqual(fetched, ['inscope']);
+    assert.equal(bridge.getAccount(outside).profile.reviews, undefined);
+  } finally { bridge.close(); }
+});
+
+test('runFastEnrich: skips already-enriched accounts on rerun, --refresh forces re-fetch', async () => {
+  const dir = tmpDir('fast-enrich-skip');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const email = 'skip1@example.com';
+    const runId = 'pre-test-skip';
+    bridge.upsertAccount({ email, pass: 'pw', state: 'valid', profileJson: { profileUrl: 'https://www.yelp.com/user_details?userid=skipuid' } });
+    seedLedger(bridge, email, runId, cookieArray());
+    let fetchCalls = 0;
+    const html = `<script>{"displayName":"Skip User","reviewCount":4,"friendCount":10,"photoCount":2,"displayLocation":"Austin, TX"}</script>`;
+    const ctx = { root: ROOT, bridge, cfg: {}, log: { info() {}, warn() {}, debug() {}, error() {} } };
+    const deps = { fetchPublic: async () => { fetchCalls++; return html; }, runFallback: async () => ({ ok: false }) };
+    const first = await runFastEnrich(ctx, { flags: { precheckRun: runId, limit: 5, noSheet: true }, deps });
+    assert.equal(first.summary.selected, 1);
+    assert.equal(first.summary.fast, 1);
+    assert.equal(fetchCalls, 1);
+    assert.ok(bridge.getAccount(email).profile.fastEnrichedAt);
+
+    const second = await runFastEnrich(ctx, { flags: { precheckRun: runId, limit: 5, noSheet: true }, deps });
+    assert.equal(second.summary.selected, 0);
+    assert.equal(second.summary.skippedEnriched, 1);
+    assert.equal(fetchCalls, 1);
+
+    const third = await runFastEnrich(ctx, { flags: { precheckRun: runId, limit: 5, noSheet: true, refresh: true }, deps });
+    assert.equal(third.summary.selected, 1);
+    assert.equal(third.summary.fast, 1);
+    assert.equal(third.summary.refresh, true);
+    assert.equal(fetchCalls, 2);
+  } finally { bridge.close(); }
+});
+
+test('runFastEnrich: legacy enriched profiles without marker are also skipped', async () => {
+  const dir = tmpDir('fast-enrich-legacy-skip');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const publicEmail = 'legacy-public@example.com';
+    const geoEmail = 'legacy-geo@example.com';
+    const runId = 'pre-test-legacy';
+    bridge.upsertAccount({
+      email: publicEmail, pass: 'pw', state: 'valid',
+      profileJson: {
+        profileUrl: 'https://www.yelp.com/user_details?userid=legacy1',
+        publicSyncedAt: '2026-12-18T00:00:00.000Z',
+        reviews: 2, name: 'Legacy User',
+      },
+    });
+    bridge.upsertAccount({
+      email: geoEmail, pass: 'pw', state: 'valid',
+      profileJson: {
+        source: 'cookie_geo',
+        geoProfile: { resolved: { city: 'Austin', state: 'TX', metro: 'Austin', tz: 'America/Chicago', source: 'cookie_location' } },
+        currentLocation: 'Austin, TX',
+      },
+    });
+    seedLedger(bridge, publicEmail, runId, cookieArray());
+    seedLedger(bridge, geoEmail, runId, cookieArray());
+    const ctx = { root: ROOT, bridge, cfg: {}, log: { info() {}, warn() {}, debug() {}, error() {} } };
+    const res = await runFastEnrich(ctx, {
+      flags: { precheckRun: runId, limit: 5, noSheet: true },
+      deps: { fetchPublic: async () => { throw new Error('should_not_fetch'); }, runFallback: async () => { throw new Error('should_not_fallback'); } },
+    });
+    assert.equal(res.summary.selected, 0);
+    assert.equal(res.summary.skippedEnriched, 2);
+  } finally { bridge.close(); }
+});
+
 test('runFastEnrich: fast failure falls back to old validate path', async () => {
   const dir = tmpDir('fast-enrich-fb');
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});

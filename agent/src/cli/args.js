@@ -202,6 +202,7 @@ const COMMANDS = {
       limit: { type: 'int', min: 1, max: 10000 },
       'no-fallback': { type: 'bool' },
       'no-sheet': { type: 'bool' },
+      refresh: { type: 'bool' },
       'dry-run': { type: 'bool' },
       reveal: { type: 'bool' },
     },

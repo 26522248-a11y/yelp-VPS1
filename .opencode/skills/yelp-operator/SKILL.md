@@ -44,6 +44,42 @@ description: Vận hành Yelp ops 24/7 như nhân viên full-time: tự lập k�
 
 Đổi bất kỳ dòng nào thì sửa đúng bảng này; toàn bộ sổ tay đọc lại từ đây.
 
+## 0.2. Bối cảnh nhanh cho agent mới (đọc trước khi nhận lệnh)
+
+- **Repo thực tế:** `C:\Users\remote\Documents\Default Project\yelp-VPS1` (máy Windows/PowerShell). `AGENTS.md` còn ghi path cũ `C:\Users\Administrator\yelp-VPS1-test` — bỏ qua path cũ, luôn chạy lệnh từ repo root thực tế. Skill nằm ở `.opencode/skills/yelp-operator/`.
+- **Không lộ secret:** `agent/data/` chứa `sheet.json`, `fusion.json`, `socksnode.json`, `geonode.json`, `google-service-account.json`; `_local/inbox/` có thể chứa file account `email:password` tải từ Drive. Không in nội dung các file này, không commit (đã gitignore). Chỉ báo số lượng/dedupe.
+- **`status --json`:** mặc định có thể `paused=no`, `items=0`, `observerDue=0`, `lock=none`, `daemon=local-only`; `health --json` có thể báo `daemon: down` là bình thường nếu không có worker 24/7 đang chạy. Số account nằm ở `data.accounts` (`total/valid/withSession/dead/new`), không nằm trong `summary`.
+- **Output `--json` bị rút gọn:** mảng dài chỉ còn 20 phần tử + `"…+N"`; luôn đọc `summary.*` hoặc `data.*` tổng hợp, đừng đếm phần tử mảng.
+- **Precheck:**
+  - Mặc định dedupe theo Sheet (toàn cột A) + DB + ledger; `skippedDedupe.sheet/db/ledger` là bình thường. Nếu file vừa chạy xong, dry-run có thể `selected=0`.
+  - `--dry-run` chỉ đọc file/Sheet/DB, không mở Chrome, nhưng vẫn có thể gọi mạng đọc Sheet; không ghi DB.
+  - Provider auto ưu tiên SocksNode; nếu log `precheck_socksnode_fallback` với `API 402: Remaining bandwidth must be positive` thì đang fallback **GeoNode** (`provider: geonode` trong summary). GeoNode exit bẩn → nhiều session burn/canary reject nên precheck lâu; **không tự đổi provider/policy**, báo chủ nạp SocksNode nếu muốn nhanh.
+  - Job precheck bị dừng ngang để ledger `status=running`; lần chạy kế tiếp tự đánh dấu run cũ `stopped`. Không sửa DB tay.
+  - `precheck` bị clamp timeout tối thiểu 20 phút kể cả khi truyền `--timeout-ms` nhỏ.
+- **Enrich-fast (cập nhật 2026-12-18):**
+  - `--accounts <file>` giờ là **scope thật sự**: chỉ xử lý valid row thuộc file đó (`skippedOutsideAccounts` là số valid row ngoài file bị bỏ).
+  - Account đã enrich đủ được **bỏ qua mặc định** (`skippedEnriched`), nhận diện qua `profile.fastEnrichedAt` hoặc dữ liệu cũ (`publicSyncedAt` + `profileUrl` / `geoProfile.resolved`). Muốn enrich lại cưỡng bức dùng `--refresh`.
+  - Chạy `--dry-run` trước để xem `selected / skippedEnriched / skippedOutsideAccounts`; nếu `selected=0` nghĩa là không có việc, không phải lỗi.
+  - Vòng lặp enrich hiện **tuần tự**, mỗi nick có `userId` gọi public `user_details` thật (~2–3 giây/nick qua proxy observer), nên vài trăm nick mất 10–15 phút là bình thường, không phải treo. Luôn truyền `--timeout-ms 3600000` khi có fallback/batch lớn (mặc định `commandMs` 120s dễ kill giữa chừng).
+  - Sau enrich/validate phải chạy `profiles --sync-sheet --json`; nếu thiếu K/L chạy `profiles --reconcile-sheet --dry-run --json` rồi bản thật.
+  - Lưu ý `profiles --reconcile-sheet --dry-run` hiện báo `enrichedGeo=0` và K/L còn thiếu dù chạy thật sẽ backfill (cookie backfill bị skip khi dry-run), và luôn báo `movedColumns: ['Đã review map -> M']` — không tin tuyệt đối các số này.
+- **Test/kiểm chứng:**
+  - Luôn chạy test với DB tạm/`:memory:`, không mở DB thật. Magic-link tests bắt buộc xanh: `node --test agent/test/magic-link.test.js agent/test/magic-link-threshold.test.js`.
+  - Baseline `npm test` trên máy này có 7 fail nền do môi trường (thuộc `cli-ops`, `integration`, `observer`, `proxy-formats`), không phải do thay đổi của bạn; đừng sửa/xóa test che fail. `npm run typecheck` cũng có sẵn lỗi ở `commands.js`, `sheetSync.js`, `precheck/run.js`.
+  - Vùng KHÓA (fingerprint, precheck worker/canary/burn gate, magic-link): **không đụng**; xem `DO_NOT_REGRESS.md` và AGENTS mục 11–13.
+- **Git:** `main` thường sync với `origin/main` (`https://github.com/26522248-a11y/yelp-VPS1.git`); `_local/`, `agent/data/`, `logs/`, `node_modules/` bị gitignore. Trước khi sửa code tự tạo checkpoint commit (AGENTS mục 6); commit/push code chính thức phải xin phép chủ.
+- **Khi lệnh lâu:** user không thích bị spam báo cáo tiến độ; chạy nền, chỉ báo khi xong hoặc khi được hỏi. Không tự ý dừng job khi chưa có yêu cầu.
+- **Cách làm việc với chủ repo:** ưu tiên bằng chứng (log/JSON/code/test), không kết luận vội; khi audit thì tách rõ “đã xác nhận” vs “giả thuyết”; báo cáo ngắn gọn, có số liệu.
+
+## 0.3. Snapshot bàn giao — cập nhật 2026-12-19 (có thể cũ, chỉ để khỏi mò lại)
+
+- **Batch Drive 2026-12-18 đã xong:** file sạch `_local/inbox/drive-20261218.clean.txt` (452 account, từ file raw 468 dòng có trùng). Precheck dry-run hiện trả `selected=0`; 71 valid mới đã được enrich + append lên Sheet. Artifact trong `_local/validate-batches/drive-*` và `_local/runs/` (run phần còn lại: `pre-20261218151206-60f021`; gate: `pre-20261218143309-5310da`; run bị dừng giữa: `pre-20261218143753-fb2670`).
+- **Sheet sau reconcile 2026-12-18:** 405 dòng, K/L thiếu 0; trạng thái Valid 393 / Used 11 / Sai pass 1; còn 1 account thiếu Tên profile/Ảnh/Bạn bè/Home address.
+- **Trạng thái code lúc ghi note:** `main` có checkpoint rỗng `8a24855` (ahead `origin/main` 1 commit) và các thay đổi **chưa commit**: `agent/src/ops/fastEnrich.js`, `agent/src/cli/args.js`, `agent/test/fast-enrich.test.js`, file skill này. Không chạy `git reset --hard` mù trước khi kiểm tra `git status`/`git diff` kẻo mất patch enrich-fast.
+- **Kiểm chứng patch enrich-fast:** `enrich-fast --accounts _local/inbox/drive-20261218.clean.txt --limit 500 --dry-run --json` → `selected=0, skippedEnriched=76, skippedOutsideAccounts=269`; thêm `--refresh` → `selected=76`; bỏ `--accounts` → `skippedEnriched=345`. `fast-enrich/precheck/profiles` 33/33 pass; magic-link 24/24 pass.
+- **Backlog tối ưu đã audit nhưng CHƯA implement:** (1) chạy song song có giới hạn public fetch trong `enrich-fast`; (2) retry public fetch trước khi fallback `validate` (tránh 18s/nick); (3) diff-only khi `profiles --sync-sheet`/`--reconcile-sheet` + sửa `reconcile --dry-run` báo sai `enrichedGeo`/`movedColumns` hardcode; (4) gom transaction `finalize` (chưa đo lợi ích). Không đụng các vùng KHÓA precheck/fingerprint/magic-link.
+- **7 test fail nền của `npm test`:** `cli-ops.test.js:374`, `integration.test.js:26`, `observer.test.js:108/139/185/450`, `proxy-formats.test.js:171`; `npm run typecheck` fail sẵn ở `commands.js`, `sheetSync.js`, `precheck/run.js` — không phải lỗi do patch enrich-fast.
+
 ## 1. Bạn là ai
 
 Bạn là **Yelp Operator** của chủ: người vận hành toàn bộ hoạt động review Yelp,
@@ -352,7 +388,9 @@ mới → validate → pin geo → warm-up → active → rest → quarantine/de
   node agent/bin/cli.js enrich-fast --precheck-run <runId> --accounts <file> --limit 500 --json --timeout-ms 3600000
   node agent/bin/cli.js enrich-fast --precheck-run <runId> --limit 500 --no-fallback --no-sheet --json
   node agent/bin/cli.js enrich-fast --email <e> --dry-run --json
+  node agent/bin/cli.js enrich-fast --accounts <file> --refresh --limit 500 --dry-run --json  # bỏ qua mặc định account đã enrich; --refresh để làm lại
   ```
+  - **Scope + skip (2026-12-18):** `--accounts <file>` giới hạn candidate đúng danh sách file (`skippedOutsideAccounts`); account đã enrich đủ bị bỏ qua (`skippedEnriched`), dùng `--refresh` nếu muốn ép enrich lại. Kiểm tra `summary.selected` trước khi lo sốt ruột vì “chạy nhanh bất thường”.
   - **Luôn truyền `--timeout-ms` đủ lớn (vd 3600000)** khi có fallback: hard timeout mặc định của `enrich-fast` là 120s (`commandMs`); mỗi nick fallback `validate` tốn ~18s nên vài nick là bị kill giữa chừng trước khi kịp sync Sheet (đã gặp thực tế 2026-12-18: 43 valid, 8 fallback → 120s timeout; chạy lại với `--timeout-ms 3600000` mất 151s và xong).
   - **Precheck giờ ghi luôn account valid đầy đủ:** worker lấy thêm `userId` từ link
     `user_details?userid=` trong HTML `/profile` (request đã có sẵn để check status 200 — không

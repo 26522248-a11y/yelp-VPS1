@@ -151,6 +151,18 @@ function extractUserId(account) {
   return null;
 }
 
+// A previously completed fast enrich leaves evidence on the account profile:
+// the explicit marker for new runs, or publicSyncedAt (userId path) /
+// geoProfile.resolved (geo-only path) for accounts enriched before the marker.
+function isAlreadyEnriched(account) {
+  if (!account) return false;
+  const p = account.profile && typeof account.profile === 'object' ? account.profile : null;
+  if (!p) return false;
+  if (p.fastEnrichedAt) return true;
+  if (extractUserId(account)) return !!(p.publicSyncedAt && p.profileUrl);
+  return !!(p.geoProfile && p.geoProfile.resolved);
+}
+
 function validRowsFromLedger(ctx, opts = {}) {
   const runId = opts.runId ? String(opts.runId) : null;
   const email = opts.email ? String(opts.email).trim() : null;
@@ -248,14 +260,31 @@ async function runFastEnrich(ctx, opts = {}) {
   const fallbackFn = opts.deps && opts.deps.runFallback ? opts.deps.runFallback : runFallbackValidate;
   const syncSheetFn = opts.deps && opts.deps.syncSheet ? opts.deps.syncSheet : null;
 
-  const candidates = validRowsFromLedger(ctx, { runId: f.precheckRun, email: f.email }).slice(0, limit);
   // Precheck only writes the ledger; an optional source file lets fresh valid rows be
-  // materialized in `accounts` (with their password) without opening Chrome.
+  // materialized in `accounts` (with their password) without opening Chrome. The file
+  // is also the scope: only valid rows from that list are candidates.
   let sourcePass = null;
+  let sourceKeys = null;
   if (f.accounts) {
     const parsed = parseSourceAccounts(String(f.accounts), {});
     sourcePass = new Map(parsed.rows.map(r => [r.key, r.pass]));
+    sourceKeys = new Set(sourcePass.keys());
   }
+  const ledgerCandidates = validRowsFromLedger(ctx, { runId: f.precheckRun, email: f.email });
+  const skipped = { enriched: 0, outsideAccounts: 0 };
+  const candidates = [];
+  for (const cand of ledgerCandidates) {
+    const key = String(cand.email || '').trim().toLowerCase();
+    if (sourceKeys && !sourceKeys.has(key)) { skipped.outsideAccounts++; continue; }
+    if (!f.refresh) {
+      let acc = null;
+      try { acc = ctx.bridge.getAccount(cand.email); } catch (e) { acc = null; }
+      if (isAlreadyEnriched(acc)) { skipped.enriched++; continue; }
+    }
+    candidates.push(cand);
+    if (candidates.length >= limit) break;
+  }
+  const refresh = !!f.refresh;
   const t0 = now();
   let fetcher = null;
   let fetcherError = null;
@@ -366,6 +395,7 @@ async function runFastEnrich(ctx, opts = {}) {
             updatedAt: new Date().toISOString(),
           };
         }
+        merged.fastEnrichedAt = new Date().toISOString();
         const bestAddress = account.home_address
           ? null
           : (geoOk
@@ -438,6 +468,7 @@ async function runFastEnrich(ctx, opts = {}) {
     summary: {
       mode: 'enrich-fast', precheckRunId: f.precheckRun || null,
       selected: candidates.length, fast: fastCount, fallback: fallbackCount, failed: failedCount,
+      skippedEnriched: skipped.enriched, skippedOutsideAccounts: skipped.outsideAccounts, refresh,
       dryRun, sheetSync, elapsedMs: now() - t0,
     },
     data: { rows, sheetSync },
