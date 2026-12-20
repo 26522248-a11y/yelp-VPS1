@@ -178,6 +178,7 @@ agent:
   posting:
     driver: gpmlogin               # GPMLogin driver replaces local Chrome for review posting
     concurrency: 2                 # worker pool size (profiles open in parallel)
+    autoFetchProxy: true           # when pool has no exit matching account metro, fetch one via SocksNode API key
 
   gpmlogin:
     url: http://127.0.0.1:9495/mcp

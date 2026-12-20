@@ -30,6 +30,17 @@ function canonTz(tz) {
   try { return new Intl.DateTimeFormat('en-US', { timeZone: s }).resolvedOptions().timeZone; } catch (e) { return s; }
 }
 
+// Slug compare catches provider city tokens without spaces ("sanfrancisco"
+// from SocksNode) against account cities ("San Francisco").
+function citySlug(v) {
+  return String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function citiesMatch(a, b) {
+  if (!a || !b) return false;
+  return !!(sameArea(a, b) || (placeKey(a) && placeKey(a) === placeKey(b)) || (citySlug(a) && citySlug(a) === citySlug(b)));
+}
+
 function accountCityOf(account) {
   return String((account && (account.metro || account.city)) || '').trim();
 }
@@ -50,7 +61,7 @@ function matchGeo(geo, account) {
   const gCity = geo.city ? String(geo.city).trim() : '';
   let cityMatch = false;
   if (gCity) {
-    cityMatch = !!(sameArea(city, gCity) || (placeKey(city) && placeKey(city) === placeKey(gCity)));
+    cityMatch = citiesMatch(city, gCity);
     if (!cityMatch) return { ok: false, reason: `proxy_city_${gCity}_not_${city}` };
   }
   const accTz = String((account && account.tz) || '');
@@ -84,14 +95,14 @@ function matchStatic(proxy, account) {
   if (pState) {
     if (accState && pState !== accState) return { known: true, ok: false, reason: `proxy_state_${pState}_not_${accState}`, geo };
     if (geo.city) {
-      const okCity = !!(sameArea(city, geo.city) || (placeKey(city) && placeKey(city) === placeKey(geo.city)));
+      const okCity = citiesMatch(city, geo.city);
       if (!okCity) return { known: true, ok: false, reason: `proxy_city_${geo.city}_not_${city}`, geo };
       return { known: true, ok: true, geo, level: 'metro' };
     }
     return { known: true, ok: true, geo, level: 'state' };
   }
   if (geo.city) {
-    const okCity = !!(sameArea(city, geo.city) || (placeKey(city) && placeKey(city) === placeKey(geo.city)));
+    const okCity = citiesMatch(city, geo.city);
     if (!okCity) return { known: true, ok: false, reason: `proxy_city_${geo.city}_not_${city}`, geo };
     return { known: true, ok: true, geo, level: 'metro' };
   }
@@ -153,4 +164,4 @@ async function selectMatchingProxy({ pool, exitGeo = null, account, excludeKeys 
   return null;
 }
 
-module.exports = { matchGeo, matchStatic, proxyMatchesAccountLive, selectMatchingProxy, accountCityOf, normCountry, normStateOf };
+module.exports = { matchGeo, matchStatic, proxyMatchesAccountLive, selectMatchingProxy, accountCityOf, normCountry, normStateOf, citySlug, citiesMatch };

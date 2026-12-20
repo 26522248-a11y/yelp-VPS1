@@ -70,6 +70,7 @@ const DEFAULTS = {
   posting: {
     driver: 'gpmlogin',      // gpmlogin | local (local kept only for offline/mock)
     concurrency: 1,          // worker pool size; config.yaml sets 2 for real runs
+    autoFetchProxy: true,    // ask provider API for a matching proxy when pool has none
   },
   gpmlogin: {
     url: 'http://127.0.0.1:9495/mcp',
@@ -274,7 +275,7 @@ const SCHEMA = {
     dwellMinMs: D.num, dwellMaxMs: D.num, preSubmitMs: D.num, assets: D.bool,
   },
   worker: { recycleAfter: D.num },
-  posting: { driver: D.str, concurrency: D.num },
+  posting: { driver: D.str, concurrency: D.num, autoFetchProxy: D.bool },
   gpmlogin: {
     url: D.str, tokenEnv: D.str, tokenFile: D.str, mappingFile: D.str,
     startTimeoutMs: D.num, stopTimeoutMs: D.num, sessionFailureMessage: D.str,

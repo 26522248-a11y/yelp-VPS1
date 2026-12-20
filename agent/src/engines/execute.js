@@ -138,10 +138,80 @@ class ExecuteEngine {
     return px;
   }
 
+  // Provider auto-fetch: when the pool has no matching exit, ask the SocksNode
+  // API (key in env / agent/data/socksnode.json) for a sticky proxy targeted to
+  // the account's state + city, append it to the pool file and verify it.
+  async _fetchMatchingProxyFromApi(acc) {
+    const proxiesApi = require('../state/proxiesApi');
+    const key = proxiesApi.readKey(this.cfg);
+    const file = this.cfg && this.cfg.proxiesFile;
+    if (!key || !file) return null;
+    const metro = findMetro(acc.metro || acc.city || '');
+    const cityName = metro ? metro.city : String(acc.city || '').split(',')[0].trim();
+    const stateCode = metro ? metro.state : stateOfCity(acc.city);
+    const stateFull = stateCode ? (stateName(stateCode) || stateCode) : null;
+    if (!cityName || !stateFull) return null;
+    let items = [];
+    try {
+      items = await proxiesApi.generate({
+        apiKey: key,
+        baseUrl: this.cfg.socksnode && this.cfg.socksnode.baseUrl,
+        protocol: 'http', country: 'us', session: 'sticky', minutes: 60, count: 1,
+        state: String(stateFull).toLowerCase(),
+        city: String(cityName).toLowerCase().replace(/[\s_-]+/g, ''),
+        label: 'gpmlogin-geo', timeoutMs: 20000,
+      });
+    } catch (e) {
+      this.log.warn('gpm_proxy_autofetch_failed', { email: acc.email, city: acc.city, err: truncate((e && e.message) || e, 160) });
+      return null;
+    }
+    const item = Array.isArray(items) ? items.find(x => x && x.username && x.password) : null;
+    if (!item) {
+      this.log.warn('gpm_proxy_autofetch_empty', { email: acc.email, city: acc.city, state: stateFull });
+      return null;
+    }
+    const appended = proxiesApi.appendProxies(file, [item]);
+    try {
+      const { ProxyPool, parseProxies } = require('../state/proxies');
+      const fresh = ProxyPool.fromFile(file);
+      if (this.proxies && typeof this.proxies === 'object') {
+        this.proxies.items = fresh.items;
+        if (fresh.file) this.proxies.file = fresh.file;
+        this.proxies.health = { ...(this.proxies.health || {}), ...(fresh.health || {}) };
+      }
+      const parsed = parseProxies(proxiesApi.lineOf(item))[0];
+      if (!parsed) return null;
+      const px = (this.proxies && this.proxies.items || []).find(p => p.key === parsed.key) || parsed;
+      const { matchStatic, proxyMatchesAccountLive } = require('../net/proxyMatch');
+      const st = matchStatic(px, acc);
+      let geo = st.geo || null;
+      let source = 'provider:metadata';
+      if (!(st.known && st.ok)) {
+        const chk = /** @type {any} */ (await proxyMatchesAccountLive(px, acc, { exitGeo: this.exitGeo }));
+        if (!(chk && chk.ok)) {
+          this.log.warn('gpm_proxy_autofetch_mismatch', { email: acc.email, city: acc.city, reason: (chk && chk.reason) || (st && st.reason) || 'mismatch' });
+          return null;
+        }
+        geo = chk.geo || geo;
+        source = 'provider:live';
+      }
+      this.log.info('gpm_proxy_autofetched', {
+        email: acc.email, accountCity: acc.city, state: stateFull,
+        proxy: String(px.key || '').slice(0, 40), added: appended.added, source,
+      });
+      return { proxy: px, geo, source };
+    } catch (e) {
+      this.log.warn('gpm_proxy_autofetch_reload_failed', { email: acc.email, err: truncate((e && e.message) || e, 160) });
+      return null;
+    }
+  }
+
   // GPMLogin posting proxy selection: the exit MUST match the account address
   // metro (same metro/state/timezone). A pinned proxy that no longer verifies
   // is replaced by a matching proxy from the pool (least-used first) and the
-  // account is re-pinned to it. Throws PROXY_GEO_MISMATCH when none matches.
+  // account is re-pinned to it. When the pool has no match, the provider API
+  // (SocksNode key) is asked for a sticky proxy in the account state/city.
+  // Throws PROXY_GEO_MISMATCH when no matching exit can be obtained.
   async _resolveGpmProxy(acc) {
     const { selectMatchingProxy, proxyMatchesAccountLive } = require('../net/proxyMatch');
     const pool = this.proxies;
@@ -188,13 +258,16 @@ class ExecuteEngine {
         this.log.warn('gpm_pinned_proxy_mismatch', { email: acc.email, reason: (chk && chk.reason) || 'mismatch' });
       }
     }
-    const picked = /** @type {any} */ (await selectMatchingProxy({
+    let picked = /** @type {any} */ (await selectMatchingProxy({
       pool, exitGeo: this.exitGeo, account: acc,
       excludeKeys: pinned ? [pinned.key] : [], forceLive: true, maxProbe: 16, usageOf,
     }));
+    if (!picked && (!this.cfg.posting || this.cfg.posting.autoFetchProxy !== false)) {
+      picked = await this._fetchMatchingProxyFromApi(acc);
+    }
     if (!picked) {
       throw new AppError(CODES.PROXY_GEO_MISMATCH, `no proxy in pool matches account address/metro (${acc.city})`, {
-        hint: 'Add a proxy whose exit geo matches the account city/metro (pin with identity --action pin --force-geo if needed).',
+        hint: 'Add a proxy whose exit geo matches the account city/metro (or configure SocksNode API key so a matching proxy can be fetched automatically).',
       });
     }
     const px = picked.proxy;

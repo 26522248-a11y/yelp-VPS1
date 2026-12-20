@@ -79,6 +79,7 @@ description: Vận hành Yelp ops 24/7 như nhân viên full-time: tự lập k�
 - **Kiểm chứng patch enrich-fast:** `enrich-fast --accounts _local/inbox/drive-20261218.clean.txt --limit 500 --dry-run --json` → `selected=0, skippedEnriched=76, skippedOutsideAccounts=269`; thêm `--refresh` → `selected=76`; bỏ `--accounts` → `skippedEnriched=345`. `fast-enrich/precheck/profiles` 33/33 pass; magic-link 24/24 pass.
 - **Backlog tối ưu đã audit nhưng CHƯA implement:** (1) chạy song song có giới hạn public fetch trong `enrich-fast`; (2) retry public fetch trước khi fallback `validate` (tránh 18s/nick); (3) diff-only khi `profiles --sync-sheet`/`--reconcile-sheet` + sửa `reconcile --dry-run` báo sai `enrichedGeo`/`movedColumns` hardcode; (4) gom transaction `finalize` (chưa đo lợi ích). Không đụng các vùng KHÓA precheck/fingerprint/magic-link.
 - **7 test fail nền của `npm test`:** `cli-ops.test.js:374`, `integration.test.js:26`, `observer.test.js:108/139/185/450`, `proxy-formats.test.js:171`; `npm run typecheck` fail sẵn ở `commands.js`, `sheetSync.js`, `precheck/run.js` — không phải lỗi do patch enrich-fast.
+- **Cập nhật 2026-12-20:** đã có GPMLogin posting driver (mục 16) trong 2 commit local `f3ecfc9`, `83a71a7` (chưa push). Posting dùng GPMLogin + session-only, strict cùng metro account↔target, proxy khớp address/metro account + tự fetch qua SocksNode API key khi pool thiếu. DB hiện tại: `valid=389` (CLI báo 1059 do cộng `new`), `geoPinned=0` (sẽ auto-pin khi đăng), `targets=0`; baseline test giờ là `349 pass / 7 fail` (356 test), magic-link 24/24, typecheck còn đúng 6 lỗi nền.
 
 ## 1. Bạn là ai
 
@@ -731,17 +732,30 @@ daemon có thể đang giữ lock. Đừng hoảng, cũng đừng tự unpause.
 - [ ] Báo cáo ngày đã gửi (nếu đến giờ).
 - [ ] Handover 3 dòng: `State / Next / Watch`.
 
-## 16. GPMLogin posting driver (2026-12-20)
+## 16. GPMLogin posting driver + chọn account/proxy theo metro (2026-12-20)
 
-- Luong dang review dung GPMLogin thay local Chrome (`posting.driver: gpmlogin`, `posting.concurrency: 2`). Precheck/validate khong doi.
-- Chi dang nhap bang session co san: DB `accounts.session_json` -> Sheet cot I (chi khi DB thieu/het han) -> `precheck_results.cookie_json`. Khong login password. That bai -> item `PENDING`, error_code `GPM_SESSION_FAILED`, message `??ng nh?p qua gpm login b?ng session kh?ng th?nh c?ng`, log `gpm_session_failed`.
-- Mapping: `agent/data/gpmlogin-profiles.json` (gitignored). Profile tao lazy, ten = email, group Default group; khong bao gio goi delete_profile; profile loi 3 lan -> tao profile moi `email-<timestamp>`, giu profile cu.
-- Proxy: dong bo `_proxyFor(acc)` moi lan start, raw_proxy dang colon `host:port:user:pass`. Timezone browser phai khop timezone IP proxy (lech -> update_profile timezone + restart 1 lan).
-- Sau moi job `stop_profile`. Sau khi dang thanh cong co encid -> lich engagement +1/+3/+5/+7 ngay (mo yelp.com, scroll nhe, /profile, khong click/submit).
-- Lenh: `node agent/bin/cli.js gpmlogin --action status|probe|stop-all --json`, `doctor --probe --json` co check gpmlogin.
-- Test: `node --test agent/test/gpmlogin.test.js` (fake MCP, khong goi GPMLogin that).
+### 16.1. Luồng đăng bài
+- Luồng đăng review (`run`/`post`/`batch`/daemon) dùng **GPMLogin thay local Chrome** (`posting.driver: gpmlogin`, `posting.concurrency: 2`, worker pool trong runner/daemon; offline/mock vẫn tuần tự). Precheck/validate và `loginfarm.js` **không đổi**.
+- Driver: `agent/src/browser/gpmlogin.js` — gọi MCP HTTP JSON-RPC `gpmlogin.url` (`http://127.0.0.1:9495/mcp`), token env `GPMLOGIN_TOKEN` → file `agent/data/gpmlogin.json` (gitignored). CDP handle riêng, `setupLane` không áp fingerprint override (GPMLogin tự spoof), kiểm timezone browser khớp timezone IP proxy (lệch → `update_profile timezone` + restart 1 lần; vẫn lệch → `GPM_TZ_MISMATCH`).
+- **Chỉ đăng nhập bằng session có sẵn** (không bao giờ login password trong luồng đăng): thứ tự **DB `accounts.session_json` → Sheet cột I (chỉ đọc khi DB thiếu/hết hạn) → `precheck_results.cookie_json` (valid mới nhất)**. Thiếu/hết phiên/check fail → item giữ `PENDING`, error_code `GPM_SESSION_FAILED`, đúng câu **`đăng nhập qua gpm login bằng session không thành công`**, log `gpm_session_failed`; không đánh dấu account chết, không gọi Telegram.
+- GPMLogin unreachable/crash → `GPM_INFRA`, item `PENDING`. Sau khi mở phiên thành công, cookie mới (nếu đổi) ghi ngược DB `session_json` + sync Sheet cột I (`readAccountCookie` là hàm đọc Sheet fallback trong `sheetSync.js`).
+- Mapping: `agent/data/gpmlogin-profiles.json` (gitignored, `gpmloginProfiles.js`, ghi atomic). Profile tạo **lazy** khi job đầu tiên của account `state=valid`; tên = **email**, group = **Default group** hiện có (đọc động qua `list_groups`); không bao giờ gọi `delete_profile`; `start_profile` lỗi 3 lần (không tính `ProfileInUse`/`ProxyCheckFailed`) → tạo profile mới tên `email-<YYYYMMDD-HHmmss>`, giữ profile cũ, trỏ mapping sang profile mới.
+- Sau mỗi job: `stop_profile` (đóng handle). Sau khi đăng `created`/`already` có encid → lên lịch **engagement +1/+3/+5/+7 ngày** trong mapping (`engagements[encid]`); runner/daemon tick chạy `gpmloginEngagement.runDueEngagements` (tối đa 1 task/lần, trước pool đăng bài): mở profile bằng session seed, vào yelp.com scroll nhẹ, mở `/profile`, không click/submit, ghi ngược cookie nếu đổi; phiên chết → báo `gpm_session_failed`, dời +1 ngày, tối đa 2 lần rồi `gave_up`. Tôn trọng activeHours.
+- Lệnh: `node agent/bin/cli.js gpmlogin --action status|probe|stop-all --json`; `doctor --probe --json` có check `gpmlogin`. Token không bao giờ in ra log/stdout.
+- Test: `node --test agent/test/gpmlogin.test.js` (fake MCP server + fake engine, không gọi GPMLogin thật).
 
-### Strict geo matching (2026-12-20)
+### 16.2. Chọn account phải trùng metro với target (strict)
+- `config.yaml`: `seed.requireSameMetro: true`, `seed.allowCrossMetro: false` (mặc định code cũng strict).
+- `seed.js` chỉ ghép account có `sameArea(acc.city, target.city)` (cùng metro/alias, vd Oakland/San Jose → San Francisco); target thiếu city bị skip (`noCity`); không còn ghép same-state hay cross-metro.
+- `policy.preflight` chặn `METRO_MISMATCH` nếu account/target lệch metro hoặc target thiếu city.
+- Legacy cross-metro chỉ bật lại khi rõ ràng `requireSameMetro: false` + `allowCrossMetro: true`.
 
-- Account selection: `seed.requireSameMetro: true` (config.yaml) restricts seeding to accounts in the same metro as the target (`sameArea`/`placeKey`); targets without a city are skipped; `policy.preflight` blocks `METRO_MISMATCH` at run time. Legacy cross-metro requires `requireSameMetro: false` + `allowCrossMetro: true`.
-- Proxy selection: `agent/src/net/proxyMatch.js` matches the exit geo (live through the exit: ipinfo region/city/timezone/ip) against the account city/metro/tz. `execute._resolveGpmProxy` runs before preflight on the GPMLogin path: keeps a pinned proxy only if it still verifies, otherwise picks the least-used matching proxy from the pool, auto-pins `sticky_proxy_id` and `last_ip`. No matching exit -> `PROXY_GEO_MISMATCH` (item PENDING, never uses a wrong proxy). `identity --action import --auto-pin` / `identity --action pin` use static state/city tokens first and live verification for country-only pools.
+### 16.3. Chọn proxy phải đúng address + metro account
+- Module `agent/src/net/proxyMatch.js`: khớp state, metro/city (`sameArea`/`placeKey`/slug `sanfrancisco` = `San Francisco`), timezone, country US. Proxy có metadata state/city → check tĩnh; pool country-only (GeoNode) → check **live qua chính exit** bằng `exitGeo.geoFor` (`ipinfo` fields `ip,region,city,country,timezone`).
+- `execute._resolveGpmProxy` (chạy trước `policy.preflight` trên luồng GPMLogin, không cần pin trước):
+  - Proxy đang pin phải verify lại; lệch/không verify được → chọn proxy alive **ít dùng nhất khớp metro** trong pool, tự pin `sticky_proxy_id` + `last_ip`. Account chưa pin cũng tự chọn như vậy.
+  - **Proxy có API key (SocksNode: `SOCKSNODE_API_KEY` hoặc `agent/data/socksnode.json`) → tự get proxy mới:** nếu pool không có exit khớp, `_fetchMatchingProxyFromApi` gọi `proxiesApi.generate` với `state=<tên bang đầy đủ lowercase>` + `city=<tên metro lowercase không khoảng trắng>` (sticky 60 phút), append vào `proxies.txt` (`proxiesFile`), reload pool rồi pin; token username có `state-...-city-...`. Lỗi API/không có kết quả → log `gpm_proxy_autofetch_failed/empty/mismatch`.
+  - Không có proxy khớp và không fetch được → `PROXY_GEO_MISMATCH`, item `PENDING` + log `gpm_proxy_unmatched` (không bao giờ dùng proxy sai, không đánh dấu DEAD).
+  - `config.yaml`: `posting.autoFetchProxy: true` (đặt `false` để tắt tự fetch).
+- `identity --action import --auto-pin` và `identity --action pin`: cũng verify proxy theo address/metro; metadata tĩnh nếu có, pool country-only thì check live; proxy explicit lệch bị từ chối.
+- Lưu ý secret: không in nội dung `agent/data/socksnode.json`, `geonode.json`, `gpmlogin.json`, `proxies.txt`; chỉ in số lượng/host:port/keyHint.
