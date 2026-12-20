@@ -824,3 +824,12 @@ daemon có thể đang giữ lock. Đừng hoảng, cũng đừng tự unpause.
   - **Idle jitter:** trong lúc dwell 2.5–7s, chia nhỏ chờ và thỉnh thoảng nhích chuột nhẹ.
   - **RNG runtime:** `liveRng(seed)` trộn Date.now + Math.random + hrtime cho journey/open/submit/star — retry cùng item không lặp lại cùng nhịp dwell/scroll.
 - Chưa có (nếu chủ muốn làm tiếp): warm-up account mới trước bài đầu (browse feed/xem quán vài ngày), mouse path cho click card ở trang search (hiện vẫn JS click), captcha solver.
+
+## 18. Bài học vận hành — ghi khi gặp vướng (cập nhật 2026-12-20)
+
+- **Link rút gọn `https://yelp.to/<code>`:** `curl -I/-L` và `webfetch` trực tiếp từ VPS có thể bị Varnish trả **403 Forbidden** (không phải link chết). Cách giải: `webfetch` qua `https://r.jina.ai/https://yelp.to/<code>` (format text), đọc dòng `Final URL:` để lấy URL Yelp đầy đủ, rồi regex `/\/biz\/([^/?#]+)/` → alias. Không đoán alias từ code.
+- **`targets.txt` nhiều text cho cùng 1 alias:** cột 2 là `need` và `mergeQueue` chỉ lấy **max** giữa các dòng. Nếu mọi dòng đều ghi `alias|1|rating|text` thì seed chỉ tạo **1 item** dù `textsAvailable=N`. Ghi dòng đầu `alias|N|rating|text1`, các dòng sau `alias|1|rating|text2...` (hoặc cùng `|N|`). Sau khi sửa luôn chạy `seed --targets <file> --dry-run --json` và kiểm `summary.added == N` + `data.textsAvailable == N` + `data.sample.length == N`.
+- **`batch`/`run` trả `exit 0`, `stopped:"no_work"`, `planned:0` ngay sau khi seed dù item `PENDING`:** thường do **activeHours** (8.5–22 theo tz account). Seeder đặt `nextRunAt` = giờ mở cửa kế tiếp (kèm jitter), CLI không coi là ready. Kiểm `inspect --id <id> --json` → `data.nextRunAt` (ISO UTC). Không phải lỗi, không seed lại; chờ đến giờ hoặc **xin chủ duyệt** rồi mới chạy `--ignore-active-hours` (không tự ý dùng, đặc biệt với quán nhỏ ban đêm).
+- **Tắt Tailscale khi live test (theo yêu cầu chủ):** trước khi chạy `tailscale down` (kiểm `tailscale status` → `Tailscale is stopped.`); khi chờ duyệt/xong việc thì `tailscale up` để không bỏ máy offline; chạy lại thì tắt lại. Ghi lại bước này trong báo cáo.
+- **Seed thật có thể chọn account khác với seed dry-run trước đó** (cùng alias vẫn ra id khác): đừng dùng id/account trong `data.sample` của dry-run để báo cáo như id thật; lấy id thật từ `inspect`/`status` sau khi seed thật, hoặc chỉ báo account sau khi đã xác nhận từ DB/CLI.
+- **Item id trong `inspect`:** `inspect --id` cần id thật trong DB; nếu `CONFIG_ERROR item not found` nghĩa là id đó chỉ có trong sample dry-run (hoặc gõ sai), không phải item đã seed.
