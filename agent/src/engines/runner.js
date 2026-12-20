@@ -42,7 +42,14 @@ class Runner {
     this._signalHandler = null;
     this._abortHandler = null;
     this.guard = undefined;
+    this.pauseCheck = typeof opts.pauseCheck === 'function' ? opts.pauseCheck : null;
     this.counters = this._blankCounters();
+  }
+
+  // Stop the current cycle and any in-flight jobs (daemon stop/abort).
+  abort() {
+    this.stopping = true;
+    this._abortEngines();
   }
 
   _blankCounters() {
@@ -150,6 +157,7 @@ class Runner {
     this.timedOut = false;
     this.infraStreak = 0;
     this.guard = opts.guard;
+    if (opts.pauseCheck !== undefined) this.pauseCheck = typeof opts.pauseCheck === 'function' ? opts.pauseCheck : null;
     this.counters = this._blankCounters();
     this._installSignals();
 
@@ -221,7 +229,7 @@ class Runner {
       const nextItem = () => {
         if (this.stopping || (this.signal && this.signal.aborted)) { sawSignal = true; return null; }
         if (now() >= endAt) { sawTimeout = true; return null; }
-        if (this.bridge.isPaused()) { sawPaused = true; return null; }
+        if (this.bridge.isPaused() || (typeof this.pauseCheck === 'function' && this.pauseCheck())) { sawPaused = true; return null; }
         if (processed >= limit) return null;
         const item = this.bridge.claim(filter);
         if (!item) return null;

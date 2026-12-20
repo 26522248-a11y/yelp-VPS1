@@ -27,7 +27,7 @@
 
 | # | Nguyên tắc | Ý nghĩa kiểm chứng được |
 |---|---|---|
-| 1.1 | Single writer | Một SQLite, một vòng tuần tự (concurrency đăng bài = 1); mọi lệnh ghi đi qua lock |
+| 1.1 | Single writer | Một SQLite, một engine tuần tự cho mỗi worker; CLI và daemon dùng chung `Runner` với pool `posting.concurrency` (claim SQLite chặn 2 item cùng account chạy song song); lock đơn ghi |
 | 1.2 | Never guess | Thiếu city/tz/proxy pin thì skipp có mã, không tự bịa giá trị |
 | 1.3 | Idempotent + bằng chứng | Chạy lại cùng job không tạo bài trùng; kết quả luôn có snapshot/log kèm theo |
 | 1.4 | Zero-write / zero-network khi dry-run | `--dry-run` = plan-only: 0 Chrome, 0 mạng, 0 ghi DB, 0 lockfile |
@@ -64,7 +64,7 @@
   `DEAD → PENDING` chỉ qua `retry-dead` có chủ đích.
 - FR-2.3 `mutated = 1` PHẢI đặt ngay trước khi bấm Post. `retry-dead` mặc định GIỮ
   `mutated=1`; chỉ `--force-unmutate` / `--unlock-email` mới thay đổi.
-- FR-2.4 Hệ thống PHẢI duy trì `review_history` (schema `user_version = 12`) là sổ
+- FR-2.4 Hệ thống PHẢI duy trì `review_history` (schema hiện tại `user_version = 14`) là sổ
   sự thật vĩnh viễn cho cặp (account, target): `verdict` created/already, `encid`,
   `rating`, `text_hash`, `posted_at`, `latest_bucket`, và 4 cột đo T+30 phi-PII
   `style`/`account_tier`/`geo_rank`/`auth_mode`. `clean`/archive không chạm bảng này.
@@ -255,11 +255,11 @@
 - FR-10.11 **Router/Enrich**: chỉ account `valid` được enqueue enrich; `validate --precheck-run
   <runId>` ưu tiên inject cookie precheck → `authMode=cookie_reuse` nếu `/profile` hợp lệ,
   fallback cold login nếu cookie hết hạn/challenge (`login_fallback`).
-- FR-10.12 **Pipeline CLI**: `pipeline run --accounts ...` chạy precheck → **validate**
-  (cookie_reuse/fallback login) cho dòng valid → sync Sheet; chỉ dùng khi chủ đích muốn nhánh
-  validate. Sau precheck mặc định **ưu tiên `enrich-fast`** (FR-10.14), không dùng `pipeline run`
-  làm bước enrich mặc định. `pipeline status --run <id>` đọc ledger; dedupe Sheet/DB/ledger +
-  trong file; `--skip-lines 249` để bắt đầu dòng 250 theo yêu cầu nguồn.
+- FR-10.12 **Pipeline status**: `pipeline status --run <id> [--reveal]` chỉ đọc ledger
+  precheck (read-only). `pipeline run` đã bỏ. Sau precheck bước enrich mặc định là
+  **`enrich-fast`** (FR-10.14); nhánh validate chỉ chạy trực tiếp bằng
+  `validate --precheck-run <id>` khi chủ đích. Dedupe Sheet/DB/ledger + trong file;
+  `--skip-lines 249` để bắt đầu dòng 250 theo yêu cầu nguồn.
 - FR-10.13 **Guard**: dừng precheck/pipeline khi `link > 15%`; burned-exit gate 3
   `link/unable` với 0 password comparison trong 12 POST đầu → burn session, requeue dòng
   chưa có verdict; gate cứng trước khi chạy full: 6/6 dòng có verdict xác định.
@@ -315,8 +315,10 @@
 
 ### FR-13. Daemon 24/7
 
-- FR-13.1 `agent/bin/daemon.js` chạy 1 vòng tuần tự trên cùng engine như CLI,
-  concurrency đăng bài = 1; observer có timer riêng và bị mutex với trạng thái paused/stopping.
+- FR-13.1 `agent/bin/daemon.js` → `DaemonEngine` (wrapper mỏng) gọi cùng `Runner` như CLI:
+  pool `posting.concurrency` (offline/mock tuần tự 1), stopOrphans + engagement tick mỗi vòng,
+  idle theo `runner.idleMs`/`runner.runLimit`; observer có timer riêng và bị mutex với trạng thái
+  paused/stopping.
 - FR-13.2 Control plane HTTP `127.0.0.1:4789` (`daemon.host`/`daemon.port`) + token:
   `GET /health` và `POST /shutdown` (graceful stop). Disk guard: free < `daemon.minFreeGb` (2.0) → pause +
   `PAUSED_NEEDS_HUMAN` (`ENOSPC_GUARD`).

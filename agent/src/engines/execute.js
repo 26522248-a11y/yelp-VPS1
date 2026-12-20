@@ -138,235 +138,15 @@ class ExecuteEngine {
     return px;
   }
 
-  // Append one provider credential to the pool file, reload the pool in memory
-  // and return the parsed proxy entry. Never logs credentials.
-  async _reloadPoolWithProviderItem(item) {
-    const proxiesApi = require('../state/proxiesApi');
-    const { ProxyPool, parseProxies } = require('../state/proxies');
-    const appended = proxiesApi.appendProxies(this.cfg.proxiesFile, [item]);
-    const fresh = ProxyPool.fromFile(this.cfg.proxiesFile);
-    if (this.proxies && typeof this.proxies === 'object') {
-      this.proxies.items = fresh.items;
-      if (fresh.file) this.proxies.file = fresh.file;
-      this.proxies.health = { ...(this.proxies.health || {}), ...(fresh.health || {}) };
-    }
-    const parsed = parseProxies(proxiesApi.lineOf(item))[0];
-    if (!parsed) return { px: null, added: appended.added };
-    const px = ((this.proxies && this.proxies.items) || []).find(p => p.key === parsed.key) || parsed;
-    return { px, added: appended.added };
-  }
-
-  // Priority provider: GeoNode (credentials in agent/data/geonode.json). New
-  // sessions only rotate the -session-<hex> token (no API call needed); each
-  // candidate is verified live through the exit (ipinfo city/region/tz) and
-  // only a metro-matching session is appended to the pool and pinned. Random
-  // GeoNode US exits that do not match the account metro are discarded.
-  async _fetchMatchingGeoNodeProxy(acc) {
-    const fs = require('fs');
-    const path = require('path');
-    const crypto = require('crypto');
-    const file = this.cfg && this.cfg.proxiesFile;
-    if (!file) return null;
-    let g = null;
-    try {
-      const dataDir = this.cfg.dataDir && path.isAbsolute(this.cfg.dataDir)
-        ? this.cfg.dataDir
-        : path.resolve(__dirname, '..', '..', '..', this.cfg.dataDir || 'agent/data');
-      g = JSON.parse(fs.readFileSync(path.join(dataDir, 'geonode.json'), 'utf8'));
-    } catch (e) { g = null; }
-    if (!g || !g.username || !g.password) return null;
-    const { matchGeo } = require('../net/proxyMatch');
-    const { keyOf } = require('../state/proxies');
-    const tries = Math.max(1, Math.min(30, Number((this.cfg.posting && this.cfg.posting.geoNodeFetchTries) || 12)));
-    const geo = this.exitGeo || createExitGeo({ cfg: this.cfg, log: this.log, offline: false });
-    // GeoNode gateway accepts geo-target tokens in the username
-    // (verified live: "-country-us-state-california-city-sanfrancisco-session-...").
-    const acctMetro = findMetro(acc.metro || acc.city || '');
-    const cityName = acctMetro ? acctMetro.city : String(acc.city || '').split(',')[0].trim();
-    const stateCode = acctMetro ? acctMetro.state : stateOfCity(acc.city);
-    const stateFull = stateCode ? (stateName(stateCode) || stateCode) : '';
-    const citySlug = String(cityName || '').toLowerCase().replace(/[\s_-]+/g, '');
-    const stateSlug = String(stateFull || '').toLowerCase().replace(/[\s_-]+/g, '');
-    const targetTokens = stateSlug && citySlug ? `-state-${stateSlug}-city-${citySlug}` : '';
-    const host = 'us.proxy.geonode.io';
-    const port = 10000;
-    const mk = () => {
-      const rnd = crypto.randomBytes(4).toString('hex');
-      const u = `${g.username}-country-us${targetTokens}-session-${rnd}-lifetime-30`;
-      const px = { host, port, kind: 'http', u, p: g.password };
-      px.key = keyOf(px);
-      return px;
-    };
-    let attempts = 0;
-    let lastReason = null;
-    for (let batch = 0; batch < tries && attempts < tries; batch += 4) {
-      const slot = Math.min(4, tries - attempts);
-      const cands = [];
-      for (let i = 0; i < slot; i++) cands.push(mk());
-      attempts += cands.length;
-      const results = await Promise.all(cands.map(async px => {
-        let geoObj = null;
-        try { geoObj = await geo.geoFor(px); } catch (e) { geoObj = null; }
-        return { px, geoObj };
-      }));
-      for (const { px, geoObj } of results) {
-        if (!geoObj) { lastReason = 'geo_lookup_failed'; continue; }
-        const m = matchGeo(geoObj, acc);
-        if (!m.ok) { lastReason = m.reason || 'mismatch'; continue; }
-        const { px: saved, added } = await this._reloadPoolWithProviderItem({
-          host: px.host, port: px.port, username: px.u, password: px.p, protocol: 'http',
-        });
-        if (!saved) continue;
-        this.log.info('gpm_proxy_geonode_fetched', {
-          email: acc.email, accountCity: acc.city, attempts, added,
-          proxy: `${saved.host}:${saved.port}`,
-          region: geoObj.region || null, city: geoObj.city || null, tz: geoObj.timezone || null,
-        });
-        return { proxy: saved, geo: geoObj, source: 'geonode:live' };
-      }
-    }
-    this.log.warn('gpm_proxy_geonode_no_match', { email: acc.email, accountCity: acc.city, attempts, lastReason });
-    return null;
-  }
-
-  // Provider auto-fetch when the pool has no matching exit: GeoNode first
-  // (rotate session token, live-verify metro), then SocksNode API (key in env /
-  // agent/data/socksnode.json) with targeted state+city sticky proxy.
-  async _fetchMatchingProxyFromApi(acc) {
-    const geoPick = await this._fetchMatchingGeoNodeProxy(acc);
-    if (geoPick) return geoPick;
-    const proxiesApi = require('../state/proxiesApi');
-    const key = proxiesApi.readKey(this.cfg);
-    const file = this.cfg && this.cfg.proxiesFile;
-    if (!key || !file) return null;
-    const metro = findMetro(acc.metro || acc.city || '');
-    const cityName = metro ? metro.city : String(acc.city || '').split(',')[0].trim();
-    const stateCode = metro ? metro.state : stateOfCity(acc.city);
-    const stateFull = stateCode ? (stateName(stateCode) || stateCode) : null;
-    if (!cityName || !stateFull) return null;
-    let items = [];
-    try {
-      items = await proxiesApi.generate({
-        apiKey: key,
-        baseUrl: this.cfg.socksnode && this.cfg.socksnode.baseUrl,
-        protocol: 'http', country: 'us', session: 'sticky', minutes: 60, count: 1,
-        state: String(stateFull).toLowerCase(),
-        city: String(cityName).toLowerCase().replace(/[\s_-]+/g, ''),
-        label: 'gpmlogin-geo', timeoutMs: 20000,
-      });
-    } catch (e) {
-      this.log.warn('gpm_proxy_autofetch_failed', { email: acc.email, city: acc.city, err: truncate((e && e.message) || e, 160) });
-      return null;
-    }
-    const item = Array.isArray(items) ? items.find(x => x && x.username && x.password) : null;
-    if (!item) {
-      this.log.warn('gpm_proxy_autofetch_empty', { email: acc.email, city: acc.city, state: stateFull });
-      return null;
-    }
-    try {
-      const { px, added } = await this._reloadPoolWithProviderItem(item);
-      if (!px) return null;
-      const { matchStatic, proxyMatchesAccountLive } = require('../net/proxyMatch');
-      const st = matchStatic(px, acc);
-      let geo = st.geo || null;
-      let source = 'provider:metadata';
-      if (!(st.known && st.ok)) {
-        const chk = /** @type {any} */ (await proxyMatchesAccountLive(px, acc, { exitGeo: this.exitGeo }));
-        if (!(chk && chk.ok)) {
-          this.log.warn('gpm_proxy_autofetch_mismatch', { email: acc.email, city: acc.city, reason: (chk && chk.reason) || (st && st.reason) || 'mismatch' });
-          return null;
-        }
-        geo = chk.geo || geo;
-        source = 'provider:live';
-      }
-      this.log.info('gpm_proxy_autofetched', {
-        email: acc.email, accountCity: acc.city, state: stateFull,
-        proxy: String(px.key || '').slice(0, 40), added, source,
-      });
-      return { proxy: px, geo, source };
-    } catch (e) {
-      this.log.warn('gpm_proxy_autofetch_reload_failed', { email: acc.email, err: truncate((e && e.message) || e, 160) });
-      return null;
-    }
-  }
-
-  // GPMLogin posting proxy selection: the exit MUST match the account address
-  // metro (same metro/state/timezone). A pinned proxy that no longer verifies
-  // is replaced by a matching proxy from the pool (least-used first) and the
-  // account is re-pinned to it. When the pool has no match, the provider API
-  // (SocksNode key) is asked for a sticky proxy in the account state/city.
-  // Throws PROXY_GEO_MISMATCH when no matching exit can be obtained.
+  // GPMLogin proxy resolution lives in net/gpmProxyResolve.js so the daemon
+  // engagement tick reuses the same verify/pick/auto-fetch chain (never a
+  // stale pinned exit from a previous provider session).
   async _resolveGpmProxy(acc) {
-    const { selectMatchingProxy, proxyMatchesAccountLive } = require('../net/proxyMatch');
-    const pool = this.proxies;
-    if (!pool) throw new AppError(CODES.PROXY_EXHAUSTED, 'proxy pool is empty');
-    let usage = null;
-    const usageOf = (id) => {
-      if (!usage) {
-        usage = new Map();
-        try {
-          for (const r of this.bridge.db.prepare(
-            "SELECT sticky_proxy_id id, COUNT(*) n FROM accounts WHERE sticky_proxy_id IS NOT NULL AND sticky_proxy_id != '' GROUP BY sticky_proxy_id",
-          ).all()) usage.set(String(r.id), Number(r.n || 0));
-        } catch (e) { usage = new Map(); }
-      }
-      return usage.get(String(id)) || 0;
-    };
-    let pinned = null;
-    if (acc.sticky_proxy_id) {
-      try { pinned = typeof pool.byId === 'function' ? pool.byId(acc.sticky_proxy_id) : null; } catch (e) { pinned = null; }
-      if (!pinned) this.log.warn('gpm_pinned_proxy_missing', { email: acc.email, proxyId: acc.sticky_proxy_id });
-    }
-    if (pinned) {
-      let healthy = true;
-      try {
-        if (typeof pool.healthFor === 'function') {
-          const h = pool.healthFor(pinned);
-          healthy = !(h && (h.missing || h.dead));
-        }
-      } catch (e) { healthy = true; }
-      if (healthy) {
-        const chk = /** @type {any} */ (await proxyMatchesAccountLive(pinned, acc, { exitGeo: this.exitGeo }));
-        if (chk && chk.ok) {
-          const ip = chk.geo && chk.geo.ip ? String(chk.geo.ip) : '';
-          if (ip && ip !== acc.last_ip) {
-            try { this.bridge.upsertAccount({ email: acc.email, lastIp: ip }); } catch (e) { /* best effort */ }
-            acc.last_ip = ip;
-          }
-          this.log.info('gpm_proxy_matched', {
-            email: acc.email, source: chk.source || 'pinned', proxy: String(pinned.key || '').slice(0, 40),
-            region: (chk.geo && chk.geo.region) || null, city: (chk.geo && chk.geo.city) || null,
-          });
-          return pinned;
-        }
-        this.log.warn('gpm_pinned_proxy_mismatch', { email: acc.email, reason: (chk && chk.reason) || 'mismatch' });
-      }
-    }
-    let picked = /** @type {any} */ (await selectMatchingProxy({
-      pool, exitGeo: this.exitGeo, account: acc,
-      excludeKeys: pinned ? [pinned.key] : [], forceLive: true, maxProbe: 16, usageOf,
-    }));
-    if (!picked && (!this.cfg.posting || this.cfg.posting.autoFetchProxy !== false)) {
-      picked = await this._fetchMatchingProxyFromApi(acc);
-    }
-    if (!picked) {
-      throw new AppError(CODES.PROXY_GEO_MISMATCH, `no proxy in pool matches account address/metro (${acc.city})`, {
-        hint: 'Add a proxy whose exit geo matches the account city/metro (or configure SocksNode API key so a matching proxy can be fetched automatically).',
-      });
-    }
-    const px = picked.proxy;
-    const ip = picked.geo && picked.geo.ip ? String(picked.geo.ip) : (acc.last_ip || null);
-    this.bridge.upsertAccount({ email: acc.email, stickyProxyId: px.key, proxySession: px.u || null, lastIp: ip });
-    acc.sticky_proxy_id = px.key;
-    acc.proxy_session = px.u || null;
-    if (ip) acc.last_ip = ip;
-    this.log.info('gpm_proxy_auto_pinned', {
-      email: acc.email, accountCity: acc.city, metro: acc.metro || null,
-      proxy: String(px.key || '').slice(0, 40), source: picked.source,
-      region: (picked.geo && picked.geo.region) || null, city: (picked.geo && picked.geo.city) || null,
-      tz: (picked.geo && picked.geo.timezone) || null,
+    const { resolveGpmProxy } = require('../net/gpmProxyResolve');
+    return resolveGpmProxy({
+      cfg: this.cfg, bridge: this.bridge, proxies: this.proxies, exitGeo: this.exitGeo,
+      log: this.log, account: acc,
     });
-    return px;
   }
 
   _linkRetryDelay() {
@@ -1611,10 +1391,6 @@ class ExecuteEngine {
       if (!textCheck.ok) throw new AppError(CODES.NO_TEXT, textCheck.reason);
 
       const acc = this._loadAccount(item);
-      let proxy;
-      if (this._useGpm()) proxy = await this._resolveGpmProxy(acc);
-      else proxy = this._proxyFor(acc);
-      profileDir = this._useGpm() ? null : this._profileDir(acc);
       const target = this.bridge.getTarget(alias);
       if (!target || !target.biz) {
         throw new AppError(CODES.TARGET_NOT_ENRICHED, `target ${alias} is missing biz`, {
@@ -1622,8 +1398,17 @@ class ExecuteEngine {
         });
       }
 
+      // Static preflight first: active hours, cooldowns, metro/target/text gates
+      // must defer/block BEFORE any live proxy geo lookup, pool probing or
+      // provider auto-fetch (those cost network/quota and mutate the pin).
+      // GPMLogin accounts without a pin yet get a placeholder here; the real
+      // pin is resolved right after the static gates pass.
+      const useGpm = this._useGpm();
+      const preflightAccount = useGpm && !acc.sticky_proxy_id
+        ? { ...acc, sticky_proxy_id: '__gpm_auto__' }
+        : acc;
       const verdict = policy.preflight({
-        cfg: this.cfg, account: acc, target, alias, text, nowMs: now(), bridge: this.bridge,
+        cfg: this.cfg, account: preflightAccount, target, alias, text, nowMs: now(), bridge: this.bridge,
         allowSmallTarget: !!(payload.allowSmallTarget),
       });
       if (!verdict.ok) {
@@ -1640,6 +1425,11 @@ class ExecuteEngine {
         this.log.warn('execute_policy_blocked', { id: item.id, account: item.account, code: block.code });
         return { id: item.id, state: 'DEAD', code: block.code, ms: now() - t0, mutated };
       }
+
+      let proxy;
+      if (useGpm) proxy = await this._resolveGpmProxy(acc);
+      else proxy = this._proxyFor(acc);
+      profileDir = useGpm ? null : this._profileDir(acc);
 
       // Infrastructure gate: no Chrome is spawned until the pin, geo, observer
       // gateway and IP-collision checks all pass. This happens before any

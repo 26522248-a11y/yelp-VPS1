@@ -4,7 +4,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn, spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 const { AppError, CODES, EXIT, decideExit, hintFor } = require('../core/errors');
 const { now, clampInt, formatBytes, truncate, atomicWrite, parseJson, sleep } = require('../core/util');
 const { RunLock, readLock, isStale } = require('../core/lock');
@@ -253,9 +253,10 @@ async function cmdHealth(ctx) {
   const live = await controlRequest(ctx.cfg, '/health');
   if (live) {
     const q = live.queueCounts || {};
+    const conc = Math.max(1, Number(live.concurrency || 1));
     return {
       ok: true, code: CODES.OK, exit: EXIT.OK,
-      summary: { daemon: 'up', paused: live.paused ? 'yes' : 'no', slots: '1/1', queue: q },
+      summary: { daemon: 'up', paused: live.paused ? 'yes' : 'no', slots: `0/${conc}`, concurrency: conc, queue: q },
       data: live,
       next: ['node agent/bin/cli.js status --json'],
     };
@@ -287,7 +288,7 @@ async function cmdInspect(ctx) {
       summary: { snapshot: 'present', missing: (meta.missing || []).length, stage: meta.stage || '?' },
       data: { present: true, meta, head: head ? head.text : null, totalLines: head ? head.totalLines : 0 },
       next: [
-        `# patch agent/src/adapters/yelp.js, then: node --test agent/test/agent.test.js`,
+        `# patch the adapter, then: npm test`,
         'node agent/bin/cli.js retry-dead --code SCHEMA_DRIFT --limit 3 --json',
       ],
     };
@@ -311,7 +312,7 @@ async function cmdInspect(ctx) {
   };
 }
 
-const AUTO_PLACEHOLDER = 'Auto-generated review text: the LLM writes one 80-400 word review per target at run time (dry-run never calls it).';
+const AUTO_PLACEHOLDER = 'Auto-generated review text: the LLM writes one review per target (25-400 words, weighted styles) at run time; dry-run never calls it.';
 
 function isAutoText(t) {
   return /^auto$/i.test(String(t == null ? '' : t).trim());
@@ -363,39 +364,6 @@ function genContext(ctx, alias, rating) {
     isCrossMetro: !!(account && target && account.city && target.city && !policy.sameArea(account.city, target.city)),
     avoid,
   };
-}
-
-async function resolveTexts(ctx, { alias, targetsFile, text, rating, limit }) {
-  if (!isAutoText(text)) return { auto: false, text, textsByAlias: null, deferred: false, generated: [] };
-  if (ctx.args.flags.dryRun) return { auto: true, text: AUTO_PLACEHOLDER, textsByAlias: null, deferred: true, generated: [] };
-  const { generateOne } = require('../core/genReview');
-  const aliases = [];
-  if (alias) aliases.push(String(alias));
-  for (const q of parseTargetsFile(targetsFile, null, rating)) {
-    if (!aliases.includes(q.alias)) aliases.push(q.alias);
-  }
-  // Generation is paid and serial: never call the LLM for more aliases than the
-  // run could actually schedule.
-  const cap = Math.max(1, Math.min(Number(limit || ctx.cfg.limits.default), aliases.length || 1));
-  const textsByAlias = new Map();
-  const generated = [];
-  for (const a of aliases.slice(0, cap)) {
-    // Phase 1 context (read-only): business, city, category, the reviewer
-    // persona/history and the visit moment. Generation then happens outside any
-    // DB transaction; the same timestamp is written into the item payload so the
-    // story and the form metadata cannot drift.
-    const genCtx = genContext(ctx, a, rating || 5);
-    const r = await generateOne({
-      cfg: ctx.cfg, alias: a, name: genCtx.name, rating: rating || 5,
-      category: genCtx.category, city: genCtx.city, timeContext: genCtx.timeContext,
-      persona: genCtx.persona, isCrossMetro: genCtx.isCrossMetro,
-      avoid: [...textsByAlias.values()].map(x => x.text).concat(genCtx.avoid),
-      log: ctx.log,
-    });
-    textsByAlias.set(a, { ...r, timeVisited: genCtx.timeVisited });
-    generated.push({ alias: a, words: r.words, style: r.style, attempts: r.attempts, ms: r.ms, visit: genCtx.timeContext });
-  }
-  return { auto: true, text: null, textsByAlias, deferred: false, generated };
 }
 
 // ---------- Phase 3: per-pair LLM generation (outside every DB transaction) ----------
@@ -708,29 +676,56 @@ async function seedOneShot(ctx, f) {
   });
 }
 
+// GPMLogin with provider auto-fetch resolves its own exit (verify pin → pick
+// matching pool exit → fetch geo-targeted session). A missing/empty posting
+// pool must not block that chain; local/offline drivers still require a pool.
+function needsProxyPreflight(cfg) {
+  const p = (cfg && cfg.posting) || {};
+  return !(p.driver === 'gpmlogin' && p.autoFetchProxy !== false);
+}
+
+const GPM_RESOURCE_CODES = ['GPM_SESSION_FAILED', 'PROXY_GEO_MISMATCH'];
+const GPM_TRANSIENT_CODES = ['GPM_INFRA', 'GPM_TZ_MISMATCH'];
+
+// core/errors.decideExit is locked and has no bucket for the GPMLogin failure
+// codes: without this a run whose items all stayed PENDING (session/geo/infra)
+// would exit 0 (success). Map them at the CLI boundary per the exit table:
+// resource (4) for session/proxy-geo, transient (2) for infra/tz.
+function refineExitForGpm(outcome, exit) {
+  if (exit !== EXIT.OK) return exit;
+  const errors = (outcome && outcome.errors) || {};
+  if (GPM_RESOURCE_CODES.some(c => Number(errors[c] || 0) > 0)) return EXIT.RESOURCE;
+  if (GPM_TRANSIENT_CODES.some(c => Number(errors[c] || 0) > 0)) return EXIT.TRANSIENT;
+  return exit;
+}
+
 async function runExecution(ctx, opts = {}) {
   const f = ctx.args.flags;
   const dryRun = !!opts.dryRun;
-  const daemon = await controlRequest(ctx.cfg, '/health');
-  if (daemon && daemon.ok) {
-    throw new AppError(CODES.LOCKED, 'daemon is running; stop it before a one-shot run', {
-      hint: 'Stop the daemon/service first; status/health remain available.',
-    });
-  }
-  const paused = readPause(ctx.cfg);
-  if (paused.active) {
-    return {
-      ok: true, code: CODES.OK, exit: EXIT.OK,
-      summary: { paused: paused.kind, reason: paused.reason, processed: 0 },
-      data: { paused },
-      next: ['node agent/bin/cli.js resume --json', 'node agent/bin/cli.js status --json'],
-    };
+  // --dry-run is plan-only (0 Chrome/0 network/0 write): it is allowed while a
+  // daemon is running or the queue is paused.
+  if (!dryRun) {
+    const daemon = await controlRequest(ctx.cfg, '/health');
+    if (daemon && daemon.ok) {
+      throw new AppError(CODES.LOCKED, 'daemon is running; stop it before a one-shot run', {
+        hint: 'Stop the daemon/service first; status/health remain available.',
+      });
+    }
+    const paused = readPause(ctx.cfg);
+    if (paused.active) {
+      return {
+        ok: true, code: CODES.OK, exit: EXIT.OK,
+        summary: { paused: paused.kind, reason: paused.reason, processed: 0 },
+        data: { paused },
+        next: ['node agent/bin/cli.js resume --json', 'node agent/bin/cli.js status --json'],
+      };
+    }
   }
   const hardMs = ctx.hardTimeoutMs;
   const limit = opts.all ? Number.MAX_SAFE_INTEGER : (opts.limit || ctx.cfg.limits.default);
   // Guard toggle: explicit flag wins, otherwise action.guard from config.
   const guard = (f.noGuard || f.guard === false) ? false : (f.guard === true ? true : undefined);
-  if (!ctx.cfg.offline && !dryRun) requireProxies(ctx.proxies);
+  if (!ctx.cfg.offline && !dryRun && needsProxyPreflight(ctx.cfg)) requireProxies(ctx.proxies);
 
   const { Runner } = require('../engines/runner');
   const runner = new Runner({
@@ -755,7 +750,7 @@ async function runExecution(ctx, opts = {}) {
     guard,
     budgetMs: Math.max(1000, hardMs - 750),
   });
-  const exit = decideExit(outcome);
+  const exit = refineExitForGpm(outcome, decideExit(outcome));
   if (!dryRun) {
     ctx.bridge.recordRun({
       startedAt: now() - outcome.ms, endedAt: now(), cmd: ctx.args.cmd, mode: 'execute',
@@ -800,8 +795,8 @@ async function runExecution(ctx, opts = {}) {
 async function cmdProfiles(ctx) {
   const f = ctx.args.flags;
   const limit = f.limit || 50;
+  const sheetSync = require('../ops/sheetSync');
   if (f.reconcileSheet) {
-    const sheetSync = require('../ops/sheetSync');
     const res = await sheetSync.reconcileAccountSheet({
       cfg: ctx.cfg, bridge: ctx.bridge, enrich: true, dryRun: !!f.dryRun, log: ctx.log,
     });
@@ -847,7 +842,6 @@ async function cmdProfiles(ctx) {
     };
   }
 
-  const sheetSync = require('../ops/sheetSync');
   const emails = f.email ? [String(f.email)] : null;
   const res = await sheetSync.syncAccounts({
     cfg: ctx.cfg, bridge: ctx.bridge, emails, append: !!f.append,
@@ -977,7 +971,7 @@ async function cmdValidate(ctx) {
   if (f.email) {
     emails = [String(f.email).trim()].filter(Boolean);
   } else if (f.accounts) {
-    const skipValidated = !f.recheck;
+    const skipValidated = f.skipValidated !== false && !f.recheck;
     for (const email of fileUnique) {
       const acc = ctx.bridge.getAccount(email);
       if (skipValidated && alreadyValidated(acc)) {
@@ -997,6 +991,32 @@ async function cmdValidate(ctx) {
   }
   if (!emails.length && !skippedAlreadyValidated && !resyncEmails.length) {
     throw new AppError(CODES.NO_ACCOUNT, 'no accounts to validate', { hint: 'Pass --email <e> or --accounts <file> (use --recheck to re-run validated rows).' });
+  }
+  // Idempotent no-op: every file row was already validated (and synced).
+  // Return a clean OK envelope instead of failing a second run.
+  if (!emails.length && !resyncEmails.length) {
+    if (dryRun) {
+      return {
+        ok: true, code: CODES.OK, exit: EXIT.OK,
+        summary: {
+          mode: 'dry-run', total: 0, planned: 0, blocked: 0, skippedAlreadyValidated,
+          concurrency: 1, resyncPending: 0, resyncedSheet: 0, sheetSyncFailed: 0,
+        },
+        data: { mode: 'validate', dryRun: true, rows: [], skippedAlreadyValidated, resyncPending: 0 },
+        next: ['node agent/bin/cli.js profiles --json', 'node agent/bin/cli.js status --json'],
+      };
+    }
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: {
+        mode: 'validate', total: 0, valid: 0, invalid: 0, link: 0, retryable: 0, failed: 0,
+        blocked: 0, error: 0, imported: 0, skippedAlreadyValidated, resyncedSheet: 0,
+        sheetSyncFailed: 0, concurrency, sheetSync: { batches: 0, updated: 0, appended: 0, synced: 0, failedBatches: 0, failedAccounts: 0, errors: [] },
+        daemonStopped: 'no', daemonRestarted: 'no',
+      },
+      data: { rows: [], counts: { valid: 0, invalid: 0, link: 0, retryable: 0, failed: 0, blocked: 0, error: 0 }, limit, concurrency, skippedAlreadyValidated, resyncPending: 0 },
+      next: ['node agent/bin/cli.js profiles --json', 'node agent/bin/cli.js status --json'],
+    };
   }
   const mask = (e) => (reveal ? e : maskAccountEmail(e));
 
@@ -1319,8 +1339,8 @@ async function cmdPrecheck(ctx) {
         chunks: res.chunkSummaries, sessions: res.sessions, daemonStopped: daemonWasUp, daemonRestart,
       },
       next: [
-        `node agent/bin/cli.js pipeline run --accounts <file> --precheck-run ${res.runId || '<runId>'} --json`,
-        'node agent/bin/cli.js pipeline status --run <runId> --json',
+        `node agent/bin/cli.js enrich-fast --precheck-run ${res.runId || '<runId>'} --accounts <file> --json --timeout-ms 3600000`,
+        `node agent/bin/cli.js pipeline status --run ${res.runId || '<runId>'} --json`,
       ],
     };
   } catch (e) {
@@ -1331,157 +1351,32 @@ async function cmdPrecheck(ctx) {
 }
 
 async function cmdPipeline(ctx) {
-  const action = String((ctx.args.positional && ctx.args.positional[0]) || 'run').toLowerCase();
+  const action = String((ctx.args.positional && ctx.args.positional[0]) || 'status').toLowerCase();
   const f = ctx.args.flags;
-  const { ledgerRun, ledgerValidCredentials, parseSourceAccounts, readGeoNode, maskEmail } = require('../precheck/run');
-  if (action === 'status') {
-    const runId = f.run ? String(f.run) : '';
-    if (!runId) throw new AppError(CODES.CONFIG_ERROR, 'pipeline status requires --run <runId>');
-    const info = ledgerRun(ctx, runId);
-    if (!info) throw new AppError(CODES.NO_ACCOUNT, `precheck run not found: ${runId}`);
-    return {
-      ok: true, code: CODES.OK, exit: EXIT.OK,
-      summary: {
-        mode: 'pipeline', action: 'status', runId, status: info.status,
-        startedAt: info.started_at, finishedAt: info.finished_at,
-        config: info.config, totals: info.totals, rows: info.rows.length,
-      },
-      data: {
-        runId, status: info.status, config: info.config, totals: info.totals,
-        rows: info.rows.map(r => ({ ...r, email: f.reveal ? r.email : maskEmail(r.email) })),
-      },
-      next: ['node agent/bin/cli.js pipeline status --run <runId> --json'],
-    };
-  }
-  if (action !== 'run') throw new AppError(CODES.USAGE_ERROR, `unknown pipeline action "${action}"`, { hint: 'Use: pipeline run ... | pipeline status --run <id>' });
-  let preEnvelope = null;
-  let runId = f.precheckRun ? String(f.precheckRun) : null;
-  if (!runId) {
-    if (!f.accounts) throw new AppError(CODES.CONFIG_ERROR, 'pipeline run requires --accounts <file> (or --precheck-run <id>)');
-    preEnvelope = await cmdPrecheck({
-      ...ctx,
-      args: {
-        ...ctx.args, cmd: 'precheck',
-        flags: {
-          accounts: f.accounts, limit: f.limit, workers: f.workers, chunk: f.chunk,
-          skipLines: f.skipLines, noDedupe: f.noDedupe, reveal: f.reveal,
-          provider: f.provider || 'auto',
-          linkStopPct: f.linkStopPct, runId: f.runId,
-          maxAttempts: f.maxAttempts, reloadEvery: f.reloadEvery, pace: f.pace,
-        },
-      },
+  const { ledgerRun, maskEmail } = require('../precheck/run');
+  if (action !== 'status') {
+    throw new AppError(CODES.USAGE_ERROR, `pipeline ${action} has been removed`, {
+      hint: 'After precheck use enrich-fast: node agent/bin/cli.js precheck --accounts <file> --json then node agent/bin/cli.js enrich-fast --precheck-run <runId> --accounts <file> --json --timeout-ms 3600000',
     });
-    if (!preEnvelope.ok) return preEnvelope;
-    runId = preEnvelope.data.runId;
-    if (!runId) return { ...preEnvelope, summary: { mode: 'pipeline', stage: 'precheck_empty', ...preEnvelope.summary } };
-    if (preEnvelope.data.stopReason) {
-      return {
-        ok: false, code: CODES.PROXY_EXHAUSTED, exit: EXIT.RESOURCE,
-        summary: { mode: 'pipeline', stage: 'precheck_stopped', precheckRunId: runId, stopReason: preEnvelope.data.stopReason, precheck: preEnvelope.summary },
-        data: { precheckRunId: runId, stopReason: preEnvelope.data.stopReason, precheck: preEnvelope.data },
-        next: [`node agent/bin/cli.js pipeline status --run ${runId} --json`],
-      };
-    }
   }
-  const creds = ledgerValidCredentials(ctx, runId);
-  const src = parseSourceAccounts(f.accounts, { skipLines: f.skipLines != null ? Number(f.skipLines) : 0, limit: 0 });
-  const byKey = new Map(src.rows.map(r => [r.key, r]));
-  const ready = [];
-  for (const [key] of creds) {
-    const c = byKey.get(key);
-    if (c) ready.push(c);
-  }
-  if (!ready.length) {
-    return {
-      ok: true, code: CODES.OK, exit: EXIT.OK,
-      summary: {
-        mode: 'pipeline', action: 'run', precheckRunId: runId,
-        validFromPrecheck: 0, enrich: null, enrichQueue: { queued: 0, enriched: 0, failed: 0 },
-        precheck: preEnvelope ? preEnvelope.summary : null,
-      },
-      data: { precheckRunId: runId, validFromPrecheck: 0, validatedRows: 0 },
-      next: [`node agent/bin/cli.js pipeline status --run ${runId} --json`],
-    };
-  }
-  const runDir = path.join(ctx.root, '_local', 'runs', runId);
-  fs.mkdirSync(runDir, { recursive: true });
-  const enrichAccounts = path.join(runDir, 'enrich-accounts.txt');
-  fs.writeFileSync(enrichAccounts, ready.map(x => `${x.email}:${x.pass}`).join('\n') + '\n');
-  const geo = readGeoNode(ctx.cfg);
-  const proxyLines = [];
-  for (let i = 0; i < ready.length; i++) {
-    const rnd = require('crypto').randomBytes(4).toString('hex');
-    const user = `${geo.username}-country-us-session-${rnd}-lifetime-30`;
-    proxyLines.push(`${require('../precheck/run').GEO_HOST}:10000:${user}:${geo.password}`);
-  }
-  const enrichProxies = path.join(runDir, 'enrich-proxies.txt');
-  fs.writeFileSync(enrichProxies, proxyLines.join('\n') + '\n');
-  const at = now();
-  try {
-    const ins = ctx.bridge.db.prepare(`INSERT OR IGNORE INTO enrich_queue(email,precheck_run_id,status,enqueued_at) VALUES(?,?,?,?)`);
-    for (const c of ready) ins.run(c.email, runId, 'queued', at);
-  } catch (e) { /* ledger queue best effort */ }
-  const vArgs = [
-    ...process.execArgv, path.join(ctx.root, 'agent', 'bin', 'cli.js'), 'validate',
-    '--accounts', enrichAccounts, '--limit', String(ready.length),
-    '--concurrency', String(Math.max(1, Math.min(10, Number(f.concurrency || 5)))),
-    '--validate-proxies', enrichProxies, '--precheck-run', runId, '--recheck',
-    '--timeout-ms', '3600000', '--reveal', '--json',
-  ];
-  if (f.noSheet) vArgs.push('--no-sheet');
-  const vr = spawnSync(process.execPath, vArgs, { cwd: ctx.root, encoding: 'utf8', timeout: 3600000, maxBuffer: 64 * 1024 * 1024 });
-  let vjson = null;
-  try {
-    const s = String(vr.stdout || '');
-    const i = s.indexOf('{"ok"');
-    vjson = JSON.parse(i >= 0 ? s.slice(i) : s.trim());
-  } catch (e) { vjson = null; }
-  const vrows = vjson && vjson.data && Array.isArray(vjson.data.rows) ? vjson.data.rows : [];
-  const vBy = new Map(vrows.map(r => [String(r.email || '').toLowerCase(), r]));
-  let enriched = 0; let failed = 0;
-  const upd = ctx.bridge.db.prepare('UPDATE enrich_queue SET status=?, enriched_at=?, error=? WHERE email=? AND precheck_run_id=?');
-  const finAt = now();
-  for (const c of ready) {
-    const r = vBy.get(c.key);
-    if (r && r.verdict === 'valid') { enriched++; try { upd.run('enriched', finAt, null, c.email, runId); } catch (e) {} }
-    else {
-      failed++;
-      const err = r ? `${r.verdict || 'error'}:${r.reason || r.code || ''}`.slice(0, 200) : (vjson && vjson.error ? String(vjson.error.message || '').slice(0, 200) : 'validate_no_row');
-      try { upd.run('failed', finAt, err, c.email, runId); } catch (e) {}
-    }
-  }
-  let sheetSync = null;
-  if (!f.noSheet) {
-    const pr = spawnSync(process.execPath, [path.join(ctx.root, 'agent', 'bin', 'cli.js'), 'profiles', '--sync-sheet', '--json'], { cwd: ctx.root, encoding: 'utf8', timeout: 180000, maxBuffer: 16 * 1024 * 1024 });
-    try {
-      const s = String(pr.stdout || '');
-      const i = s.indexOf('{"ok"');
-      const pj = JSON.parse(i >= 0 ? s.slice(i) : s.trim());
-      sheetSync = pj && pj.summary ? pj.summary : null;
-    } catch (e) { sheetSync = { error: 'profiles sync parse failed' }; }
-  }
-  const vSummary = vjson && vjson.summary ? vjson.summary : { error: vjson && vjson.error ? vjson.error.message : `validate exit ${vr.status}` };
-  const ok = !!(vjson && vjson.ok);
+  const runId = f.run ? String(f.run) : '';
+  if (!runId) throw new AppError(CODES.CONFIG_ERROR, 'pipeline status requires --run <runId>');
+  const info = ledgerRun(ctx, runId);
+  if (!info) throw new AppError(CODES.NO_ACCOUNT, `precheck run not found: ${runId}`);
   return {
-    ok,
-    code: ok ? CODES.OK : (vjson && vjson.code ? vjson.code : CODES.UNKNOWN_ERROR),
-    exit: ok ? EXIT.OK : (vjson && vjson.exit ? vjson.exit : EXIT.CONFIG),
+    ok: true, code: CODES.OK, exit: EXIT.OK,
     summary: {
-      mode: 'pipeline', action: 'run', precheckRunId: runId,
-      precheck: preEnvelope ? preEnvelope.summary : null,
-      validFromPrecheck: ready.length,
-      enrich: vSummary,
-      enrichQueue: { queued: ready.length, enriched, failed },
-      sheetSync,
+      mode: 'pipeline', action: 'status', runId, status: info.status,
+      startedAt: info.started_at, finishedAt: info.finished_at,
+      config: info.config, totals: info.totals, rows: info.rows.length,
     },
     data: {
-      precheckRunId: runId, enrichAccounts: path.basename(enrichAccounts),
-      validFromPrecheck: ready.length, enrichQueue: { queued: ready.length, enriched, failed },
-      enrichSummary: vSummary, sheetSync,
+      runId, status: info.status, config: info.config, totals: info.totals,
+      rows: info.rows.map(r => ({ ...r, email: f.reveal ? r.email : maskEmail(r.email) })),
     },
     next: [
-      `node agent/bin/cli.js pipeline status --run ${runId} --json`,
-      'node agent/bin/cli.js health --json',
+      `node agent/bin/cli.js enrich-fast --precheck-run ${runId} --accounts <file> --json --timeout-ms 3600000`,
+      'node agent/bin/cli.js status --json',
     ],
   };
 }
@@ -1665,6 +1560,8 @@ function cmdImportDone(ctx) {
 // instead of flattening every one of them into PROXY_EXHAUSTED.
 const RESOURCE_CODE_ORDER = [
   'PINNED_PROXY_DEAD',
+  'GPM_SESSION_FAILED',
+  'PROXY_GEO_MISMATCH',
   'PROXY_EXHAUSTED',
   'PROXY_DEAD',
   'SESSION_EXPIRED',
@@ -2186,7 +2083,7 @@ function cmdSnapshot(ctx) {
     ok: true, code: CODES.OK, exit: EXIT.OK,
     summary: { present: 1, stage: meta.stage || '?', missing: (meta.missing || []).length, bytes: meta.bytes },
     data: { meta, text: head ? head.text : null },
-    next: ['# patch agent/src/adapters/yelp.js', 'node --test agent/test/agent.test.js'],
+    next: ['# patch agent/src/adapters/yelp.js', 'npm test'],
   };
 }
 
@@ -2328,5 +2225,5 @@ module.exports = {
   cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion, cmdValidate, cmdPrecheck, cmdPipeline, cmdEnrichFast, cmdGpmlogin,
   cmdIdentity, cmdObserve, cmdProfiles, cmdGen, genContext,
   planAndMaybeGenerate, generateForPairs, firstSix, recentPairTexts,
-  selectResourceCode,
+  selectResourceCode, needsProxyPreflight, refineExitForGpm,
 };

@@ -89,9 +89,6 @@ function hardTimeoutFor(parsed, cfg) {
     // Give precheck at least 20 minutes so a run is not killed at 291 s mid-retry.
     return Math.min(Number(cfg.timeouts.maxCommandMs || 7200000), Math.max(Number(cfg.timeouts.commandMs || 120000), 1200000, computed));
   }
-  if (cmd === 'pipeline') {
-    return Math.min(Number(cfg.timeouts.maxCommandMs || 7200000), Math.max(Number(cfg.timeouts.commandMs || 120000), 3600000));
-  }
   if (!['run', 'post', 'batch'].includes(cmd)) return cfg.timeouts.commandMs;
   const f = parsed.flags;
   const limit = f.all ? Math.min(100, Number(cfg.limits.reconMax || 100)) : Number(f.limit || cfg.limits.default);

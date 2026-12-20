@@ -507,25 +507,22 @@ test('DaemonEngine claims and completes sequentially; kv pause stops before clai
       { account: 'user2@example.com', target: 'biz-2', payload: { alias: 'biz-2', rating: 5, text: TEXT + ' 2' } },
     ]);
     bridge.upsertTarget({ alias: 'biz-2', biz: 'BIZ-2', name: 'B2', city: 'San Francisco', hoursJson: HOURS, reviewCount: 200 });
-    const engine = new DaemonEngine({ cfg, bridge, proxies: null, forensics: null, log: { debug() {}, info() {}, warn() {}, error() {} }, offline: true, adapterFactory: () => ({ close() {} }) });
-    // Override the engine's adapter with the mock so the job can complete.
-    engine._ensureEngine = () => {
-      if (!engine.engine) {
-        const { MockAdapter } = require('../src/adapters/mock');
-        engine.adapter = new MockAdapter({ cfg, log: engine.log });
-        engine.engine = new ExecuteEngine({ cfg, bridge, adapter: engine.adapter, proxies: null, forensics: null, log: engine.log, offline: true });
-      }
-      return engine.engine;
-    };
+    const log = { debug() {}, info() {}, warn() {}, error() {} };
+    const { MockAdapter } = require('../src/adapters/mock');
+    const engine = new DaemonEngine({
+      cfg, bridge, proxies: null, forensics: null, log, offline: true,
+      adapterFactory: () => new MockAdapter({ cfg, log }),
+    });
     bridge.setPaused(true, 'test');
     assert.equal(await engine.step(), null);
     assert.equal(bridge.stats().byState.PENDING, 2);
     bridge.setPaused(false);
     const first = await engine.step();
-    assert.equal(first.res.state, 'DONE');
+    assert.equal(first.outcome.done, 1);
     const second = await engine.step();
-    assert.equal(second.res.state, 'DONE', `code=${second.res.code}`);
+    assert.equal(second.outcome.done, 1, `errors=${JSON.stringify(second.outcome.errors)}`);
     assert.equal(bridge.stats().byState.DONE, 2);
+    assert.equal(engine.snapshot().concurrency, 1, 'offline/mock daemon stays sequential');
   } finally { bridge.close(); }
 });
 

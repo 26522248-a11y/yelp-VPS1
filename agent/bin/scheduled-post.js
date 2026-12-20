@@ -120,6 +120,11 @@ function main() {
   // receive --force-lock: a live daemon's lock is not ours to override.
   const seed = run(['seed', '--from-legacy', '--accounts-only', '--targets-only', '--accounts', acctFile, '--targets', tgtFile, '--limit', '1', '--json', ...dry]);
   result.steps.push({ step: 'seed', exit: seed.code, summary: seed.json && seed.json.summary, error: seed.json && seed.json.error });
+  // The credentials file is only needed for the seed import; do not leave
+  // email:password copies under scheduled/tmp after the command finishes.
+  for (const f of [acctFile, tgtFile]) {
+    try { fs.unlinkSync(f); } catch (e) { /* best effort */ }
+  }
   if (seed.code !== 0) code = seed.code;
 
   const seeded = seed.json && seed.json.data && seed.json.data.sample;

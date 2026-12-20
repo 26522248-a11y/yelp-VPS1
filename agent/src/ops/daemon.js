@@ -242,7 +242,8 @@ class AgentDaemon {
       const next = load({ configPath: this.ops.configPath });
       if (next.errors && next.errors.length) throw new Error(next.errors.join('; '));
       this.cfg = next;
-      if (this.engine) this.engine.cfg = next;
+      if (this.engine && typeof this.engine.setConfig === 'function') this.engine.setConfig(next);
+      else if (this.engine) this.engine.cfg = next;
       if (this.log) this.log.info('config_reloaded', { config: next.configPath });
       return true;
     } catch (e) {
@@ -268,10 +269,11 @@ class AgentDaemon {
       maxNodes: this.cfg.snapshot.maxNodes, keep: this.cfg.snapshot.keep, log: this.log,
     });
     this.proxies = ProxyPool.fromFile(this.cfg.proxiesFile);
+    const runnerOps = (this.ops && this.ops.runner) || {};
     this.engine = new DaemonEngine({
       cfg: this.cfg, bridge: this.bridge, proxies: this.proxies, forensics: this.forensics,
       log: this.log, offline: this.cfg.offline, signal: this.controller.signal,
-      alert: (event, payload) => this._alert(event, payload),
+      idleMs: runnerOps.idleMs, runLimit: runnerOps.runLimit,
       adapterFactory: () => this._adapterFactory(),
     });
     cleanStalePidFile(this.cfg, { log: this.log });

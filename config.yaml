@@ -24,7 +24,6 @@ agent:
     browserCreateMs: 150000           # human-like per-key typing can take ~50s + journey
     probeMs: 8000
     idlePollMs: 250
-    idleExitMs: 30000
   recon:
     proxyTtlSec: 1800
     defaultTz: null                 # no implicit fallback; account city decides
@@ -51,7 +50,6 @@ agent:
     assets: true                    # load images/fonts (false = speed-test only)
     dwellMinMs: 2500
     dwellMaxMs: 7000
-    preSubmitMs: 400
   seed:
     accountCooldownMinH: 18
     accountCooldownMaxH: 36
@@ -90,8 +88,6 @@ agent:
     nrSingleStrikeRestDaysThin: 14
     nrSingleStrikeRestDaysSeasoned: 5
     nrHardQuarantineStrikes: 2
-  worker:
-    recycleAfter: 40
   log:
     level: info
     maxBytes: 5242880
@@ -141,7 +137,6 @@ agent:
       enthusiastic:   { weight: 10, minWords: 40,  maxWords: 130, minSentences: 2, maxSentences: 6,  maxExclaim: 2, requireDetail: false }
 
   adapters:
-    yelpHost: www.yelp.com
     protocol: auto                  # auto | h1 | h2
     fingerprint: chrome             # chrome | node
     actionTransport: browser        # browser is the only supported mutation transport
@@ -192,29 +187,9 @@ agent:
     precheckLedgerFallback: true
     engagementDays: [1, 3, 5, 7]
 
+# Daemon loop (AgentDaemon -> Runner). Only these four keys are read.
 runner:
-  intervalSec: 60
-  runLimit: 10
-  rate: 0.8
-  idleMs: 30000
-  runTimeoutSec: 3600
-  maxConsecutiveFailures: 3
-  backoffMaxSec: 1800
-  majorMilestone: 25
+  runLimit: 10                      # items per Runner cycle
+  idleMs: 30000                     # sleep between empty/idle cycles
   maintenanceHour: 3                # housekeeping (logs) after this local hour
-  inboxDir: _local/archive/inbox
-  processedDir: _local/archive/inbox/processed
-  preflightOffline: false
-  autoProxy: true
-  proxyMin: 3
-  proxyCount: 3
-  proxyProtocol: http
-  proxyCountry: us
-  hookCommand: "node agent/bin/alert.js"
-  hookTimeoutSec: 30
-  autoFix: false
   shutdownGraceSec: 90
-
-telemetry:
-  enabled: true
-  intervalSec: 300

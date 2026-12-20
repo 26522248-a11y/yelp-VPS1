@@ -131,6 +131,9 @@ function scheduleEngagement(cfg, email, encid, postedAtMs, days = [1, 3, 5, 7]) 
   const key = keyOf(email);
   const entry = s.profiles[key] || { created_at: Date.now(), name: key };
   entry.engagements = entry.engagements && typeof entry.engagements === 'object' ? entry.engagements : {};
+  // Re-completing the same encid (e.g. reconcile-guard `already`) must not
+  // wipe the +1/+3/+5/+7 progress already recorded for it.
+  if (entry.engagements[String(encid)]) return entry.engagements[String(encid)];
   const due = {};
   for (const d of days) {
     const n = Number(d);

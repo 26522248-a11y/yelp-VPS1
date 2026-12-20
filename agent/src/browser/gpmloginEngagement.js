@@ -11,6 +11,7 @@ const policy = require('../core/policy');
 const gpmlogin = require('./gpmlogin');
 const profiles = require('./gpmloginProfiles');
 const seedMod = require('./sessionSeed');
+const { resolveGpmProxy } = require('../net/gpmProxyResolve');
 
 function randBetween(min, max, rnd = Math.random) {
   return Math.floor(min + rnd() * Math.max(0, max - min));
@@ -69,8 +70,20 @@ async function runDueEngagements({ cfg, bridge, proxies, exitGeo = null, log, li
       out.skipped.push({ email, encid: task.encid, day: task.day, reason: 'active_hours' });
       continue;
     }
-    const proxy = acc.sticky_proxy_id && proxies && typeof proxies.byId === 'function'
-      ? proxies.byId(acc.sticky_proxy_id) : null;
+    // Resolve/re-verify the proxy exactly like the posting engine: a pinned
+    // GeoNode/SocksNode session from posting day is long expired at +1 day, so
+    // engagement must re-pick a matching exit or auto-fetch a fresh one.
+    const resolver = deps && typeof deps.resolveProxy === 'function' ? deps.resolveProxy : resolveGpmProxy;
+    let proxy = null;
+    try {
+      proxy = await resolver({ cfg, bridge, proxies, exitGeo: geo, log: logObj, account: acc });
+    } catch (e) {
+      const code = (e && e.code) || CODES.PROXY_GEO_MISMATCH;
+      logObj.warn('engagement_proxy_unavailable', { email, proxyId: acc.sticky_proxy_id || null, code });
+      profiles.markEngagementFailed(cfg, email, task.encid, task.day, now(), 2);
+      out.failed.push({ email, encid: task.encid, day: task.day, code });
+      continue;
+    }
     if (!proxy) {
       logObj.warn('engagement_proxy_missing', { email, proxyId: acc.sticky_proxy_id || null });
       profiles.markEngagementFailed(cfg, email, task.encid, task.day, now(), 2);
@@ -80,10 +93,11 @@ async function runDueEngagements({ cfg, bridge, proxies, exitGeo = null, log, li
     const gcfg = (cfg && cfg.gpmlogin) || {};
     const allowSheet = (gcfg.sheetFallback || 'on-missing') !== 'off';
     const sheetReader = allowSheet ? (mail) => sheet.readAccountCookie({ cfg, email: mail }) : null;
+    const openProfile = deps && typeof deps.openProfile === 'function' ? deps.openProfile : gpmlogin.openProfileForPosting;
     let opened = null;
     try {
-      opened = await gpmlogin.openProfileForPosting({ cfg, bridge, log: logObj, account: acc, proxy, exitGeo: geo, sheetReader });
-      await lightActions(opened.browser, { doSleep, waitMs: deps.waitMs, rnd: deps.rnd });
+      opened = await openProfile({ cfg, bridge, log: logObj, account: acc, proxy, exitGeo: geo, sheetReader });
+      await (deps && typeof deps.lightActions === 'function' ? deps.lightActions : lightActions)(opened.browser, { doSleep, waitMs: deps.waitMs, rnd: deps.rnd });
       const cookies = await gpmlogin.captureCookies(opened.browser);
       if (cookies.length && seedMod.hasSessionCookie(cookies)) {
         const merged = {

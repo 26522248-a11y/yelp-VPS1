@@ -377,11 +377,10 @@ mới → validate → pin geo → warm-up → active → rest → quarantine/de
   - Provider mặc định `auto` → SocksNode (GeoNode chỉ fallback khi SocksNode lỗi). Chủ đã duyệt
     thử `--provider geonode` khi SocksNode burn cao; gate thử 6 dòng `pre-20261218084038-bd1aca`:
     6/6 verdict (4 invalid, 2 closed), 2 session burn, 94,6s — mẫu nhỏ, chưa kết luận sạch hơn.
-  - `pipeline run` = precheck → **validate** (cookie_reuse/fallback login) cho chỉ dòng valid
-    → sync Sheet. **Chỉ dùng khi chủ đích muốn nhánh validate**; KHÔNG dùng làm bước mặc định
-    sau precheck (xem mục dưới).
+  - `pipeline run` đã bỏ (sau precheck dùng `enrich-fast`). `pipeline status --run <runId> --json`
+    chỉ đọc ledger. Khi chủ đích cần nhánh validate riêng: `validate --precheck-run <runId> --recheck ...`.
   - Không quên dedupe Sheet/DB/ledger và không in password/cookie ra output.
-- **Sau precheck: ƯU TIÊN `enrich-fast` (không login), KHÔNG mặc định chạy `pipeline run`/`validate`.**
+- **Sau precheck: ƯU TIÊN `enrich-fast` (không login), KHÔNG mặc định chạy `validate`.**
   `enrich-fast` parse cookie ledger offline lấy geo/inferred + gọi public
   `user_details?userid=` (không gửi cookie account) để lấy review/bạn bè/ảnh/name/class và lưu
   `currentLocation` / `inferredAddress` / `geoProfile`; bước nhanh fail thì tự fallback
@@ -741,7 +740,7 @@ daemon có thể đang giữ lock. Đừng hoảng, cũng đừng tự unpause.
 - **Chỉ đăng nhập bằng session có sẵn** (không bao giờ login password trong luồng đăng): thứ tự **DB `accounts.session_json` → Sheet cột I (chỉ đọc khi DB thiếu/hết hạn) → `precheck_results.cookie_json` (valid mới nhất)**. Thiếu/hết phiên/check fail → item giữ `PENDING`, error_code `GPM_SESSION_FAILED`, đúng câu **`đăng nhập qua gpm login bằng session không thành công`**, log `gpm_session_failed`; không đánh dấu account chết, không gọi Telegram.
 - GPMLogin unreachable/crash → `GPM_INFRA`, item `PENDING`. Sau khi mở phiên thành công, cookie mới (nếu đổi) ghi ngược DB `session_json` + sync Sheet cột I (`readAccountCookie` là hàm đọc Sheet fallback trong `sheetSync.js`).
 - Mapping: `agent/data/gpmlogin-profiles.json` (gitignored, `gpmloginProfiles.js`, ghi atomic). Profile tạo **lazy** khi job đầu tiên của account `state=valid`; tên = **email**, group = **Default group** hiện có (đọc động qua `list_groups`); không bao giờ gọi `delete_profile`; `start_profile` lỗi 3 lần (không tính `ProfileInUse`/`ProxyCheckFailed`) → tạo profile mới tên `email-<YYYYMMDD-HHmmss>`, giữ profile cũ, trỏ mapping sang profile mới.
-- Sau mỗi job: `stop_profile` (đóng handle). Sau khi đăng `created`/`already` có encid → lên lịch **engagement +1/+3/+5/+7 ngày** trong mapping (`engagements[encid]`); runner/daemon tick chạy `gpmloginEngagement.runDueEngagements` (tối đa 1 task/lần, trước pool đăng bài): mở profile bằng session seed, vào yelp.com scroll nhẹ, mở `/profile`, không click/submit, ghi ngược cookie nếu đổi; phiên chết → báo `gpm_session_failed`, dời +1 ngày, tối đa 2 lần rồi `gave_up`. Tôn trọng activeHours.
+- Sau mỗi job: `stop_profile` (đóng handle). Sau khi đăng `created`/`already` có encid → lên lịch **engagement +1/+3/+5/+7 ngày** trong mapping (`engagements[encid]`); daemon (qua Runner) và runner tick chạy `gpmloginEngagement.runDueEngagements` (tối đa 1 task/lần, trước pool đăng bài): resolve proxy khớp metro lại từ đầu (`net/gpmProxyResolve.js`, không dùng pin đã hết hạn), mở profile bằng session seed, vào yelp.com scroll nhẹ, mở `/profile`, không click/submit, ghi ngược cookie nếu đổi; phiên chết → báo `gpm_session_failed`, dời +1 ngày, tối đa 2 lần rồi `gave_up`. Tôn trọng activeHours.
 - Lệnh: `node agent/bin/cli.js gpmlogin --action status|probe|stop-all --json`; `doctor --probe --json` có check `gpmlogin`. Token không bao giờ in ra log/stdout.
 - Test: `node --test agent/test/gpmlogin.test.js` (fake MCP server + fake engine, không gọi GPMLogin thật).
 

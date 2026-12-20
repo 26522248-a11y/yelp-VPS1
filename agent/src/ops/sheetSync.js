@@ -533,6 +533,45 @@ async function readAccountCookie({ cfg, email, fetchImpl = fetch, tokenProvider 
   return null;
 }
 
+// Per-account sheet values shared by syncAccounts and syncAccountsBatch so the
+// two write paths can never drift in class/status/counter/geo semantics.
+function accountSheetValues({ acc, bridge, cols, includeAddress }) {
+  const profile = acc.profile || null;
+  const name = profile && profile.name ? String(profile.name).trim() : '';
+  const profileUrl = profile && profile.profileUrl ? String(profile.profileUrl).trim() : '';
+  const reviews = profile && Number.isFinite(Number(profile.reviews)) ? Number(profile.reviews) : null;
+  const photos = profile && Number.isFinite(Number(profile.photos)) ? Number(profile.photos) : null;
+  const friends = profile && Number.isFinite(Number(profile.friends)) ? Number(profile.friends) : null;
+  const klass = normalizeClass(classifyAccount(profile) || (acc.class ? String(acc.class) : ''));
+  const map = reviewMapOf(bridge, acc.email);
+  const status = statusForAccount(acc, map);
+  const pass = acc.pass ? String(acc.pass) : '';
+  const cookie = cookieStringOf(acc.session);
+  const addr = includeAddress ? buildAddress(profile, acc) : '';
+  const currentLoc = includeAddress ? buildCurrentLocation(profile) : '';
+  const inferredAddr = includeAddress ? buildInferredAddress(profile) : '';
+  return { name, profileUrl, reviews, photos, friends, klass, map, status, pass, cookie, addr, currentLoc, inferredAddr };
+}
+
+// One append row laid out by the resolved semantic columns.
+function accountAppendRow({ email, cols, addrCol, currentCol, inferredCol, v }) {
+  const row = [];
+  row[0] = email;
+  row[cols.pass] = v.pass;
+  row[cols.profile] = v.profileUrl || v.name;
+  row[cols.klass] = v.klass;
+  row[cols.reviews] = v.reviews == null ? '' : v.reviews;
+  row[cols.photos] = v.photos == null ? '' : v.photos;
+  row[cols.friends] = v.friends == null ? '' : v.friends;
+  row[cols.status] = v.status;
+  row[cols.cookie] = v.cookie;
+  row[cols.map] = v.map.names;
+  if (addrCol >= 0) row[addrCol] = v.addr;
+  if (currentCol >= 0) row[currentCol] = v.currentLoc;
+  if (inferredCol >= 0) row[inferredCol] = v.inferredAddr;
+  return row;
+}
+
 // Sync the given emails (or every account with a profile) into the sheet.
 // Returns { updated, skipped, appended, addressColumn, missing }.
 /**
@@ -603,20 +642,7 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
     const key = email.toLowerCase();
     const acc = bridge.getAccount(email);
     if (!acc) { skipped++; missing.push(email); continue; }
-    const profile = acc.profile || null;
-    const name = profile && profile.name ? String(profile.name).trim() : '';
-    const profileUrl = profile && profile.profileUrl ? String(profile.profileUrl).trim() : '';
-    const reviews = profile && Number.isFinite(Number(profile.reviews)) ? Number(profile.reviews) : null;
-    const photos = profile && Number.isFinite(Number(profile.photos)) ? Number(profile.photos) : null;
-    const friends = profile && Number.isFinite(Number(profile.friends)) ? Number(profile.friends) : null;
-    const klass = normalizeClass(classifyAccount(profile) || (acc.class ? String(acc.class) : ''));
-    const map = reviewMapOf(bridge, email);
-    const status = statusForAccount(acc, map);
-    const pass = acc.pass ? String(acc.pass) : '';
-    const cookie = cookieStringOf(acc.session);
-    const addr = includeAddress ? buildAddress(profile, acc) : '';
-    const currentLoc = includeAddress ? buildCurrentLocation(profile) : '';
-    const inferredAddr = includeAddress ? buildInferredAddress(profile) : '';
+    const v = accountSheetValues({ acc, bridge, cols, includeAddress });
 
     const rowIndex = rowOf.get(key);
     if (!rowIndex) {
@@ -626,21 +652,7 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
       if (!append || (onlyValid && !/^valid$/i.test(String(acc.state || '')))) {
         skipped++; missing.push(email); continue;
       }
-      const row = [];
-      row[0] = email;
-      row[cols.pass] = pass;
-      row[cols.profile] = profileUrl || name;
-      row[cols.klass] = klass;
-      row[cols.reviews] = reviews == null ? '' : reviews;
-      row[cols.photos] = photos == null ? '' : photos;
-      row[cols.friends] = friends == null ? '' : friends;
-      row[cols.status] = status;
-      row[cols.cookie] = cookie;
-      row[cols.map] = map.names;
-      if (addrCol >= 0) row[addrCol] = addr;
-      if (currentCol >= 0) row[currentCol] = currentLoc;
-      if (inferredCol >= 0) row[inferredCol] = inferredAddr;
-      appendRows.push(row);
+      appendRows.push(accountAppendRow({ email, cols, addrCol, currentCol, inferredCol, v }));
       updated++;
       synced.push(email);
       continue;
@@ -654,22 +666,19 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, onlyVa
       if (typeof value === 'number' && !(value > 0) && !acc.profile_synced_at) return;
       data.push({ range: `${q}!${col}${rowIndex}`, values: [[value]] });
     };
-    const forcePut = (col, value) => {
-      data.push({ range: `${q}!${col}${rowIndex}`, values: [[value === null || value === undefined ? '' : value]] });
-    };
     const before = data.length;
-    put(letter(cols.pass), pass);
-    put(letter(cols.profile), profileUrl);
-    put(letter(cols.klass), klass);
-    put(letter(cols.reviews), reviews);
-    put(letter(cols.photos), photos);
-    put(letter(cols.friends), friends);
-    put(letter(cols.status), status);
-    put(letter(cols.cookie), cookie);
-    put(letter(cols.map), map.names);
-    if (addrLetter) put(addrLetter, addr);
-    if (currentLetter) put(currentLetter, currentLoc);
-    if (inferredLetter) put(inferredLetter, inferredAddr);
+    put(letter(cols.pass), v.pass);
+    put(letter(cols.profile), v.profileUrl);
+    put(letter(cols.klass), v.klass);
+    put(letter(cols.reviews), v.reviews);
+    put(letter(cols.photos), v.photos);
+    put(letter(cols.friends), v.friends);
+    put(letter(cols.status), v.status);
+    put(letter(cols.cookie), v.cookie);
+    put(letter(cols.map), v.map.names);
+    if (addrLetter) put(addrLetter, v.addr);
+    if (currentLetter) put(currentLetter, v.currentLoc);
+    if (inferredLetter) put(inferredLetter, v.inferredAddr);
     // Only a row that actually produced at least one cell counts as synced.
     if (data.length > before) {
       updated++;
@@ -830,38 +839,11 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
     const key = email.toLowerCase();
     const acc = bridge.getAccount(email);
     if (!acc) { skipped++; missing.push(email); continue; }
-    const profile = acc.profile || null;
-    const name = profile && profile.name ? String(profile.name).trim() : '';
-    const profileUrl = profile && profile.profileUrl ? String(profile.profileUrl).trim() : '';
-    const reviews = profile && Number.isFinite(Number(profile.reviews)) ? Number(profile.reviews) : null;
-    const photos = profile && Number.isFinite(Number(profile.photos)) ? Number(profile.photos) : null;
-    const friends = profile && Number.isFinite(Number(profile.friends)) ? Number(profile.friends) : null;
-    const klass = normalizeClass(classifyAccount(profile) || (acc.class ? String(acc.class) : ''));
-    const map = reviewMapOf(bridge, email);
-    const status = statusForAccount(acc, map);
-    const pass = acc.pass ? String(acc.pass) : '';
-    const cookie = cookieStringOf(acc.session);
-    const addr = includeAddress ? buildAddress(profile, acc) : '';
-    const currentLoc = includeAddress ? buildCurrentLocation(profile) : '';
-    const inferredAddr = includeAddress ? buildInferredAddress(profile) : '';
+    const v = accountSheetValues({ acc, bridge, cols, includeAddress });
     const rowIndex = rowOf.get(key);
     if (!rowIndex) {
       if (!append) { skipped++; missing.push(email); continue; }
-      const row = [];
-      row[0] = email;
-      row[cols.pass] = pass;
-      row[cols.profile] = profileUrl || name;
-      row[cols.klass] = klass;
-      row[cols.reviews] = reviews == null ? '' : reviews;
-      row[cols.photos] = photos == null ? '' : photos;
-      row[cols.friends] = friends == null ? '' : friends;
-      row[cols.status] = status;
-      row[cols.cookie] = cookie;
-      row[cols.map] = map.names;
-      if (addrCol >= 0) row[addrCol] = addr;
-      if (currentCol >= 0) row[currentCol] = currentLoc;
-      if (inferredCol >= 0) row[inferredCol] = inferredAddr;
-      appendRows.push(row);
+      appendRows.push(accountAppendRow({ email, cols, addrCol, currentCol, inferredCol, v }));
       updated++;
       synced.push(email);
       continue;
@@ -872,18 +854,18 @@ async function syncAccountsBatch({ cfg, bridge, emails = [], append = true, incl
       if (typeof value === 'number' && !(value > 0) && !acc.profile_synced_at) return;
       data.push({ range: `${q}!${col}${rowIndex}`, values: [[value]] });
     };
-    put(letter(cols.pass), pass);
-    put(letter(cols.profile), profileUrl);
-    put(letter(cols.klass), klass);
-    put(letter(cols.reviews), reviews);
-    put(letter(cols.photos), photos);
-    put(letter(cols.friends), friends);
-    put(letter(cols.status), status);
-    put(letter(cols.cookie), cookie);
-    put(letter(cols.map), map.names);
-    if (addrLetter) put(addrLetter, addr);
-    if (currentLetter) put(currentLetter, currentLoc);
-    if (inferredLetter) put(inferredLetter, inferredAddr);
+    put(letter(cols.pass), v.pass);
+    put(letter(cols.profile), v.profileUrl);
+    put(letter(cols.klass), v.klass);
+    put(letter(cols.reviews), v.reviews);
+    put(letter(cols.photos), v.photos);
+    put(letter(cols.friends), v.friends);
+    put(letter(cols.status), v.status);
+    put(letter(cols.cookie), v.cookie);
+    put(letter(cols.map), v.map.names);
+    if (addrLetter) put(addrLetter, v.addr);
+    if (currentLetter) put(currentLetter, v.currentLoc);
+    if (inferredLetter) put(inferredLetter, v.inferredAddr);
     if (data.length > before) { updated++; synced.push(email); }
   }
   if (data.length) {
@@ -1086,6 +1068,7 @@ function blankCounts(rows, layout) {
 //  - move "Đã review map" to the far right after Inferred address
 //  - normalize Phân loại (vip / normal / Trắng) and Trạng thái (Sai pass / Valid / Used)
 //  - sort rows vip -> normal -> Trắng (stable within a tier)
+/** @param {any} [opts] */
 async function reconcileAccountSheet({ cfg, bridge, enrich = true, dryRun = false, log = null, fetchImpl = fetch, tokenProvider = null, retryDelaysMs = null } = {}) {
   const conf = loadSheetConfig(cfg);
   if (!conf.spreadsheetId) throw new Error('sheet spreadsheetId is not configured (agent/data/sheet.json or SPREADSHEET_ID)');

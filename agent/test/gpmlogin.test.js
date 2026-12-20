@@ -356,3 +356,97 @@ test('openProfileForPosting: no session source reports exact message and never o
     assert.equal(logs.some(l => l.ev === 'gpm_session_failed'), true);
   } finally { bridge.close(); }
 });
+
+test('runJob runs static preflight BEFORE GPMLogin proxy resolution/auto-fetch', async () => {
+  const { ExecuteEngine } = require('../src/engines/execute');
+  const { YelpAdapter } = require('../src/adapters/yelp');
+  const { pinTarget, TEXT } = require('./helpers');
+  const dir = tmpDir('gpm-preflight-order');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const log = { debug() {}, info() {}, warn() {}, error() {} };
+  try {
+    bridge.upsertAccount({
+      email: 'cool@example.com', pass: 'p', state: 'valid', city: 'San Francisco', metro: 'San Francisco',
+      tz: 'America/Los_Angeles', locale: 'en-US',
+    });
+    bridge.touchAccountAction('cool@example.com'); // active account cooldown (18-36h)
+    pinTarget(dir, 'biz-cool', { biz: 'BIZ-COOL', city: 'San Francisco', reviewCount: 200 });
+    bridge.seedItems([{ account: 'cool@example.com', target: 'biz-cool', payload: { alias: 'biz-cool', rating: 5, text: TEXT } }]);
+    const cfg = loadConfig({ dataDir: dir });
+    cfg.posting.driver = 'gpmlogin';
+    const adapter = new YelpAdapter({ cfg, log });
+    const engine = new ExecuteEngine({ cfg, bridge, adapter, proxies: { alive: () => [] }, forensics: null, offline: false, log });
+    let resolveCalls = 0;
+    engine._resolveGpmProxy = async () => { resolveCalls++; return null; };
+    try {
+      const id = bridge.db.prepare("SELECT id FROM items WHERE account='cool@example.com'").get().id;
+      const item = bridge.claim({ id });
+      const res = await engine.runJob(item);
+      assert.equal(res.state, 'PENDING');
+      assert.equal(res.code, 'ACCOUNT_COOLDOWN');
+      assert.equal(resolveCalls, 0, 'proxy resolution/auto-fetch must not run for a deferred item');
+    } finally { try { engine.close(); } catch (e) { /* ignore */ } }
+  } finally { bridge.close(); }
+});
+
+test('CLI exit/refine: GPM failures map to resource/transient; autoFetch skips proxy preflight', () => {
+  const { needsProxyPreflight, refineExitForGpm } = require('../src/cli/commands');
+  const { EXIT } = require('../src/core/errors');
+  assert.equal(needsProxyPreflight({ posting: { driver: 'gpmlogin', autoFetchProxy: true } }), false);
+  assert.equal(needsProxyPreflight({ posting: { driver: 'gpmlogin', autoFetchProxy: false } }), true);
+  assert.equal(needsProxyPreflight({ posting: { driver: 'local', autoFetchProxy: true } }), true);
+  assert.equal(refineExitForGpm({ errors: { GPM_SESSION_FAILED: 1 } }, EXIT.OK), EXIT.RESOURCE);
+  assert.equal(refineExitForGpm({ errors: { PROXY_GEO_MISMATCH: 2 } }, EXIT.OK), EXIT.RESOURCE);
+  assert.equal(refineExitForGpm({ errors: { GPM_INFRA: 1 } }, EXIT.OK), EXIT.TRANSIENT);
+  assert.equal(refineExitForGpm({ errors: { GPM_TZ_MISMATCH: 1 } }, EXIT.OK), EXIT.TRANSIENT);
+  assert.equal(refineExitForGpm({ errors: {} }, EXIT.OK), EXIT.OK);
+  assert.equal(refineExitForGpm({ errors: { GPM_SESSION_FAILED: 1 } }, EXIT.DRIFT), EXIT.DRIFT);
+});
+
+test('engagement resolves a fresh proxy via the shared GPM resolver instead of reusing a stale pin', async () => {
+  const engagement = require('../src/browser/gpmloginEngagement');
+  const dir = tmpDir('gpm-eng-resolve');
+  const cfg = {
+    gpmlogin: { mappingFile: path.join(dir, 'profiles.json'), engagementDays: [1, 3, 5, 7] },
+    sheet: { autoSync: false },
+    policy: { activeHours: { enabled: false } },
+  };
+  const posted = Date.now() - 2 * 86400e3;
+  store.putEntry(cfg, 'stale@example.com', { profileId: 'p1', status: 'idle' });
+  gpm.scheduleEngagement(cfg, 'stale@example.com', 'ENC-STALE', posted);
+  const calls = [];
+  const out = await engagement.runDueEngagements({
+    cfg,
+    bridge: {
+      getAccount: () => ({
+        email: 'stale@example.com', state: 'valid', city: 'San Francisco',
+        tz: 'America/Los_Angeles', sticky_proxy_id: 'expired-geo-key',
+      }),
+    },
+    proxies: { byId: () => { throw new Error('must not reuse stale pin directly'); } },
+    log: { info() {}, warn() {}, error() {}, debug() {} },
+    nowMs: Date.now(),
+    limit: 5,
+    deps: {
+      resolveProxy: async o => { calls.push(o); return { key: 'fresh-key', host: 'h', port: 1, u: 'u', p: 'p' }; },
+      openProfile: async () => ({ browser: { close: async () => {} }, session: {}, source: 'precheck' }),
+      lightActions: async () => ({}),
+    },
+  });
+  assert.equal(calls.length >= 1, true, 'resolver was called');
+  assert.equal(calls[0].account.email, 'stale@example.com');
+  assert.equal(out.done.length >= 1, true, JSON.stringify(out));
+  assert.equal(out.done[0].email, 'stale@example.com');
+});
+
+test('pipeline run is removed; pipeline status stays ledger-only', () => {
+  const { runCli } = require('./helpers');
+  const dir = tmpDir('pipeline-removed');
+  const res = runCli(['pipeline', 'run', '--accounts', 'x.txt', '--json', '--data', dir]);
+  assert.notEqual(res.status, 0);
+  assert.equal(res.json.ok, false);
+  assert.equal(res.json.code, 'USAGE_ERROR');
+  const st = runCli(['pipeline', 'status', '--json', '--data', dir]);
+  assert.notEqual(st.status, 0);
+  assert.equal(st.json.code, 'CONFIG_ERROR');
+});

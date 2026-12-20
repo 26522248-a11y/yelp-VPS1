@@ -22,11 +22,12 @@ recover item `RUNNING` sau crash và claim tuần tự. Observer đọc bucket �
 agent/
   bin/            cli.js (entrypoint duy nhất), daemon.js, scheduled-post.js, soak.js, alert.js
   src/cli/        args, commands, planCommands, context, output
-  src/engines/    execute.js, runner.js, observer.js, daemonEngine.js
+  src/engines/    execute.js, runner.js, observer.js, daemonEngine.js (wrapper mỏng quanh runner.js)
   src/state/      bridge.js (SQLite 4 bảng + kv + review_history), proxies.js, proxiesApi.js,
                   seed.js, importDone.js, legacy.js
   src/adapters/   yelp.js (facade), yelp/{browser,gql,dom}.js, mock.js (offline)
-  src/browser/    loginfarm.js, http.js, cookies.js, bw-blocklist.js (CDP + login qua net/pool)
+  src/browser/    loginfarm.js, http.js, cookies.js, bw-blocklist.js (CDP + login qua net/pool),
+                  gpmlogin.js, gpmloginProfiles.js, gpmloginEngagement.js, sessionSeed.js, humanize.js
   src/core/       config, errors, forensics, geo, lock, log, logger, policy, redact,
                   schema, util, genReview, sample, types, yelpCookieGeo (offline cookie geo)
   src/content/    timing.js (sampleTimeVisited)
@@ -111,7 +112,7 @@ node agent/bin/cli.js observe --report --json
 node agent/bin/cli.js precheck --accounts inbox.txt --limit 6 --workers 1 --chunk 6 --reveal --json
 node agent/bin/cli.js precheck --accounts inbox.txt --limit 500 --workers 5 --chunk 100 --json --timeout-ms 5400000
 node agent/bin/cli.js pipeline status --run <runId> --json
-# precheck lưu cookie local trong ledger; sau precheck ƯU TIÊN enrich-fast, KHÔNG mặc định pipeline run/validate
+# precheck lưu cookie local trong ledger; sau precheck ƯU TIÊN enrich-fast (pipeline run đã bỏ)
 
 # enrich nhanh không login: cookie offline + public user_details?userid=; fail tự fallback validate
 # precheck lấy userId từ /profile + upsert account valid (pass, profileUrl, session cookie) ngay khi chốt
@@ -123,10 +124,11 @@ node agent/bin/cli.js enrich-fast --precheck-run <runId> --accounts inbox.txt --
 node agent/bin/cli.js enrich-fast --email <e> --dry-run --json
 node agent/bin/cli.js enrich-fast --precheck-run <runId> --limit 500 --no-fallback --no-sheet --json
 
-# CHỈ khi chủ đích muốn nhánh validate (precheck -> validate -> sync Sheet).
+# CHỈ khi chủ đích muốn nhánh validate riêng (không dùng làm bước mặc định sau precheck).
 # Lưu ý: validate KHÔNG sinh geoProfile/currentLocation/inferredAddress -> cột K/L trên Sheet trống;
 # phải chạy enrich-fast sau đó hoặc profiles --reconcile-sheet để bù geo.
-node agent/bin/cli.js pipeline run --accounts inbox.txt --limit 500 --workers 5 --chunk 100 --concurrency 5 --json
+# (`pipeline run` đã bỏ; `pipeline status --run <runId>` chỉ đọc ledger precheck.)
+node agent/bin/cli.js validate --accounts inbox.txt --precheck-run <runId> --recheck --limit 500 --json
 
 # profile snapshot + Sheet: layout 13 cột A-M, status Sai pass/Valid/Used, sort vip>normal>Trắng
 node agent/bin/cli.js profiles --json

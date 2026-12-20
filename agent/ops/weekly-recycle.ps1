@@ -35,9 +35,9 @@ try {
   $code = Invoke-Cli "pause --reason weekly-recycle"
   if ($code -ne 0) { throw "pause command failed (exit $code); leaving service untouched" }
   if (-not (Test-Paused)) { throw "pause was not confirmed by status; leaving service untouched" }
-  # Give an in-flight review enough time to finish and commit (submit budget is
-  # 90s for browser transport; 2 minutes leaves headroom).
-  Start-Sleep -Seconds 120
+  # Give an in-flight review enough time to finish and commit (browserCreateMs
+  # is 150s plus GPMLogin start/journey; 4 minutes leaves headroom).
+  Start-Sleep -Seconds 240
   Restart-Service -Name $ServiceName -Force
   Start-Sleep -Seconds 15
   $resumeCode = Invoke-Cli "resume"

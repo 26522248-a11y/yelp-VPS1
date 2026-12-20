@@ -172,12 +172,12 @@ bucket/link sau observer. Telegram review events (`review_done`/`review_already`
   `link > 15%`; verdict `link/unable/error` không bao giờ map thành invalid.
 - `validate --precheck-run <runId>` inject cookie precheck vào CDP trước `/profile`; nếu
   session hợp lệ đánh dấu `authMode=cookie_reuse`, nếu không fallback login thường.
-- CLI `pipeline run` = precheck → **validate** (cookie_reuse/fallback login) chỉ queue valid →
-  sync Sheet; chỉ dùng khi chủ đích muốn nhánh validate, KHÔNG phải bước enrich mặc định sau
-  precheck (mặc định là `enrich-fast`, mục 11.2). `validate` chỉ lưu stats + session +
-  `home_address`, không sinh `geoProfile`/`currentLocation`/`inferredAddress` → cột K/L Sheet
-  trống nếu chỉ đi validate. `pipeline status` đọc ledger. Schema `user_version=13` (backup tự
-  động v12 trước migration).
+- Sau precheck, bước enrich mặc định là `enrich-fast` (mục 11.2); `pipeline run` đã bỏ.
+  `pipeline status --run <runId>` chỉ đọc ledger. `validate --precheck-run <runId>` vẫn dùng
+  cookie ledger (cookie_reuse/fallback login) khi chủ đích cần nhánh validate; nó chỉ lưu
+  stats + session + `home_address`, không sinh `geoProfile`/`currentLocation`/`inferredAddress`
+  → cột K/L Sheet trống nếu chỉ đi validate. Schema hiện tại `user_version=14` (backup tự động
+  trước mỗi migration).
 
 ## 11.2 Fast enrich không login (offline-first + public userid)
 

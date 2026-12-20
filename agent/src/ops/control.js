@@ -45,6 +45,9 @@ function startControl(opts) {
           pid: process.pid,
           uptimeSec: Math.round(process.uptime()),
           paused: !!(engine.paused || (bridge.isPaused && bridge.isPaused())),
+          concurrency: (() => {
+            try { return Number((engine.snapshot && engine.snapshot().concurrency) || 1) || 1; } catch (e) { return 1; }
+          })(),
           queueCounts: bridge.queueCounts ? bridge.queueCounts() : {},
           at: new Date().toISOString(),
         });

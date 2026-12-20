@@ -169,14 +169,14 @@ function validRowsFromLedger(ctx, opts = {}) {
   let rows;
   if (email) {
     if (runId) {
-      rows = ctx.bridge.db.prepare("SELECT email, cookie_json, run_id FROM precheck_results WHERE run_id=? AND lower(trim(email))=lower(trim(?)) AND verdict='valid' AND cookie_json IS NOT NULL ORDER BY id DESC").all(runId, email);
+      rows = ctx.bridge.db.prepare("SELECT email, cookie_json, run_id, cookie_saved_at FROM precheck_results WHERE run_id=? AND lower(trim(email))=lower(trim(?)) AND verdict='valid' AND cookie_json IS NOT NULL ORDER BY id DESC").all(runId, email);
     } else {
-      rows = ctx.bridge.db.prepare("SELECT email, cookie_json, run_id FROM precheck_results WHERE lower(trim(email))=lower(trim(?)) AND verdict='valid' AND cookie_json IS NOT NULL ORDER BY id DESC LIMIT 1").all(email);
+      rows = ctx.bridge.db.prepare("SELECT email, cookie_json, run_id, cookie_saved_at FROM precheck_results WHERE lower(trim(email))=lower(trim(?)) AND verdict='valid' AND cookie_json IS NOT NULL ORDER BY id DESC LIMIT 1").all(email);
     }
   } else if (runId) {
-    rows = ctx.bridge.db.prepare("SELECT email, cookie_json, run_id FROM precheck_results WHERE run_id=? AND verdict='valid' AND cookie_json IS NOT NULL ORDER BY id").all(runId);
+    rows = ctx.bridge.db.prepare("SELECT email, cookie_json, run_id, cookie_saved_at FROM precheck_results WHERE run_id=? AND verdict='valid' AND cookie_json IS NOT NULL ORDER BY id").all(runId);
   } else {
-    rows = ctx.bridge.db.prepare(`SELECT pr.email, pr.cookie_json, pr.run_id
+    rows = ctx.bridge.db.prepare(`SELECT pr.email, pr.cookie_json, pr.run_id, pr.cookie_saved_at
       FROM precheck_results pr
       JOIN (SELECT lower(trim(email)) AS k, MAX(id) AS mid FROM precheck_results
             WHERE verdict='valid' AND cookie_json IS NOT NULL GROUP BY lower(trim(email))) x ON pr.id=x.mid
@@ -188,7 +188,7 @@ function validRowsFromLedger(ctx, opts = {}) {
     const key = String(r.email || '').trim().toLowerCase();
     if (!key || seen.has(key)) continue;
     seen.add(key);
-    out.push({ email: String(r.email).trim(), cookieJson: r.cookie_json, runId: r.run_id });
+    out.push({ email: String(r.email).trim(), cookieJson: r.cookie_json, runId: r.run_id, cookieSavedAt: Number(r.cookie_saved_at || 0) });
   }
   return out;
 }
@@ -332,9 +332,16 @@ async function runFastEnrich(ctx, opts = {}) {
         try { cookies = cand.cookieJson ? JSON.parse(cand.cookieJson) : null; } catch (e) { cookies = null; }
         if (!cookies) throw new Error('cookie_missing');
         // Persist the precheck cookie jar as the account session so the Sheet
-        // "Phiên" column is filled without a login.
+        // "Phiên" column is filled without a login. A newer ledger capture
+        // replaces an older/absent DB cookie; a fresher DB login wins.
         const curCookies = account.session && Array.isArray(account.session.cookies) ? account.session.cookies : null;
-        if (Array.isArray(cookies) && cookies.length && (!curCookies || !curCookies.length)) {
+        const sessionSeedMod = require('../browser/sessionSeed');
+        const ledgerAt = Number(cand.cookieSavedAt || 0);
+        const curAt = Number(account.cookie_at || 0);
+        const sameCookies = !!(curCookies && curCookies.length
+          && sessionSeedMod.cookiesFingerprint(curCookies) === sessionSeedMod.cookiesFingerprint(Array.isArray(cookies) ? cookies : []));
+        if (Array.isArray(cookies) && cookies.length && !sameCookies
+            && (!curCookies || !curCookies.length || ledgerAt >= curAt)) {
           ctx.bridge.upsertAccount({
             email, session: { cookies, ua: null, ip: null, savedAt: new Date().toISOString() }, cookieAt: now(),
           });

@@ -1,11 +1,12 @@
 'use strict';
-// Long-lived worker. One process, one loop, concurrency = 1: claim a PENDING
-// item, run it through ExecuteEngine, persist the terminal outcome, sleep.
-// Pause is a kv row checked before every claim.
+// Long-lived daemon wrapper around Runner. The daemon and the one-shot CLI
+// share ONE execution loop (Runner): pool of posting.concurrency engines,
+// GPM login orphan cleanup, engagement tick, startup recovery, claim/backoff.
+// This class only owns the serve loop, pause/resume state and the snapshot
+// fields consumed by /health and housekeeping.
 
-const { sleep, jitter, now } = require('../core/util');
-const hygiene = require('../ops/hygiene');
-const { ExecuteEngine } = require('./execute');
+const { jitter, now } = require('../core/util');
+const { Runner } = require('./runner');
 
 class DaemonEngine {
   constructor(opts = {}) {
@@ -20,112 +21,169 @@ class DaemonEngine {
     this.paused = false;
     this.stopped = false;
     this.startedAt = now();
+    this.counters = { done: 0, already: 0, dead: 0, retry: 0, mutated: 0, errors: {} };
+    this.ticks = 0;
+    this.idleMs = Math.max(50, Number(opts.idleMs || ((this.cfg.timeouts && this.cfg.timeouts.idlePollMs) || 250) * 4));
+    this.runLimit = Math.max(1, Number(opts.runLimit || this.cfg.limits.default || 10));
+    this.guard = opts.guard;
+    this._wakeResolve = null;
+    this._onAbort = null;
     this.slots = { execute: 1 };
     this.maxSlots = { execute: 1 };
-    this.counters = { done: 0, already: 0, dead: 0, retry: 0, mutated: 0, errors: {} };
-    this.engine = null;
-    this.adapter = null;
-    this.ticks = 0;
+    this.runner = this._makeRunner();
   }
 
-  setSlots(kind, n) {
-    this.slots[kind] = Math.max(0, Math.min(1, Number(n)));
-  }
-
-  _ensureEngine() {
-    if (this.engine) return this.engine;
-    this.adapter = this.adapterFactory();
-    this.engine = new ExecuteEngine({
-      cfg: this.cfg, bridge: this.bridge, adapter: this.adapter, proxies: this.proxies,
-      forensics: this.forensics, log: this.log, offline: this.offline, signal: this.signal,
+  _makeRunner() {
+    return new Runner({
+      cfg: this.cfg,
+      bridge: this.bridge,
+      adapterFactory: this.adapterFactory,
+      proxies: this.proxies,
+      forensics: this.forensics,
+      log: this.log,
+      cleanup: null,
+      signal: this.signal,
+      offline: this.offline,
+      pauseCheck: () => this.paused || this.stopped,
     });
-    return this.engine;
   }
 
-  _close() {
-    try { if (this.engine) this.engine.abort(); } catch (e) { /* ignore */ }
-    try { if (this.engine) this.engine.close(); } catch (e) { /* ignore */ }
-    try { if (this.adapter) this.adapter.close(); } catch (e) { /* ignore */ }
-    this.engine = null;
-    this.adapter = null;
+  setConfig(cfg) {
+    this.cfg = cfg;
+    if (this.runner) this.runner.cfg = cfg;
+  }
+
+  // Kept for API compatibility with older housekeeping/snapshot callers; the
+  // real worker count is cfg.posting.concurrency (Runner pool).
+  setSlots(kind, n) {
+    this.slots[kind] = Math.max(0, Math.min(16, Number(n)));
+  }
+
+  _concurrency() {
+    if (this.offline) return 1;
+    return Math.max(1, Math.min(16, Math.floor(Number((this.cfg.posting && this.cfg.posting.concurrency) || 1))));
+  }
+
+  _mergeCounters(outcome) {
+    if (!outcome) return;
+    const c = this.counters;
+    c.done += Number(outcome.done || 0);
+    c.already += Number(outcome.already || 0);
+    c.dead += Number(outcome.dead || 0);
+    c.retry += Number(outcome.retry || 0);
+    c.mutated += Number(outcome.mutated || 0);
+    for (const [code, n] of Object.entries(outcome.errors || {})) {
+      c.errors[code] = (c.errors[code] || 0) + Number(n || 0);
+    }
   }
 
   pause() {
     this.paused = true;
-    this._close();
     this.log.info('engine_paused', {});
   }
 
-  resume() { this.paused = false; this.log.info('engine_resumed', {}); }
+  resume() {
+    this.paused = false;
+    this.log.info('engine_resumed', {});
+  }
 
   stop(reason = 'signal') {
     if (this.stopped) return;
     this.stopped = true;
-    this._close();
+    try { this.runner.abort(); } catch (e) { /* ignore */ }
+    if (this._wakeResolve) { try { this._wakeResolve(); } catch (e) { /* ignore */ } }
     this.log.info('engine_stop', { reason });
   }
 
-  _record(res) {
-    if (!res) return;
-    if (res.code && res.code !== 'OK') this.counters.errors[res.code] = (this.counters.errors[res.code] || 0) + 1;
-    if (res.state === 'DONE') {
-      this.counters.done++;
-      if (res.verdict === 'already') this.counters.already++;
-    } else if (res.state === 'DEAD') {
-      this.counters.dead++;
-    } else {
-      this.counters.retry++;
-    }
-    if (res.mutated) this.counters.mutated++;
+  _cycle(limit = this.runLimit) {
+    return this.runner.run({
+      cmd: 'daemon',
+      limit,
+      lock: false,
+      guard: this.guard,
+      budgetMs: Math.max(1000, Number((this.cfg.timeouts && this.cfg.timeouts.commandMs) || 120000)),
+    });
   }
 
-  // One unit of work. Exposed so tests can drive it without a running loop.
+  // One item for tests/inspection; the daemon loop uses _cycle(runLimit).
   async step() {
     if (this.stopped || this.paused) return null;
     if (this.signal && this.signal.aborted) return null;
     if (this.bridge.isPaused()) return null;
-    const item = this.bridge.claim({});
-    if (!item) return null;
-    let res;
-    try {
-      res = await this._ensureEngine().runJob(item);
-    } catch (e) {
-      this.log.error('daemon_engine_crash', { id: item.id, err: String(e.message || e).slice(0, 240) });
-      try { this.bridge.retry(item.id, { code: e.code || 'UNKNOWN_ERROR', message: String(e.message || e), nextRunAt: now() + 2000 }); } catch (x) { /* ignore */ }
-      res = { id: item.id, state: 'PENDING', code: e.code || 'UNKNOWN_ERROR', mutated: false };
-    }
-    this.ticks++;
-    this._record(res);
-    if (this.cfg.worker.recycleAfter > 0 && this.ticks % this.cfg.worker.recycleAfter === 0) this._close();
-    return { kind: 'execute', res };
+    const outcome = await this._cycle(1);
+    this._mergeCounters(outcome);
+    if (!outcome || !outcome.processed) return null;
+    this.ticks += Number(outcome.processed || 0);
+    return { kind: 'execute', outcome };
+  }
+
+  _sleep(ms) {
+    return new Promise(resolve => {
+      let finished = false;
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        if (this._onAbort && this.signal && typeof this.signal.removeEventListener === 'function') {
+          try { this.signal.removeEventListener('abort', this._onAbort); } catch (e) { /* ignore */ }
+        }
+        this._onAbort = null;
+        if (this._wakeResolve === finish) this._wakeResolve = null;
+        resolve();
+      };
+      const timer = setTimeout(finish, Math.max(0, ms));
+      if (timer.unref) timer.unref();
+      this._wakeResolve = finish;
+      this._onAbort = finish;
+      if (this.signal && typeof this.signal.addEventListener === 'function') {
+        try { this.signal.addEventListener('abort', finish, { once: true }); } catch (e) { /* ignore */ }
+      }
+    });
   }
 
   async run() {
     try {
-      this.bridge.recoverRunning();
-      try { hygiene.pruneRuntimeFiles(this.cfg, { log: this.log }); } catch (e) { /* best effort */ }
       while (!this.stopped && !(this.signal && this.signal.aborted)) {
         if (this.paused || this.bridge.isPaused()) {
-          await sleep(jitter(Math.max(200, Number(this.cfg.timeouts.idlePollMs) * 4), 0.3), this.signal || undefined).catch(() => {});
+          await this._sleep(jitter(Math.max(200, Math.min(this.idleMs, 2000)), 0.3));
           continue;
         }
-        const did = await this.step();
-        if (!did) await sleep(jitter(Math.max(200, Number(this.cfg.timeouts.idlePollMs)), 0.4), this.signal || undefined).catch(() => {});
+        let outcome = null;
+        try {
+          outcome = await this._cycle();
+          this._mergeCounters(outcome);
+          if (outcome) this.ticks += Number(outcome.processed || 0);
+        } catch (e) {
+          this.log.error('daemon_cycle_error', { err: String((e && e.message) || e).slice(0, 240) });
+          await this._sleep(jitter(this.idleMs, 0.3));
+          continue;
+        }
+        if (this.stopped || (this.signal && this.signal.aborted)) break;
+        if (outcome && outcome.stopped === 'signal') break;
+        // Idle / deferred / paused / transient stop: back off before the next
+        // cycle (so stopOrphans + engagement are not hammered on every poll).
+        // A full limit (`budget`) or clean drain loops immediately.
+        if (!outcome || outcome.processed === 0 || outcome.stopped === 'paused'
+            || outcome.stopped === 'timeout' || outcome.stopped === 'infra_failures') {
+          await this._sleep(jitter(this.idleMs, 0.3));
+        }
       }
     } finally {
-      this._close();
+      try { this.runner._removeSignals(); } catch (e) { /* ignore */ }
     }
     return this.snapshot();
   }
 
   snapshot() {
+    const concurrency = this._concurrency();
     return {
       pid: process.pid,
       startedAt: new Date(this.startedAt).toISOString(),
       uptimeSec: Math.round((now() - this.startedAt) / 1000),
       paused: this.paused || this.bridge.isPaused(),
-      slots: { ...this.slots },
-      maxSlots: { ...this.maxSlots },
+      concurrency,
+      slots: { execute: concurrency },
+      maxSlots: { execute: concurrency },
       counters: this.counters,
       queueCounts: this.bridge.queueCounts(),
     };

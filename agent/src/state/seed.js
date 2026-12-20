@@ -188,12 +188,16 @@ class Seeder {
     try {
       // history is permanent while items are archived after 30 days: a
       // cross-metro review must not become "unused" again when its row ages out.
+      // UNION on (target, city) dedupes the one review that exists in BOTH
+      // tables while still counting two different targets in the same metro.
       const rows = this.bridge.db.prepare(`
-        SELECT t.city AS city FROM items i JOIN targets t ON t.alias=i.target
-        WHERE i.account=? AND i.state='DONE'
-        UNION ALL
-        SELECT t.city AS city FROM review_history h JOIN targets t ON t.alias=h.target
-        WHERE h.account=? AND h.verdict='created'
+        SELECT city FROM (
+          SELECT i.target AS target, t.city AS city FROM items i JOIN targets t ON t.alias=i.target
+          WHERE i.account=? AND i.state='DONE'
+          UNION
+          SELECT h.target AS target, t.city AS city FROM review_history h JOIN targets t ON t.alias=h.target
+          WHERE h.account=? AND h.verdict='created'
+        )
       `).all(String(email), String(email));
       return rows.filter(r => { const st = policy.metroState(r.city); return st && st !== home; }).length;
     } catch (e) { return 1; }
@@ -424,14 +428,13 @@ class Seeder {
         })
         .filter(({ a, rank, ipBlocked }) => {
           if (ipBlocked) return false;
-          // Strict metro rule: only accounts in the same metro as the target.
-          if (strictMetro && rank !== 0) return false;
           if (blockThin && !allowSmallTarget) {
             // Thin page: only a seasoned same-metro account, unless the
             // operator explicitly allowed a small target for this run.
             if (Number(a.review_count || 0) < 5) return false;
             if (rank !== 0) return false;
           }
+          // Strict metro rule: only accounts in the same metro as the target.
           if (strictMetro) return rank === 0;
           return rank < 2 || (allowCross && (!fragile || allowCrossSmall) && !assignedAccounts.has(a.email) && (crossDone.get(a.email) || 0) < 1);
         })
