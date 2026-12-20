@@ -332,7 +332,10 @@ class Seeder {
       if (policy.BLOCKED_STATE.test(String(a.state || ''))) continue;
       // Same cooldown function the action engine calls; no second threshold.
       if (policy.accountCooldownWait({ cfg: this.cfg, account: a, nowMs: now(), bridge: this.bridge }) > 0) { skipped.cooldown++; continue; }
-      if (!a.city || !a.tz || !a.sticky_proxy_id) { skipped.geoUnpinned++; continue; }
+      // GPMLogin posting auto-pins a metro-matching proxy at run time, so a
+      // valid account with city+tz does not need a pre-existing sticky proxy.
+      const gpmNoPinOk = !this.cfg.offline && !!(this.cfg.posting && this.cfg.posting.driver === 'gpmlogin') && /^valid$/i.test(String(a.state || ''));
+      if (!a.city || !a.tz || (!a.sticky_proxy_id && !gpmNoPinOk)) { skipped.geoUnpinned++; continue; }
       pool.push(a);
     }
     const validRank = a => (/valid/i.test(String(a.state || '')) ? 0 : 1);

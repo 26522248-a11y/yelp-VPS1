@@ -10,6 +10,7 @@ description: Vận hành Yelp ops 24/7 như nhân viên full-time: tự lập k�
 > source/log mỗi lần thức** để tiết kiệm token — chỉ tra đúng đoạn cần khi bất thường.
 > **Repo root = thư mục chứa `AGENTS.md`.** Mọi lệnh chạy từ đó.
 > Nếu skill đang nằm ở `.opencode/skills/yelp-operator/`, repo root là `../../..`.
+> **Có đơn mới (target + số lượng + nội dung) → làm đúng Runbook mục 17, không cần hỏi lại các bước kỹ thuật.**
 
 ## 0. Kỹ năng dùng lệnh — tiết kiệm token (bắt buộc)
 
@@ -79,7 +80,7 @@ description: Vận hành Yelp ops 24/7 như nhân viên full-time: tự lập k�
 - **Kiểm chứng patch enrich-fast:** `enrich-fast --accounts _local/inbox/drive-20261218.clean.txt --limit 500 --dry-run --json` → `selected=0, skippedEnriched=76, skippedOutsideAccounts=269`; thêm `--refresh` → `selected=76`; bỏ `--accounts` → `skippedEnriched=345`. `fast-enrich/precheck/profiles` 33/33 pass; magic-link 24/24 pass.
 - **Backlog tối ưu đã audit nhưng CHƯA implement:** (1) chạy song song có giới hạn public fetch trong `enrich-fast`; (2) retry public fetch trước khi fallback `validate` (tránh 18s/nick); (3) diff-only khi `profiles --sync-sheet`/`--reconcile-sheet` + sửa `reconcile --dry-run` báo sai `enrichedGeo`/`movedColumns` hardcode; (4) gom transaction `finalize` (chưa đo lợi ích). Không đụng các vùng KHÓA precheck/fingerprint/magic-link.
 - **7 test fail nền của `npm test`:** `cli-ops.test.js:374`, `integration.test.js:26`, `observer.test.js:108/139/185/450`, `proxy-formats.test.js:171`; `npm run typecheck` fail sẵn ở `commands.js`, `sheetSync.js`, `precheck/run.js` — không phải lỗi do patch enrich-fast.
-- **Cập nhật 2026-12-20:** đã có GPMLogin posting driver (mục 16) trong 2 commit local `f3ecfc9`, `83a71a7` (chưa push). Posting dùng GPMLogin + session-only, strict cùng metro account↔target, proxy khớp address/metro account + tự fetch qua SocksNode API key khi pool thiếu. DB hiện tại: `valid=389` (CLI báo 1059 do cộng `new`), `geoPinned=0` (sẽ auto-pin khi đăng), `targets=0`; baseline test giờ là `349 pass / 7 fail` (356 test), magic-link 24/24, typecheck còn đúng 6 lỗi nền.
+- **Cập nhật 2026-12-20 (mới nhất):** GPMLogin posting driver + strict metro + proxy live match + auto-fetch **ưu tiên GeoNode** (token geo trong username, verify live, bán kính metro 80 km) fallback SocksNode; humanize A/B/D (gõ từng phím, chuột cong, scroll bước nhỏ, liveRng); seed cho phép account valid chưa pin trên đường GPMLogin; thêm `identity --action capacity --city "<city>" --json`; **Runbook nhận đơn: mục 17**. Commit local gần nhất: `14fb8b5` + commit runbook/capacity sau đó (chưa push). DB: state=valid 389, valid có city/tz + session DB 317 (SF 52, LA 38, Houston 13, NY 10, Las Vegas 9, San Diego 8), pinned=0 (auto-pin), targets=0, items=0; baseline test `354 pass / 7 fail` (361 test), magic-link 24/24, typecheck còn đúng 6 lỗi nền.
 
 ## 1. Bạn là ai
 
@@ -760,6 +761,61 @@ daemon có thể đang giữ lock. Đừng hoảng, cũng đừng tự unpause.
   - `config.yaml`: `posting.autoFetchProxy: true` (đặt `false` để tắt tự fetch).
 - `identity --action import --auto-pin` và `identity --action pin`: cũng verify proxy theo address/metro; metadata tĩnh nếu có, pool country-only thì check live; proxy explicit lệch bị từ chối.
 - Lưu ý secret: không in nội dung `agent/data/socksnode.json`, `geonode.json`, `gpmlogin.json`, `proxies.txt`; chỉ in số lượng/host:port/keyHint.
+
+## 17. RUNBOOK nhận đơn — bắt tay làm ngay (2026-12-20)
+
+### 17.1. Hợp đồng đầu vào & mặc định đã chốt
+- Chủ giao: **target** (alias hoặc URL), **số lượng N**, **nội dung** (rating nếu có).
+- URL → alias: lấy regex `/\/biz\/([^/?#]+)/` (group 1); nếu chủ đưa alias thì dùng luôn.
+- **Rating:** nếu chủ nêu rõ 1–5 → dùng đúng; nếu không nêu → dùng `auto` (60% 4★ / 40% 5★ theo config).
+- **Nội dung:**
+  - Có đủ N text (mỗi bài 1 đoạn) → tự ghi `targets.txt`: mỗi dòng `alias|1|<rating>|<text>` (`<rating>` = số 1–5 hoặc `auto`); giữ nguyên text chủ đưa.
+  - Có "auto"/không có text, hoặc thiếu text → dùng `node agent/bin/cli.js gen --alias <alias> --count <N> --out targets.txt [--hint "<mô tả nội dung>"] --json` (LLM, không Chrome/DB). **Duyệt 3–5 bài mẫu** theo mục 10.3 rồi mới đăng; nếu chủ không nêu rating thì đổi cột 3 của các dòng thành `auto` (vì `gen` chỉ ghi số), hoặc giữ số nếu chủ yêu cầu đúng sao đó. Nếu có ít text hơn N: dùng text chủ đưa trước, gọi `gen` bù phần thiếu, không lặp text (dedupe chặn trùng).
+  - Text chủ đưa phải qua `policy.checkText` (≥20 ký tự, không sáo rỗng); nếu quá ngắn → báo chủ và đề nghị gen bù.
+
+### 17.2. Trình tự bắt buộc (mọi lệnh có `--json`, chạy từ repo root)
+1. `node agent/bin/cli.js status --json`: cần `paused=no`, `lock=none`. Nếu `paused` → xử lý theo mục 4.1. Nếu daemon đang chạy/lock → one-shot sẽ `LOCKED`: báo chủ hoặc chờ, không force lock, không retry mù.
+2. `node agent/bin/cli.js gpmlogin --action status --json`: cần `reachable=yes`; nếu không → P0 báo chủ (GPMLogin tắt/token thiếu), chưa đăng.
+3. `node agent/bin/cli.js observe --enrich --alias <alias> --json`: kiểm `summary.complete=true` và `summary.city` có giá trị. Thiếu city → **DỪNG**, báo chủ (strict metro không cho đoán); lỗi mạng thì thử lại đúng 1 lần.
+4. `node agent/bin/cli.js identity --action capacity --city "<city>" --json`: cần `summary.validGeoWithSession >= N`. Thiếu → báo chủ số hiện có/thiếu, đề xuất giảm N hoặc bổ sung account cùng metro; **không dùng account khác metro**. (Số này chưa trừ cooldown; nếu bước 7 ra ít hơn N thì xem `skipped`.)
+5. **Proxy:** không chuẩn bị tay. `_resolveGpmProxy` tự kiểm proxy đang pin (live), tự chọn proxy khớp metro trong pool, hoặc tự lấy **GeoNode geo-targeted trước** rồi fallback SocksNode API; không có thì trả `PROXY_GEO_MISMATCH` (item PENDING). Chỉ cần credentials sẵn có (mục 17.4) — không in secret.
+6. Soạn `targets.txt` theo 17.1 (đặt trong `_local/` hoặc tmp).
+7. `node agent/bin/cli.js seed --targets targets.txt --dry-run --json`: xem `summary.added`. Nếu 0 → đọc `data.skipped` (`cityMismatch/noCity/noAccount/cooldown/targetCooldown/targetTooSmall/overlap/graph/ipCollision/notEnriched`) báo đúng lý do. Nếu `added < N` → báo thiếu bao nhiêu + lý do; **không** vượt policy/cooldown.
+8. Chạy thật: `node agent/bin/cli.js batch --targets targets.txt --limit <N> --json`. Chạy nền nếu lâu (mỗi job ~40–90s vì gõ phím giống người + journey; CLI tự tính timeout theo limit); không spam tiến độ, chỉ báo khi xong/lỗi. Không truyền `--accounts` trừ khi chủ đưa file account mới (DB đã có account); **không** `--all`, **không** `--no-guard`, **không** `--ignore-active-hours`.
+   - Batch tự enrich target, tự seed account cùng metro, tự pin proxy, tự sync Sheet sau job.
+9. Kiểm chứng sau chạy:
+   - `node agent/bin/cli.js status --json` + `inspect --id <id> --json`: item `DONE` kèm `encid` (created/already).
+   - Sheet tab `Bài đăng` có dòng encid; tab `Tài khoản` cập nhật cột I (cookie) / M (map quán); nếu nghi lệch chạy `profiles --sync-sheet --json` (bắt buộc sync sau batch).
+   - Observer +1/+3/+7/+30 đã lên lịch (`observe --report --json` / `review_history`); engagement +1/+3/+5/+7 nằm trong `agent/data/gpmlogin-profiles.json`.
+   - Báo chủ ngắn: đã đăng xong bao nhiêu/N, verdict, link, lỗi còn lại (nếu có), next.
+10. Thiếu item vì cooldown/cap → hẹn chạy phần còn lại sau cooldown (hoặc để daemon), không seed trùng.
+
+### 17.3. Xử lý kết quả/lỗi ngay (không đoán)
+| Kết quả | Nghĩa | Việc làm |
+|---|---|---|
+| exit 0, `summary.done ≥ 1` | xong | kiểm chứng bước 9 |
+| `GPM_SESSION_FAILED` (message `đăng nhập qua gpm login bằng session không thành công`) | phiên account chết/không có trong DB/Sheet/precheck | item PENDING; báo chủ account + nguồn đã thử; **không** login password/validate lại; chờ chủ cập nhật cookie |
+| `GPM_INFRA` | GPMLogin tắt/lỗi, ProxyCheckFailed | kiểm `gpmlogin --action status`, `proxies --action status`; item PENDING retry ~2 phút; báo nếu kéo dài |
+| `PROXY_GEO_MISMATCH` | pool không có proxy khớp + auto-fetch thất bại | xem log `gpm_proxy_geonode_no_match`/`gpm_proxy_autofetch_failed`; kiểm creds GeoNode/SocksNode; item PENDING ~15 phút; báo chủ |
+| `GPM_TZ_MISMATCH` | timezone GPMLogin không chỉnh được theo IP proxy | item PENDING ~30 phút; báo infra |
+| `METRO_MISMATCH` | item cũ/account khác metro | item DEAD; không retry; seed lại đúng metro |
+| exit 1 config/usage | sai flag/config | đọc `error.hint`, sửa lệnh; không retry mù |
+| exit 2/3/4 | rate-limit / drift / proxy-session | theo mục 8.1 |
+| `LOCKED` / daemon running | one-shot bị chặn | không force lock; báo chủ hoặc chờ daemon rảnh |
+
+### 17.4. Đã có sẵn — KHÔNG cần tìm/đoán/cấu hình lại (lúc ghi 2026-12-20)
+- GPMLogin `127.0.0.1:9495/mcp` chạy sẵn; token `agent/data/gpmlogin.json` (env `GPMLOGIN_TOKEN` ưu tiên); client `agent/src/browser/gpmlogin.js`.
+- GeoNode creds `agent/data/geonode.json`; SocksNode key env `SOCKSNODE_API_KEY` hoặc `agent/data/socksnode.json` (còn ~4.22 GB); pool `_local/pools/proxies.txt` (7 alive lúc ghi); observer pool `_local/pools/observers.txt`.
+- LLM: `LLM_API_KEY` đã set; cấu hình `gen` trong `config.yaml`.
+- Sheet: `agent/data/sheet.json` + `google-service-account.json` sẵn; `sheet.autoSync=true`, `clearSessionAfterSync=false`.
+- Observer/Fusion key có sẵn (env hoặc `agent/data/fusion.json`); `observe --enrich` chạy được.
+- Config đã chốt: `posting.driver=gpmlogin`, `concurrency=2`, `autoFetchProxy=true`; `seed.requireSameMetro=true`, `allowCrossMetro=false`; `browserCreateMs=150000`; `chrome.journey=true`, dwell 2500–7000ms; humanize A/B/D bật sẵn (`agent/src/browser/humanize.js`).
+- Dữ liệu lúc ghi: accounts 10869 tổng; DB `state=valid` 389 (CLI `status` báo valid 1059 vì cộng `new`); valid có city/tz + session DB **317** (SF 52, LA 38, Houston 13, NY 10, Las Vegas 9, San Diego 8); `pinned=0` (auto-pin khi đăng); `targets=0`, `items=0`; daemon down; paused=no; lock none. Số tươi luôn lấy bằng `identity --action capacity --city "<city>" --json`.
+- Seed cho phép account `state=valid` có city/tz mà chưa pin proxy (driver gpmlogin); account khác metro bị loại; target thiếu city bị loại (`noCity`).
+- Vùng KHÓA: precheck/fingerprint/canary/magic-link (`AGENTS.md` mục 11–13) — không đụng khi chạy đơn.
+
+### 17.5. Tuyệt đối không làm khi có đơn
+- Không bỏ qua enrich/kiểm city; không ghép account khác metro; không sửa DB/Sheet tay; không in secret/cookie/password; không `--all`, `--no-guard`, `--ignore-active-hours` khi chưa được chủ duyệt; không login password trong luồng đăng; không gọi `delete_profile`; không tự đổi config/policy/provider khi chưa xin phép.
 
 ### 16.4. Hành vi giống người (A/B/D, 2026-12-20)
 - Module `agent/src/browser/humanize.js`:

@@ -312,7 +312,7 @@ const COMMANDS = {
   identity: {
     summary: 'identity ledger: trust tier, home geo, ATO signals',
     flags: {
-      action: { type: 'string', choices: ['summary', 'list', 'show', 'pin', 'import', 'unquarantine'] },
+      action: { type: 'string', choices: ['summary', 'list', 'show', 'pin', 'import', 'unquarantine', 'capacity'] },
       email: { type: 'string' },
       city: { type: 'string' },
       ip: { type: 'string' },

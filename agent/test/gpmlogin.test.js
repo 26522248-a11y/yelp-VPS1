@@ -314,6 +314,32 @@ test('execute._resolveGpmProxy auto-pins a matching proxy and replaces a mismatc
   } finally { bridge.close(); }
 });
 
+test('Seeder allows a valid same-metro account without pinned proxy on the GPMLogin path; capacity CLI counts it', () => {
+  const { Seeder, inlineTarget } = require('../src/state/seed');
+  const { runCli, pinTarget, HOURS, TEXT } = require('./helpers');
+  const dir = tmpDir('gpm-seed-nopin');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertAccount({
+      email: 'nopin@example.com', pass: 'p', state: 'valid', city: 'San Francisco', tz: 'America/Los_Angeles', locale: 'en-US',
+      session: { cookies: [{ name: 'zss', value: 'v', domain: '.yelp.com', path: '/', expires: Date.now() + 86400000 }] },
+    });
+    bridge.upsertTarget({ alias: 'biz-nopin', biz: 'BIZ-NP', name: 'NP', city: 'San Francisco', tz: 'America/Los_Angeles', hoursJson: HOURS, reviewCount: 200, category: 'Cafe' });
+    const cfg = loadConfig({ dataDir: dir });
+    assert.equal(cfg.posting.driver, 'gpmlogin');
+    const seeder = new Seeder({ cfg, bridge, log: { info() {}, warn() {}, debug() {} } });
+    const plan = seeder.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-nopin', TEXT)], limit: 1 });
+    assert.equal(plan.items, 1, JSON.stringify(plan.skipped));
+    assert.equal(plan.sample[0].account, 'nopin@example.com');
+    bridge.close();
+    // Capacity CLI reports the unpinned valid account with session in that metro.
+    const cap = runCli(['identity', '--action', 'capacity', '--city', 'San Francisco', '--data', dir, '--json']);
+    assert.equal(cap.status, 0, cap.stderr);
+    assert.equal(cap.json.data.withSession >= 1, true);
+    assert.equal(cap.json.data.pinned, 0);
+  } finally { try { bridge.close(); } catch (e) { /* already closed */ } }
+});
+
 test('openProfileForPosting: no session source reports exact message and never opens a browser', async () => {
   const dir = tmpDir('gpm-nosession');
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});

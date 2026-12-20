@@ -225,6 +225,52 @@ async function cmdIdentity(ctx) {
     return ok({ accounts: counts.total, valid: counts.valid, geoPinned: Number(rows.n || 0), mode: 'accounts' }, { ...counts, geoPinned: Number(rows.n || 0) });
   }
 
+  if (action === 'capacity') {
+    // Order-planning helper (read-only): how many valid accounts have geo
+    // (city/tz) and a live-looking DB session, globally or in one target metro.
+    const policy = require('../core/policy');
+    const wantCity = f.city ? String(f.city).trim() : '';
+    const hasSession = r => {
+      try {
+        const j = r.session_json ? JSON.parse(r.session_json) : null;
+        return !!(j && Array.isArray(j.cookies) && j.cookies.some(c => (c.name === 'zss' || c.name === 'ys') && c.value));
+      } catch (e) { return false; }
+    };
+    const rows = ctx.bridge.db.prepare("SELECT email,state,city,tz,locale,metro,sticky_proxy_id,review_count,age_days,class,session_json FROM accounts WHERE state='valid'").all();
+    const hasGeo = r => !!(r.city && r.tz);
+    const matched = rows.filter(r => hasGeo(r) && (!wantCity || policy.sameArea(r.city, wantCity)));
+    const withSess = matched.filter(hasSession);
+    const byCity = new Map();
+    for (const r of rows.filter(x => hasGeo(x) && hasSession(x))) {
+      const m = findMetro(r.city);
+      const key = m ? m.city : String(r.city);
+      const o = byCity.get(key) || { city: key, accounts: 0, withReviews: 0 };
+      o.accounts++;
+      if (Number(r.review_count || 0) > 0) o.withReviews++;
+      byCity.set(key, o);
+    }
+    const topCities = [...byCity.values()].sort((a, b) => b.accounts - a.accounts || a.city.localeCompare(b.city)).slice(0, 20);
+    const pinned = matched.filter(r => !!r.sticky_proxy_id).length;
+    return ok(
+      {
+        action: 'capacity', city: wantCity || null,
+        validGeo: matched.length, validGeoWithSession: withSess.length,
+        withReviews: withSess.filter(r => Number(r.review_count || 0) > 0).length,
+        pinned,
+      },
+      {
+        city: wantCity || null,
+        matchedGeo: matched.length,
+        withSession: withSess.length,
+        withReviews: withSess.filter(r => Number(r.review_count || 0) > 0).length,
+        pinned,
+        topCities,
+        note: 'withSession counts DB session cookies only (Sheet column I fallback is not counted).',
+      },
+      ['node agent/bin/cli.js identity --action list --limit 50 --json'],
+    );
+  }
+
   if (action === 'list') {
     const rows = ctx.bridge.db.prepare('SELECT email,state,city,tz,locale,metro,sticky_proxy_id,review_count,age_days,hidden_rate,strikes,link_attempts,last_action_at,last_review_at FROM accounts ORDER BY email LIMIT ?')
       .all(Math.max(1, Number(f.limit || 50)));
