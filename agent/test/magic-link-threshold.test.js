@@ -314,11 +314,12 @@ test('mint resets before execute, fails fast on callbacks, allows >=12s first mi
   assert.ok(mint.includes("window.hcaptcha.reset(w)"), 'reset before execute');
   assert.ok(mint.includes('var ep=window.hcaptcha.execute(w);'));
   assert.ok(mint.indexOf('window.hcaptcha.reset(w)') < mint.indexOf('window.hcaptcha.execute(w)'), 'reset must precede execute');
-  assert.match(mint, /ep\.then\(function\(d\)\{ if\(d && d\.response\) window\.__fcTok=d\.response; \}\)\.catch\(function\(e\)\{ window\.__fcErr=/);
-  assert.ok(mint.includes('else if(window.__fcErr){ clearInterval(iv); fin(\'\'); }'));
+  assert.match(mint, /ep\.then\(function\(d\)\{ if\(d && d\.response\) window\.__fcTok=d\.response; \}\)\.catch\(function\(e\)\{ window\.__hcErr=/);
+  assert.ok(mint.includes('else if(window.__hcErr){ clearInterval(iv); fin(\'\'); }'));
   assert.ok(mint.includes('else if(n>60){ clearInterval(iv); fin(\'\'); }'));
   assert.match(mint, /\},200\);/);
   assert.ok(!/n\s*>\s*(?:35|40|50)\b/.test(mint), 'mint cap must stay >= 12s (n>60 at 200ms)');
+  assert.ok(!workerSrc.includes('__fcErr'), 'page-global __fcErr is soft-blocked by Yelp/DataDome; use __hcErr');
   // Widget callbacks must all exist.
   const renderStart = w.indexOf('window.hcaptcha.render(d,{sitekey:');
   assert.ok(renderStart > 0);

@@ -368,7 +368,7 @@ const lanes = HOSTS.map((host, idx) => ({
       }
       var d=document.createElement('div'); d.id='__fcap'; d.style.display='none';
       document.body.appendChild(d);
-      try { window.__wid=window.hcaptcha.render(d,{sitekey:'${SITEKEY}',size:'invisible',callback:function(t){window.__fcTok=t;window.__fcErr='';},'error-callback':function(){window.__fcErr='error';},'expired-callback':function(){window.__fcErr='expired';},'timeout-callback':function(){window.__fcErr='timeout';}}); }
+      try { window.__wid=window.hcaptcha.render(d,{sitekey:'${SITEKEY}',size:'invisible',callback:function(t){window.__fcTok=t;window.__hcErr='';},'error-callback':function(){window.__hcErr='error';},'expired-callback':function(){window.__hcErr='expired';},'timeout-callback':function(){window.__hcErr='timeout';}}); }
       catch(e){ return 'err:'+e.message; }
       window.__own=true; window.__fcReady=true;
       return 'own:'+window.__wid;
@@ -383,13 +383,13 @@ const lanes = HOSTS.map((host, idx) => ({
     if(!w){ res(''); return; }
     var done=false;
     function fin(t){ if(!done){ done=true; res(t||''); } }
-    window.__fcTok=''; window.__fcErr='';
+    window.__fcTok=''; window.__hcErr='';
     try {
       var ta=document.querySelector('textarea[name=h-captcha-response],input[name=h-captcha-response]');
       if(ta) ta.value='';
       try { window.hcaptcha.reset(w); } catch(e) {}
       var ep=window.hcaptcha.execute(w);
-      if(ep && typeof ep.then==='function'){ ep.then(function(d){ if(d && d.response) window.__fcTok=d.response; }).catch(function(e){ window.__fcErr=String(e||'reject').slice(0,40); }); }
+      if(ep && typeof ep.then==='function'){ ep.then(function(d){ if(d && d.response) window.__fcTok=d.response; }).catch(function(e){ window.__hcErr=String(e||'reject').slice(0,40); }); }
     } catch(e){ fin(''); return; }
     var n=0;
     var iv=setInterval(function(){
@@ -398,7 +398,7 @@ const lanes = HOSTS.map((host, idx) => ({
       if(!t){ try { t=window.hcaptcha.getResponse(w)||''; } catch(e){} }
       if(!t){ var el=document.querySelector('textarea[name=h-captcha-response],input[name=h-captcha-response]'); if(el) t=el.value||''; }
       if(t){ clearInterval(iv); fin(t); }
-      else if(window.__fcErr){ clearInterval(iv); fin(''); }
+      else if(window.__hcErr){ clearInterval(iv); fin(''); }
       else if(n>60){ clearInterval(iv); fin(''); }
     },200);
   })`);

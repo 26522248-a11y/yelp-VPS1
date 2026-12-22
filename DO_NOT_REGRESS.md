@@ -80,7 +80,7 @@ cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
   cũng route noise/link/unable → reject session ngay (`canary_route_noise` / `canary_not_clean`) sau tối đa
   2 POST, không reload. Trước đây burned exit tốn 8 POST + 2 reload → 20 phút timeout.
 - `oneArm`/`mint`: widget render phải có `error-callback`, `expired-callback`, `timeout-callback`; `execute()`
-  bắt promise `.then/.catch`; poll cap 35×200ms (7s), thoát ngay khi `window.__fcErr` set. Không bỏ các callback
+  bắt promise `.then/.catch`; poll cap 35×200ms (7s), thoát ngay khi `window.__hcErr` set. Không bỏ các callback
   này (tokFail treo 12s/lần là nguồn chậm chính).
 - Poll `ddok` 500ms×100, `hydrate` 500ms; giữ để giảm dead time mỗi session.
 - `runPrecheck` đầu run phải `UPDATE precheck_runs SET status='stopped' WHERE status='running'` để dọn run
@@ -142,3 +142,11 @@ cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
 - Ky vong `fp`: `sw=1920, sh=1080, aw=1920, ah=1040, dpr=1, iw=884, ih=549, ow=900, oh=700` tren moi session (Admin/session 0, remote/interactive 125%, A clone).
 - Test: A clone 5 row synthetic `pre-20261216200658-320789`: `invalid=5, error=0, link=0, burns=1, elapsedMs=47500`, fp `dpr=1, iw=884, ih=549`; test precheck pass 7/7 (test lock them `--force-device-scale-factor=1` + `dpr:devicePixelRatio`).
 - Test B that (data that `agent/data`, KHONG `--data`, dung lenh `precheck --accounts "_local\validate-batches\stream-01.txt" --limit 5 --workers 1 --chunk 5 --json`): run `pre-20261216200839-e59882`: `selected=5, total=5, invalid=5 (dong 463-467), valid=0, closed=0, link=0, error=0, stopReason='', sessionBurns=0, elapsedMs=36743, posted=6, bytes=409731, pageLoads=1`; fp `dpr=1, iw=884, ih=549, sw=1920, sh=1080, aw=1920, ah=1040, ow=900, oh=700`. Truoc fix cung data/lenh do (run `pre-20261216195221-8a0e92`) fail 0/5, 30 burn (23 route-noise + 7 r403). Khong revert flag/JS screen parity/khong dung CDP metrics override.
+
+## 3.10. Global page `__fcErr` bị Yelp/DataDome gắn cờ - KHÓA (2026-12-21)
+
+- Triệu chứng: mọi session/chunk fail `canary_route_noise`/`canary:error`/`r403`; log POST `/login/%6E%65%77%61%6A%61%78` trả HTTP 200 `{"errors":["We had some trouble sending a login link to ..."],"success":false}` trên cả encoded lẫn canonical `/login/newajax`, dù cùng exit đó fast pipeline (không có global này) trả `incorrect password` bình thường.
+- Nguyên nhân: script page-context của worker đặt `window.__fcErr` (init `window.__fcErr=''` trong `mint`, callback error/expired/timeout, `ep.catch`, poll fail-fast). Yelp/DataDome soft-block mọi POST nếu page có global tên `__fcErr` (đã chứng minh trên A: thêm 1 dòng `window.__fcErr=''` vào bản đang sạch làm burn, đổi tên thành `__hcErr` là clean; dummy `window.__zzDummy=''` không bị).
+- Fix: đổi toàn bộ `__fcErr` -> `__hcErr` trong `agent/src/precheck/worker.js`; GIỮ NGUYÊN error/expired/timeout callbacks, `ep.then/.catch`, poll cap `n>60` (12s) và nhánh fail-fast `else if(window.__hcErr)`. Không dùng lại tên `__fcErr` ở bất kỳ script nào.
+- Test khóa: `agent/test/magic-link-threshold.test.js` kiểm tra mint dùng `__hcErr` và source không chứa `__fcErr`.
+- Kiểm chứng B (remote session, provider socksnode): synthetic 5 row run `pre-20261222033102-9b5e50`: `invalid=5, link=0, error=0, sessionBurns=0, raw.routeNoise=0, r403=0, posted=6, 34.3s`; real data run `pre-20261222033508-8675b5` (5 row `_local/inbox/drive-20261222.clean.txt`): `invalid=4, closed=1, link=0, error=0, sessionBurns=1 (exit đầu tokfail canary:error), routeNoise=0, r403=0`.

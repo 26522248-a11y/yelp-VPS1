@@ -337,8 +337,9 @@ Chi tiết đầy đủ: `DO_NOT_REGRESS.md`. Tuyệt đối không revert các 
 - **Fast canary**: canary-first route-noise trên encoded chỉ probe canonical 1 lần (`canary_path_probe`),
   không retry/reload/fallback loop; canonical cũng noise/link → reject ngay sau tối đa 2 POST, không reload.
 - **Mint fail-fast**: widget có `error-callback`/`expired-callback`/`timeout-callback`; `execute()` bắt
-  promise `.then/.catch`; poll cap 35×200ms, thoát ngay khi `window.__fcErr`. Không bỏ các callback này
+  promise `.then/.catch`; poll cap 35×200ms, thoát ngay khi `window.__hcErr`. Không bỏ các callback này
   (tokFail treo 12s/lần là nguồn chậm chính).
+- **KHÔNG dùng global `__fcErr`** (2026-12-21): Yelp/DataDome soft-block mọi POST ngay khi page có `window.__fcErr` (`We had some trouble sending a login link...`) dù hCaptcha token hợp lệ; đổi tên thành `__hcErr` và giữ nguyên error/expired/timeout callbacks + fail-fast. Không quay lại `__fcErr`.
 - **Poll nhanh**: `ddok` 500ms×100; `hydrate` 500ms.
 - **Dọn run kẹt**: đầu `runPrecheck` mark các run `status='running'` cũ thành `'stopped'` (single-owner lock).
 - Kiểm chứng: `pre-20261216172345-f69742` invalid=10 link=0 error=0 62s bytes=418722;
