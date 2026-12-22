@@ -584,6 +584,15 @@ const lanes = HOSTS.map((host, idx) => ({
       // unwritten so run-all requeues it instead of recording an `unknown` verdict.
       const isMagicNoise = /sending a (login|magic) link/i.test(text);
       if (isMagicNoise) {
+        // Keep the raw response signature in the job log: "trouble sending a login link"
+        // is the Yelp/DataDome client soft-block, distinct from encoded-path route noise.
+        // Redact the submitted email; caps keep the JSONL small.
+        rec({
+          event: 'route_noise_body', at: i + 1, status: r.status,
+          kind: /trouble sending/i.test(text) ? 'trouble_link_delivery' : 'magic_route',
+          emailKind: i === 0 && CANARY_FIRST ? 'canary' : 'row',
+          body: String(r.body || '').replace(c.email, '<email>').slice(0, 220),
+        });
         if (CANARY_FIRST && i === 0) {
           // Fast canary exit check: one encoded attempt. If it gets route-noise,
           // probe canonical ONCE (no retries/reloads) to avoid rejecting a clean exit;

@@ -187,3 +187,35 @@ test('precheck worker keeps screen parity without CDP device metrics override', 
   assert.match(src, /--force-device-scale-factor=1/);
   assert.match(src, /dpr:devicePixelRatio/);
 });
+
+test('no runtime source uses the DataDome-flagged page global __fcErr', () => {
+  const root = path.join(__dirname, '..', 'src');
+  const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) return walk(p);
+    return e.name.endsWith('.js') ? [p] : [];
+  });
+  for (const file of walk(root)) {
+    const src = fs.readFileSync(file, 'utf8');
+    assert.ok(!src.includes('__fcErr'), `${path.relative(root, file)} uses page-global __fcErr; Yelp/DataDome soft-blocks it, use __hcErr`);
+  }
+  const worker = fs.readFileSync(path.join(__dirname, '..', 'src', 'precheck', 'worker.js'), 'utf8');
+  assert.match(worker, /window\.__hcErr/);
+  assert.ok(worker.includes("else if(window.__hcErr){ clearInterval(iv); fin(''); }"));
+});
+
+test('precheck worker logs redacted route_noise_body with soft-block kind', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'precheck', 'worker.js'), 'utf8');
+  assert.match(src, /event: 'route_noise_body'/);
+  assert.match(src, /kind: \/trouble sending\/i\.test\(text\) \? 'trouble_link_delivery' : 'magic_route'/);
+  assert.match(src, /String\(r\.body \|\| ''\)\.replace\(c\.email, '<email>'\)\.slice\(0, 220\)/);
+});
+
+test('tools/precheck-diag.js stays wired to classify soft-block and fp mismatch', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', '..', 'tools', 'precheck-diag.js'), 'utf8');
+  assert.match(src, /SOFT_BLOCK_TROUBLE_LINK/);
+  assert.match(src, /fpMismatch/);
+  assert.match(src, /routeNoiseBodies/);
+  assert.match(src, /--line-file/);
+  assert.match(src, /precheck-probe-/);
+});

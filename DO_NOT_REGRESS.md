@@ -7,6 +7,10 @@ cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
 > Nếu buộc phải sửa các mục dưới đây: chạy lại
 > `node agent/bin/cli.js precheck --accounts <file6row> --limit 6 --workers 1 --chunk 6 --no-dedupe --json`
 > và yêu cầu `link=0 error=0`, toàn bộ 6 row có verdict thật. Không được revert các mục này.
+>
+> Khi precheck 0 verdict/burn canary: đọc `PRECHECK_DEBUG.md` và chạy `node tools/precheck-diag.js --fresh`
+> trước khi sửa worker. Body `"We had some trouble sending a login link..."` là soft-block phía client/JS
+> (xem mục 3.10), không phải exit xấu.
 
 ## 1. Fingerprint parity (worker.js + loginfarm.js) — KHÓA
 
@@ -80,8 +84,8 @@ cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
   cũng route noise/link/unable → reject session ngay (`canary_route_noise` / `canary_not_clean`) sau tối đa
   2 POST, không reload. Trước đây burned exit tốn 8 POST + 2 reload → 20 phút timeout.
 - `oneArm`/`mint`: widget render phải có `error-callback`, `expired-callback`, `timeout-callback`; `execute()`
-  bắt promise `.then/.catch`; poll cap 35×200ms (7s), thoát ngay khi `window.__hcErr` set. Không bỏ các callback
-  này (tokFail treo 12s/lần là nguồn chậm chính).
+  bắt promise `.then/.catch`; poll cap `n>60` (12s ở 200ms), thoát ngay khi `window.__hcErr` set
+  (KHÔNG dùng tên `__fcErr` — xem 3.10). Không bỏ các callback này (tokFail treo 12s/lần là nguồn chậm chính).
 - Poll `ddok` 500ms×100, `hydrate` 500ms; giữ để giảm dead time mỗi session.
 - `runPrecheck` đầu run phải `UPDATE precheck_runs SET status='stopped' WHERE status='running'` để dọn run
   bị kill/timeout khỏi trạng thái `running` kẹt.
@@ -150,3 +154,8 @@ cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
 - Fix: đổi toàn bộ `__fcErr` -> `__hcErr` trong `agent/src/precheck/worker.js`; GIỮ NGUYÊN error/expired/timeout callbacks, `ep.then/.catch`, poll cap `n>60` (12s) và nhánh fail-fast `else if(window.__hcErr)`. Không dùng lại tên `__fcErr` ở bất kỳ script nào.
 - Test khóa: `agent/test/magic-link-threshold.test.js` kiểm tra mint dùng `__hcErr` và source không chứa `__fcErr`.
 - Kiểm chứng B (remote session, provider socksnode): synthetic 5 row run `pre-20261222033102-9b5e50`: `invalid=5, link=0, error=0, sessionBurns=0, raw.routeNoise=0, r403=0, posted=6, 34.3s`; real data run `pre-20261222033508-8675b5` (5 row `_local/inbox/drive-20261222.clean.txt`): `invalid=4, closed=1, link=0, error=0, sessionBurns=1 (exit đầu tokfail canary:error), routeNoise=0, r403=0`.
+- Sau khi revert font test (về font gốc B): synthetic 5 row run `pre-20261222034250-7084ae`: `selected=5, invalid=5, valid=0, closed=0, link=0, error=0, stop='', sessionBurns=0, routeNoise=0, r403=0, tokfail=1, ms=49008`.
+- Debug về sau: worker ghi event `route_noise_body` mỗi lần `isMagicNoise` với `kind: 'trouble_link_delivery'` (Yelp/DataDome soft-block) hoặc `kind: 'magic_route'` (encoded-path route noise thật), `emailKind: 'canary'|'row'`, `body` đã redact email thành `<email>` và cắt 220 ký tự. Playbook đầy đủ ở `PRECHECK_DEBUG.md`; chẩn đoán 1 exit: `node tools/precheck-diag.js --fresh` (hoặc `--line-file <proxy> --keep`) → kỳ vọng `diagnosis: CLEAN`, `fpMismatch: []`.
+- Test khóa thêm trong `agent/test/precheck.test.js`: scan toàn bộ `agent/src` không được chứa `__fcErr`; worker phải log `route_noise_body` đúng format/redact.
+- Đã loại trừ (không phải nguyên nhân): Chrome `159.0.8154.108` → `159.0.8154.113` (vẫn burn trước rename); thiếu font Windows (đã cài đủ vẫn burn trước rename, đã revert); audio/speech/connection spoof (`sampleRate=44100`, 22 voices, rtt/downlink); UA-CH khớp Chrome thật (`FP_UA_FULL=.113`, `FP_UA_PLATFORM_VER=10.0.0`); CDP `setDeviceMetricsOverride` + JS `availHeight=1040` (CSS `device-width` khớp 1920) vẫn burn; cùng exit/token với fast pipeline (fast probe clean, worker có `__fcErr` burn).
+- Lưu ý khi chẩn đoán: body `trouble sending a login link` cũng xuất hiện trên exit xấu/burned (fast pipeline cũng coi probe là burned). Một exit đơn lẻ chưa đủ kết luận client-side: chạy thêm 1–2 exit mới hoặc so cùng exit/token với fast pipeline. Self-test `tools/precheck-diag.js --fresh` ngày 2026-12-21: lần 1 exit xấu → `SOFT_BLOCK_TROUBLE_LINK` (24.2s), lần 2 → `CLEAN validated=2` (22.4s).
