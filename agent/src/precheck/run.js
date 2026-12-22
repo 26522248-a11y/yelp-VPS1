@@ -269,8 +269,40 @@ function readJsonLines(file) {
   return out;
 }
 
-/** @param {{ workerIdx: number, chunkFile: string, outFile: string, secretFile: string, session: any, chunkCount: number, timeoutMs?: number, opts?: { reloadEvery?: number, pace?: number } }} p */
-function runWorker({ workerIdx, chunkFile, outFile, secretFile, session, chunkCount, timeoutMs, opts = {}, canaryFirst = false }) {
+// One persistent Chrome disk cache per worker slot under _local/precheck-cache/f<N>.
+// It survives temp cleaners/reboots and lets the next run reuse Yelp HTML/JS/captcha
+// assets from disk instead of paying proxy bytes again. When a new worker slot has no
+// cache yet, seed it from an existing warm slot before spawning (best effort, sync so
+// it happens before any worker starts).
+function seedPrecheckCaches(cacheRoot, workers) {
+  const out = { source: null, seeded: 0 };
+  try {
+    fs.mkdirSync(cacheRoot, { recursive: true });
+    const dirs = [];
+    const n = Math.max(1, Number(workers || 1));
+    for (let i = 0; i < n; i++) {
+      const d = path.join(cacheRoot, 'f' + i);
+      let entries = 0;
+      try { entries = fs.readdirSync(d).length; } catch (e) { /* not created yet */ }
+      dirs.push({ d, entries });
+    }
+    const src = dirs.find(x => x.entries > 0);
+    if (!src) return out;
+    out.source = path.basename(src.d);
+    for (const x of dirs) {
+      if (x.entries > 0) continue;
+      try {
+        fs.mkdirSync(x.d, { recursive: true });
+        fs.cpSync(src.d, x.d, { recursive: true, force: true });
+        out.seeded++;
+      } catch (e) { /* best effort; cold cache still works */ }
+    }
+  } catch (e) { /* best effort */ }
+  return out;
+}
+
+/** @param {{ workerIdx: number, chunkFile: string, outFile: string, secretFile: string, session: any, chunkCount: number, timeoutMs?: number, cacheDir?: string, opts?: { reloadEvery?: number, pace?: number } }} p */
+function runWorker({ workerIdx, chunkFile, outFile, secretFile, session, chunkCount, timeoutMs, cacheDir = '', opts = {}, canaryFirst = false }) {
   return new Promise(resolve => {
     let win = '900,700';
     try {
@@ -306,6 +338,7 @@ function runWorker({ workerIdx, chunkFile, outFile, secretFile, session, chunkCo
       WIN_SIZE: win,
       GATE: '1',
       CANARY_FIRST: canaryFirst ? '1' : '0',
+      CACHE_DIR: cacheDir || process.env.PRECHECK_CACHE_DIR || '',
     };
     const child = spawn(process.execPath, [path.join(__dirname, 'worker.js')], {
       cwd: path.resolve(__dirname, '..', '..', '..'),
@@ -325,7 +358,7 @@ function runWorker({ workerIdx, chunkFile, outFile, secretFile, session, chunkCo
 
 async function runPrecheck(ctx, opts = {}) {
   const t0 = now();
-  const workers = Math.max(1, Math.min(16, Number(opts.workers || 2)));
+  const workers = Math.max(1, Math.min(20, Number(opts.workers || 2)));
   const chunkSize = Math.max(1, Math.min(1000, Number(opts.chunk || 250)));
   const linkStopPct = opts.linkStopPct == null ? 0.15 : Number(opts.linkStopPct);
   const maxAttempts = Math.max(1, Number(opts.maxAttempts || 3));
@@ -376,6 +409,14 @@ async function runPrecheck(ctx, opts = {}) {
     };
   }
   const provider = await resolveProvider(ctx, opts);
+  // Reuse a persistent warm Chrome disk cache across runs too: cold Yelp login page was
+  // ~1.7MB, warm cache ~90KB after static blocking. Default lives under _local/ (gitignored),
+  // not OS temp, so temp cleaners / clean --auto cannot wipe it. PRECHECK_CACHE_DIR overrides.
+  const cacheRoot = path.resolve(opts.cacheDir || process.env.PRECHECK_CACHE_DIR || path.join(ctx.root, '_local', 'precheck-cache'));
+  const cacheSeed = seedPrecheckCaches(cacheRoot, workers);
+  if (cacheSeed.source) {
+    try { if (ctx.log && typeof ctx.log.info === 'function') ctx.log.info('precheck_cache_seed', { root: cacheRoot, source: cacheSeed.source, seeded: cacheSeed.seeded, workers }); } catch (e) { /* log optional */ }
+  }
   // Synthetic canary: one throwaway wrong-password credential per run, prepended to
   // every chunk and never counted as a real row. Clean exits compare it and answer
   // "incorrect" (validated); burned exits answer link_device/unable. Using a synthetic
@@ -783,7 +824,7 @@ async function runPrecheck(ctx, opts = {}) {
     const r = await runWorker({
       workerIdx: j.jobId % workers, chunkFile: j.chunkFile, outFile: j.outFile, secretFile: j.secretFile,
       session: j.session, chunkCount: j.pending.length + (canary ? 1 : 0), timeoutMs: opts.workerTimeoutMs, opts,
-      canaryFirst: !!j.hasCanary,
+      cacheDir: cacheRoot, canaryFirst: !!j.hasCanary,
     });
     return { ...j, ...r };
   };
@@ -895,5 +936,6 @@ function ledgerValidCredentials(ctx, runId) {
 module.exports = {
   runPrecheck, selectAccounts, parseSourceAccounts, sanitizeVerdict, ledgerRun, ledgerValidCredentials,
   readGeoNode, readSocksNode, resolveProvider, makeSession, probeExit, probeSession, maskEmail,
+  seedPrecheckCaches,
   GEO_HOST, GEO_PORT, SOCKS_HOST, SOCKS_PORT, DEFINITIVE, VERDICT_KEYS, IPV4_RE,
 };

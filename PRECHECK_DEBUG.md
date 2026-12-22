@@ -15,6 +15,9 @@ node tools/precheck-diag.js --line-file C:\path\proxy-line.txt --keep
 
 # Tắt fingerprint override để so sánh (chỉ khi debug)
 node tools/precheck-diag.js --fresh --fp-parity 0
+
+# Đo bytes theo URL (worker BW_DIAG=1 -> event bw_top) + cache dùng lại giữa các lần
+node tools/precheck-diag.js --line-file C:\path\proxy-line.txt --bw-diag --cache-dir C:\path\bwcache
 ```
 
 Tool chạy `agent/src/precheck/worker.js` với 1 canary synthetic + 1 row dummy qua đúng 1 proxy,
@@ -134,3 +137,57 @@ Lưu ý môi trường:
   (24.2s, `fpMismatch=[]`, `routeNoiseBodies[0].kind=trouble_link_delivery`); lần 2 → `CLEAN`,
   `validated=2 posted=2 elapsed=22.4s`, canary `tokLen=1951`. Đây cũng là ví dụ một exit đơn lẻ
   `trouble_link_delivery` có thể chỉ là exit xấu.
+
+## 8. Tối ưu bytes proxy (2026-12-22) - cho máy B / proxy metered
+
+Mục tiêu: giảm bytes proxy/1 verdict mà vẫn giữ nguyên canary gate, fingerprint parity và fail-fast.
+
+### 8.1 Đã triển khai
+
+1. **Block list tĩnh** — `agent/src/precheck/bw-blocklist.js` thêm:
+   - `*://*.yelpcdn.com/assets/*` (React/jQuery/signup JS, CSS, SVG sprite, favicon ~1.2MB cold)
+   - `*://*.yelp.com/bunsen/*`, `*://appleid.cdn-apple.com/*`
+   - `*://*.w.hcaptcha.com/logo.png` (~3.3KB/trang)
+   - KHÔNG block: `www.yelp.com/login/` (HTML + csrftok), `js.hcaptcha.com/1/api.js` (token),
+     `js.datadome.co/tags.js`, `api-js.datadome.co/js/` (risk cookie).
+2. **Persistent warm Chrome cache** — `agent/src/precheck/run.js`:
+   - `runWorker` set `CACHE_DIR=<root>/_local/precheck-cache`; worker dùng `f<N>` theo BID.
+   - `seedPrecheckCaches(cacheRoot, workers)`: trước khi launch, copy cache slot đã ấm sang slot
+     còn trống (workers>1 không phải trả bytes cold cho từng slot). `PRECHECK_CACHE_DIR` để override.
+   - Không xóa `_local/precheck-cache` khi cleanup/reboot; đây là cache proxy trả tiền 1 lần.
+3. **Đo bytes theo URL khi cần tối ưu tiếp**:
+   - Worker env `BW_DIAG=1` ghi event `bw_top` (top 30 URL theo `encodedDataLength`).
+   - `node tools/precheck-diag.js ... --bw-diag` trả `bwTop` trong JSON.
+4. **GeoNode fallback**: SocksNode API hết bandwidth trả 402 → `resolveProvider(auto)` fallback
+   `agent/data/geonode.json`; test bằng `--provider geonode` hoặc auto. GeoNode pool có thể burn
+   ~1/2-2/3 exit (canary rotate bình thường), nhưng exit sạch vẫn cho verdict thật.
+5. **Soft-block fail-fast** — `worker.js`: tách `isTroubleLink = /trouble sending a (login|magic) link/i`
+   khỏi `isMagicNoise`; gặp trouble-link thì `blocked=true` ngay:
+   - canary: `abandonReason='canary_trouble_link'`, chỉ 1 POST (không probe canonical → không r403).
+   - row (canary đã sạch): `abandonReason='trouble_link_delivery'`, dừng ngay; `run.js` rotate exit
+     và requeue rows. Trước fix, 5 row trên exit bị soft-block loop 24 POST + 4 reload (~350KB+ lãng phí);
+     sau fix chỉ 1 POST rồi rotate.
+
+### 8.2 Kết quả đo thực tế (B remote, GeoNode)
+
+- Cold page (chưa blocklist): `1,689,613 bytes` — top: `svg_sprite.js` 305KB,
+  `misc_react.js` 264KB, `hcaptcha/api.js` 238KB, `/login/` 164KB (2 loads), `yelp_js_packages` 125KB,
+  `favicon.ico` 103KB...
+- Cold page sau blocklist (`precheck-diag --bw-diag`, cache mới): `460,868 bytes` (**-73%**);
+  còn lại chủ yếu `hcaptcha api.js` 238KB + `/login/` 82KB/load + `datadome tags.js` 52KB.
+- Warm cache (cùng cache-dir): `~86-92KB` mỗi job — chỉ còn `/login/` HTML (~82KB) + POSTs;
+  static assets lấy từ disk cache (0 byte proxy).
+- Precheck thật (5 row synthetic, `--provider geonode`, `--data` tạm):
+  - `pre-20261222135723-2acdce` (cache cold): `invalid=5 link=0 error=0 burns=1`,
+    `raw.bytes=548,826` (exit xấu 457KB cold + exit sạch 91.6KB warm), 66s.
+  - `pre-20261222135846-50b307` (cache ấm): `invalid=5 link=0 error=0 burns=2`,
+    `raw.bytes=264,228` (2 exit xấu ~86KB + exit sạch 92KB), 69s.
+- Trước tối ưu, một run 5 row synthetic lúc cold tốn `1,694,932 bytes`; giờ cold ~0.46MB, ấm ~0.09MB/exit.
+
+### 8.3 Vận hành tiết kiệm nhất
+
+- Giữ `_local/precheck-cache` (và `f0` đã warm trên B). Chỉ xóa khi muốn reset cache.
+- Mỗi lần mở Chrome + load `/login/` tốn ~86KB (ấm) hoặc ~460KB (cold) **bất kể số row**;
+  vì vậy dùng `--workers 1 --chunk 250` (mặc định chunk 250) để 1 job/exit xử lý nhiều row,
+  tránh `--chunk 1` + nhiều workers (mỗi job/chunk là 1 page load mới).
+- `route_noise_body`/`bw_top` trong `_local/runs/<runId>/job-*.jsonl` cho biết ngay vì sao tốn bytes.

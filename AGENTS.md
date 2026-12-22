@@ -289,6 +289,7 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
 | `agent/data/PAUSED`, `PAUSED_NEEDS_HUMAN` | chốt dừng |
 | `_local/pools/proxies.txt` | pool đăng bài (gitignored) |
 | `_local/pools/observers.txt` | pool observer, khác ASN (gitignored) |
+| `_local/precheck-cache/f<N>` | Chrome disk cache precheck theo worker slot (giữ ấm, không xóa) |
 | `_local/archive/` | dữ liệu lịch sử đóng băng |
 
 `config.yaml` không chứa secret. Lịch sử code cũ: tag `archive/pre-cleanup-c1b0dec`.
@@ -342,6 +343,8 @@ Chi tiết đầy đủ: `DO_NOT_REGRESS.md`. Tuyệt đối không revert các 
   (tokFail treo 12s/lần là nguồn chậm chính).
 - **KHÔNG dùng global `__fcErr`** (2026-12-21): Yelp/DataDome soft-block mọi POST ngay khi page có `window.__fcErr` (`We had some trouble sending a login link...`) dù hCaptcha token hợp lệ; đổi tên thành `__hcErr` và giữ nguyên error/expired/timeout callbacks + fail-fast. Không quay lại `__fcErr`.
 - **Debug precheck**: `node tools/precheck-diag.js --fresh` (hoặc `--line-file <proxy> --keep`) chạy 1 exit, in JSON `diagnosis` (`CLEAN`/`SOFT_BLOCK_TROUBLE_LINK`/`ROUTE_NOISE`/`R403`/`TOKFAIL`/`INCOMPLETE`), `fpMismatch`, `routeNoiseBodies`, `summary`, `rows`. Playbook: `PRECHECK_DEBUG.md`. Job log worker có event `route_noise_body` (`kind=trouble_link_delivery` = Yelp không so password mà thử magic link, `magic_route` = route noise thật; `body` đã che email). `trouble_link_delivery` đơn lẻ có thể chỉ là exit xấu/burned → thử thêm exit mới; nếu nhiều exit mới đều dính hoặc cùng exit fast pipeline clean nhưng worker burn thì kiểm tra global `__fcErr`, fp parity/DPR/CDP metrics (mục 3.10).
+- **Soft-block fail-fast**: `isTroubleLink` (`trouble sending a login link`) tách khỏi `isMagicNoise`: canary dính → `canary_trouble_link` block sau 1 POST; row dính → `trouble_link_delivery` block ngay, `run.js` xoay exit requeue rows (không retry/reload trên exit burned).
+- **Tiết kiệm proxy** (2026-12-22): blocklist `bw-blocklist.js` chặn `*://*.yelpcdn.com/assets/*`, `*://*.yelp.com/bunsen/*`, `*://appleid.cdn-apple.com/*`, `*://*.w.hcaptcha.com/logo.png` (cold 1.69MB → 0.46MB); Chrome cache persistent `_local/precheck-cache/f<N>` (CACHE_DIR từ `run.js`, seed slot trống bằng `seedPrecheckCaches`, env `PRECHECK_CACHE_DIR` override; KHÔNG xóa cache này; warm ~86–92KB/page). Đo bytes theo URL: `tools/precheck-diag.js --bw-diag --cache-dir <dir>` / worker `BW_DIAG=1` → event `bw_top`. Chạy tiết kiệm nhất: `--workers 1 --chunk 250` (1 page load/exit cho nhiều row). SocksNode API 402 → auto fallback `agent/data/geonode.json` (`--provider geonode`); xem `DO_NOT_REGRESS.md` 3.11 + `PRECHECK_DEBUG.md` mục 8.
 - **Poll nhanh**: `ddok` 500ms×100; `hydrate` 500ms.
 - **Dọn run kẹt**: đầu `runPrecheck` mark các run `status='running'` cũ thành `'stopped'` (single-owner lock).
 - Kiểm chứng: `pre-20261216172345-f69742` invalid=10 link=0 error=0 62s bytes=418722;

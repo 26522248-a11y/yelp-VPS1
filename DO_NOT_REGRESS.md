@@ -159,3 +159,23 @@ cho `valid=1 invalid=5 link=0 error=0` (run `pre-20261216152637-67b1ca`).
 - Test khóa thêm trong `agent/test/precheck.test.js`: scan toàn bộ `agent/src` không được chứa `__fcErr`; worker phải log `route_noise_body` đúng format/redact.
 - Đã loại trừ (không phải nguyên nhân): Chrome `159.0.8154.108` → `159.0.8154.113` (vẫn burn trước rename); thiếu font Windows (đã cài đủ vẫn burn trước rename, đã revert); audio/speech/connection spoof (`sampleRate=44100`, 22 voices, rtt/downlink); UA-CH khớp Chrome thật (`FP_UA_FULL=.113`, `FP_UA_PLATFORM_VER=10.0.0`); CDP `setDeviceMetricsOverride` + JS `availHeight=1040` (CSS `device-width` khớp 1920) vẫn burn; cùng exit/token với fast pipeline (fast probe clean, worker có `__fcErr` burn).
 - Lưu ý khi chẩn đoán: body `trouble sending a login link` cũng xuất hiện trên exit xấu/burned (fast pipeline cũng coi probe là burned). Một exit đơn lẻ chưa đủ kết luận client-side: chạy thêm 1–2 exit mới hoặc so cùng exit/token với fast pipeline. Self-test `tools/precheck-diag.js --fresh` ngày 2026-12-21: lần 1 exit xấu → `SOFT_BLOCK_TROUBLE_LINK` (24.2s), lần 2 → `CLEAN validated=2` (22.4s).
+
+## 3.11. Tối ưu bytes proxy — KHÓA (2026-12-22)
+
+- Bối cảnh: SocksNode API hết bandwidth (HTTP 402 `Remaining bandwidth must be positive`), chuyển fallback GeoNode (`agent/data/geonode.json`). Mỗi page load `/login/` trước đây tốn ~1.69MB cold / ~90KB warm; tối ưu để giảm tối đa bytes/verdict.
+- `agent/src/precheck/bw-blocklist.js`: block thêm `*://*.yelpcdn.com/assets/*` (JS/CSS/SVG/favicon ~1.2MB cold), `*://*.yelp.com/bunsen/*`, `*://appleid.cdn-apple.com/*`, `*://*.w.hcaptcha.com/logo.png`. KHÔNG block `www.yelp.com/login/`, `js.hcaptcha.com/1/api.js`, `js.datadome.co/tags.js`, `api-js.datadome.co/js/`. Cold page 1,689,613 → 460,868 bytes (-73%); warm ~86–92KB (chủ yếu HTML `/login/` ~82KB + POSTs).
+- `agent/src/precheck/run.js`:
+  - `runWorker` set `CACHE_DIR` = `<root>/_local/precheck-cache`, worker dùng `f<N>` theo BID; cache nằm ngoài OS temp để `clean --auto`/temp cleaner không xóa. `PRECHECK_CACHE_DIR` env override.
+  - `seedPrecheckCaches(cacheRoot, workers)` copy slot cache đã ấm sang slot trống trước khi launch (workers>1 không trả cold bytes cho từng slot); export để test.
+  - Giữ `cleanPool` reuse trong-cùng-run như cũ; KHÔNG persist clean exit qua kv (đã thử: page load vẫn phải trả ~86KB, exit cũ dễ burn giữa 2 run → có thể tốn thêm; canary gate rotate là đủ).
+- Worker env `BW_DIAG=1` ghi event `bw_top` (top 30 URL theo bytes); `tools/precheck-diag.js --bw-diag [--cache-dir <dir>]` trả `bwTop`/`summary.bytes`. Dùng khi cần tối ưu tiếp.
+- **Soft-block fail-fast**: worker tách `isTroubleLink = /trouble sending a (login|magic) link/i` khỏi `isMagicNoise` (encoded-path route noise). Gặp trouble-link:
+  - canary (`CANARY_FIRST && i===0`): `blocked=true`, `abandonReason='canary_trouble_link'`, chỉ 1 POST (không probe canonical nữa → không r403).
+  - row (canary đã sạch): `blocked=true`, `abandonReason='trouble_link_delivery'`, dừng ngay; `run.js` coi session burned, xoay exit mới và requeue rows (không retry/reload 5 row trên cùng exit như trước: 24 POST + 4 reload ≈ 350KB+ lãng phí).
+- Vận hành tiết kiệm nhất: giữ `_local/precheck-cache` (B đã có `f0` warm), chạy `--workers 1 --chunk 250` (mặc định chunk 250) để 1 job/exit xử lý nhiều row; tránh `--chunk 1` + nhiều worker (mỗi chunk = 1 page load mới).
+- **Soft-block fail-fast**: `trouble sending a login link` → `blocked=true` ngay (canary: `canary_trouble_link`; row: `trouble_link_delivery`) rồi `run.js` rotate exit; không retry/reload row trên exit burned. Test khóa `precheck.test.js`.
+- Kiểm chứng B remote, provider geonode (`--data` tạm, 5 row synthetic):
+  - `pre-20261222135723-2acdce` (cache cold): `invalid=5 link=0 error=0 burns=1`, `raw.bytes=548,826` (exit xấu 457KB cold + exit sạch 91.6KB warm), 66s.
+  - `pre-20261222135846-50b307` (cache ấm): `invalid=5 link=0 error=0 burns=2`, `raw.bytes=264,228` (2 exit xấu ~86KB + exit sạch 92KB), 69s.
+  - Trước tối ưu: run 5 row synthetic cold tốn `1,694,932 bytes`.
+- Test khóa trong `agent/test/precheck.test.js`: `seedPrecheckCaches` copy đúng + regex cache `_local/precheck-cache`, `CACHE_DIR: cacheDir`, blocklist yelpcdn/bunsen/appleid/logo (14/14 pass).

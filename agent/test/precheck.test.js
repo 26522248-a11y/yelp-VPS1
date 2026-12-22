@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // Offline coverage for the fast-precheck stage: v13 ledger migration,
 // source parsing/dedupe, verdict sanitization, and cookie ledger handling.
 const test = require('node:test');
@@ -9,7 +9,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { Bridge } = require('../src/state/bridge');
 const { parseAccountsFile } = require('../src/state/seed');
 const {
-  parseSourceAccounts, sanitizeVerdict, ledgerValidCredentials, ledgerRun, makeSession,
+  parseSourceAccounts, sanitizeVerdict, ledgerValidCredentials, ledgerRun, makeSession, seedPrecheckCaches,
 } = require('../src/precheck/run');
 const { tmpDir, runCli } = require('./helpers');
 
@@ -167,7 +167,7 @@ test('precheck pool reuses proven-clean sessions and sheet dedupe reads whole co
   assert.match(src, /!A1:A`/);
 });
 
-test('precheck skips recently burned exits, backs off after burns, and allows 16 workers', () => {
+test('precheck skips recently burned exits, backs off after burns, and allows 20 workers', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'precheck', 'run.js'), 'utf8');
   assert.match(src, /function probeExit\(geo, maxTries = 8, burnedSet = null\)/);
   assert.match(src, /if \(burnedSet && burnedSet\.has\(ipHash\)\) \{ rejected\+\+; continue; \}/);
@@ -176,7 +176,7 @@ test('precheck skips recently burned exits, backs off after burns, and allows 16
   assert.match(src, /if \(blockedSummary && res\.session && res\.session\.exit && res\.session\.exit\.ipHash\) burnedExits\.add\(String\(res\.session\.exit\.ipHash\)\);/);
   assert.match(src, /const backoffMs = consecutiveBurns > 0 \? Math\.min\(30000, 2000 \* Math\.pow\(2, Math\.min\(consecutiveBurns - 1, 4\)\)\) : 0;/);
   assert.match(src, /if \(backoffMs > 0\) await sleep\(backoffMs\);/);
-  assert.match(src, /Math\.min\(16, Number\(opts\.workers \|\| 2\)\)/);
+  assert.match(src, /Math\.min\(20, Number\(opts\.workers \|\| 2\)\)/);
 });
 
 test('precheck worker keeps screen parity without CDP device metrics override', () => {
@@ -204,10 +204,13 @@ test('no runtime source uses the DataDome-flagged page global __fcErr', () => {
   assert.ok(worker.includes("else if(window.__hcErr){ clearInterval(iv); fin(''); }"));
 });
 
-test('precheck worker logs redacted route_noise_body with soft-block kind', () => {
+test('precheck worker logs redacted route_noise_body and rejects trouble-link exits immediately', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'precheck', 'worker.js'), 'utf8');
   assert.match(src, /event: 'route_noise_body'/);
-  assert.match(src, /kind: \/trouble sending\/i\.test\(text\) \? 'trouble_link_delivery' : 'magic_route'/);
+  assert.match(src, /const isTroubleLink = \/trouble sending a \(login\|magic\) link\/i\.test\(text\);/);
+  assert.match(src, /kind: 'trouble_link_delivery'/);
+  assert.match(src, /kind: 'magic_route'/);
+  assert.match(src, /abandonReason = \(CANARY_FIRST && i === 0\) \? 'canary_trouble_link' : 'trouble_link_delivery';/);
   assert.match(src, /String\(r\.body \|\| ''\)\.replace\(c\.email, '<email>'\)\.slice\(0, 220\)/);
 });
 
@@ -218,4 +221,29 @@ test('tools/precheck-diag.js stays wired to classify soft-block and fp mismatch'
   assert.match(src, /routeNoiseBodies/);
   assert.match(src, /--line-file/);
   assert.match(src, /precheck-probe-/);
+});
+
+test('precheck persistent cache seeding copies a warm worker cache to empty slots', () => {
+  const dir = tmpDir('precheck-cache-seed');
+  const root = path.join(dir, 'precheck-cache');
+  fs.mkdirSync(path.join(root, 'f0', 'Cache', 'Cache_Data'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'f0', 'Cache', 'Cache_Data', 'entry.bin'), 'warm');
+  const res = seedPrecheckCaches(root, 3);
+  assert.equal(res.source, 'f0');
+  assert.equal(res.seeded, 2);
+  assert.equal(fs.readFileSync(path.join(root, 'f1', 'Cache', 'Cache_Data', 'entry.bin'), 'utf8'), 'warm');
+  assert.equal(fs.readFileSync(path.join(root, 'f2', 'Cache', 'Cache_Data', 'entry.bin'), 'utf8'), 'warm');
+});
+
+test('precheck uses persistent warm cache and Yelp static blocklist', () => {
+  const run = fs.readFileSync(path.join(__dirname, '..', 'src', 'precheck', 'run.js'), 'utf8');
+  assert.match(run, /_local', 'precheck-cache'/);
+  assert.match(run, /CACHE_DIR: cacheDir/);
+  assert.match(run, /seedPrecheckCaches\(cacheRoot, workers\)/);
+  assert.match(run, /cacheDir: cacheRoot, canaryFirst/);
+  const bw = fs.readFileSync(path.join(__dirname, '..', 'src', 'precheck', 'bw-blocklist.js'), 'utf8');
+  assert.match(bw, /\*:\/\/\*\.yelpcdn\.com\/assets\/\*/);
+  assert.match(bw, /\*:\/\/\*\.yelp\.com\/bunsen\/\*/);
+  assert.match(bw, /\*:\/\/appleid\.cdn-apple\.com\/\*/);
+  assert.match(bw, /\*:\/\/\*\.w\.hcaptcha\.com\/logo\.png/);
 });

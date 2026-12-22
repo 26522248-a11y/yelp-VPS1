@@ -36,6 +36,8 @@ function usage() {
     '  --canary-email <e>   override synthetic canary email',
     '  --canary-pass <p>    override synthetic canary password',
     '  --keep               keep temp dir and print its path',
+    '  --bw-diag            emit BW_DIAG=1 to worker (per-URL byte breakdown event bw_top; also returned in report)',
+    '  --cache-dir <dir>    persistent Chrome cache dir for repeated runs (default: fresh temp per run)',
     '  --help               show this help',
     '',
     'Diagnosis values:',
@@ -52,7 +54,7 @@ function parseArgs(argv) {
     if (!a.startsWith('--')) continue;
     const k = a.slice(2).replace(/-/g, '_');
     const next = argv[i + 1];
-    if (k === 'fresh' || k === 'keep') { out[k] = true; continue; }
+    if (k === 'fresh' || k === 'keep' || k === 'bw_diag') { out[k] = true; continue; }
     if (next === undefined || next.startsWith('--')) { out[k] = true; continue; }
     out[k] = next; i++;
   }
@@ -126,9 +128,10 @@ function rmrf(dir) {
     WIN_SIZE: '900,700', BUDGET: '250', RELOAD_EVERY: '100',
     PACE: '0', LANE_PACE: '0', GATE: '1', CANARY_FIRST: '1',
     NO_MEDIA: '1', BLOCK_URLS: '1', CACHE_MB: '64', MAXT: String(maxt),
-    CACHE_DIR: path.join(dir, 'cache'),
+    CACHE_DIR: opts.cache_dir ? path.resolve(repoRoot, opts.cache_dir) : path.join(dir, 'cache'),
   });
   if (String(opts.fp_parity) === '0') env.FP_PARITY = '0'; else delete env.FP_PARITY;
+  if (opts.bw_diag) env.BW_DIAG = '1'; else delete env.BW_DIAG;
   // Blank out any inherited proxy override vars so the relay is the only egress.
   for (const k of ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY']) delete env[k];
 
@@ -158,8 +161,11 @@ function rmrf(dir) {
     unable: sumRec.unable, closed: sumRec.closed, unknown: sumRec.unknown,
     routeNoise: sumRec.routeNoise, r403: sumRec.r403, r429: sumRec.r429, tokFail: sumRec.tokFail,
     abandonReason: sumRec.abandonReason, path: sumRec.path, budget: sumRec.budget, reloads: sumRec.reloads,
+    bytes: sumRec.bytes, mb: sumRec.mb, bytesPerPost: sumRec.bytesPerPost, pageLoads: sumRec.pageLoads,
     lanes: sumRec.lanes,
   } : null;
+  const bwRec = records.find(r => r && r.event === 'bw_top');
+  const bwTop = bwRec ? { total: bwRec.total, top: bwRec.top } : null;
   const routeNoiseBodies = records.filter(r => r && r.event === 'route_noise_body').map(r => ({
     at: r.at, status: r.status, kind: r.kind, emailKind: r.emailKind, body: r.body,
   }));
@@ -202,6 +208,7 @@ function rmrf(dir) {
     fp,
     fpMismatch,
     summary,
+    bwTop,
     routeNoiseBodies,
     rows,
     events,

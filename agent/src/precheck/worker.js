@@ -194,7 +194,10 @@ const lanes = HOSTS.map((host, idx) => ({
   if (!ver) { rec({ err: 'cdp' }); chrome.kill(); relay.close(); return; }
   const ws = new WebSocket(ver.webSocketDebuggerUrl);
   ws.addEventListener('error', () => {});
+  const BW_DIAG = process.env.BW_DIAG === '1';
   let id = 0, bytes = 0; const pend = new Map();
+  const reqUrls = new Map();
+  const bwMap = new Map();
   ws.addEventListener('message', ev => {
     let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
     // Blocked heavy resources are failed locally: zero bytes reach the proxy.
@@ -202,8 +205,18 @@ const lanes = HOSTS.map((host, idx) => ({
       ws.send(JSON.stringify({ id: ++id, method: 'Fetch.failRequest', params: { requestId: m.params.requestId, errorReason: 'BlockedByClient' }, sessionId: m.sessionId }));
       return;
     }
+    if (BW_DIAG && m.method === 'Network.requestWillBeSent' && m.params && m.params.request) {
+      reqUrls.set(m.params.requestId, String(m.params.request.url || ''));
+    }
     // Metered bytes actually pulled over the proxy, for the summary.
-    if (m.method === 'Network.loadingFinished' && m.params && m.params.encodedDataLength) bytes += m.params.encodedDataLength;
+    if (m.method === 'Network.loadingFinished' && m.params && m.params.encodedDataLength) {
+      bytes += m.params.encodedDataLength;
+      if (BW_DIAG) {
+        const u = reqUrls.get(m.params.requestId) || '?';
+        const key = u.replace(/^https?:\/\//, '').split('?')[0].slice(0, 120);
+        bwMap.set(key, (bwMap.get(key) || 0) + m.params.encodedDataLength);
+      }
+    }
     if (m.id && pend.has(m.id)) { pend.get(m.id)(m); pend.delete(m.id); }
   });
   await new Promise((res, rej) => { ws.addEventListener('open', res); ws.addEventListener('error', rej); });
@@ -583,13 +596,25 @@ const lanes = HOSTS.map((host, idx) => ({
       // page/csrf is stale: reload once, then retry; if it still happens, leave the row
       // unwritten so run-all requeues it instead of recording an `unknown` verdict.
       const isMagicNoise = /sending a (login|magic) link/i.test(text);
-      if (isMagicNoise) {
-        // Keep the raw response signature in the job log: "trouble sending a login link"
-        // is the Yelp/DataDome client soft-block, distinct from encoded-path route noise.
-        // Redact the submitted email; caps keep the JSONL small.
+      const isTroubleLink = /trouble sending a (login|magic) link/i.test(text);
+      if (isTroubleLink) {
+        // Yelp refused to compare the password and tried (but failed) to send a magic link.
+        // This is a burned/soft-blocked exit, not encoded-path route noise: reject at once
+        // so run.js rotates a fresh exit instead of retrying/reloading rows on this one.
         rec({
-          event: 'route_noise_body', at: i + 1, status: r.status,
-          kind: /trouble sending/i.test(text) ? 'trouble_link_delivery' : 'magic_route',
+          event: 'route_noise_body', at: i + 1, status: r.status, kind: 'trouble_link_delivery',
+          emailKind: i === 0 && CANARY_FIRST ? 'canary' : 'row',
+          body: String(r.body || '').replace(c.email, '<email>').slice(0, 220),
+        });
+        abandonReason = (CANARY_FIRST && i === 0) ? 'canary_trouble_link' : 'trouble_link_delivery';
+        blocked = true;
+        break;
+      }
+      if (isMagicNoise) {
+        // Encoded-path route noise ("We're sending a login link"), distinct from the
+        // trouble-link soft-block above. Redact the submitted email in the log.
+        rec({
+          event: 'route_noise_body', at: i + 1, status: r.status, kind: 'magic_route',
           emailKind: i === 0 && CANARY_FIRST ? 'canary' : 'row',
           body: String(r.body || '').replace(c.email, '<email>').slice(0, 220),
         });
@@ -779,6 +804,10 @@ const lanes = HOSTS.map((host, idx) => ({
 
   const avg = a => a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : 0;
   finished = true;
+  if (BW_DIAG) {
+    const top = [...bwMap.entries()].sort((a, b) => b[1] - a[1]).slice(0, 30).map(([u, n]) => ({ u, n }));
+    rec({ event: 'bw_top', total: bytes, top });
+  }
   rec({ event: 'summary', mode: 'fast', processed: msAll.length, posted, validated, success, unable, link, closed, unknown,
         linkDevice, linkDelivery, abandonReason, routeNoise: unresolved, tokFail,
         r429, r403, r407, blocked, paceSleepMs, avgTokMs: avg(tokAll), avgPostMs: avg(postAll), avgMs: avg(msAll),
