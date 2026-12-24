@@ -11,6 +11,12 @@ description: Vận hành Yelp ops 24/7 như nhân viên full-time: tự lập k�
 > **Repo root = thư mục chứa `AGENTS.md`.** Mọi lệnh chạy từ đó.
 > Nếu skill đang nằm ở `.opencode/skills/yelp-operator/`, repo root là `../../..`.
 > **Có đơn mới (target + số lượng + nội dung) → làm đúng Runbook mục 17, không cần hỏi lại các bước kỹ thuật.**
+> **Cập nhật 2026-12-24 — driver đăng bài:** đã chuyển từ GPMLogin sang **Nexium**
+> (`posting.driver: nexium`, MCP `http://127.0.0.1:19996/mcp`, header `X-Nexium-Token`,
+> token env `NEXIUM_TOKEN` hoặc `agent/data/nexium.json`, mapping `agent/data/nexium-profiles.json`).
+> Kiểm tra: `node agent/bin/cli.js nexium --action status --json`. Các mục còn nhắc GPMLogin
+> bên dưới là lịch sử/rollback (`posting.driver: gpmlogin`); luồng hiện tại dùng Nexium
+> (chi tiết kỹ thuật: `AGENTS.md` mục 15).
 
 ## 0. Kỹ năng dùng lệnh — tiết kiệm token (bắt buộc)
 
@@ -732,9 +738,20 @@ daemon có thể đang giữ lock. Đừng hoảng, cũng đừng tự unpause.
 - [ ] Báo cáo ngày đã gửi (nếu đến giờ).
 - [ ] Handover 3 dòng: `State / Next / Watch`.
 
-## 16. GPMLogin posting driver + chọn account/proxy theo metro (2026-12-20)
+## 16. Posting driver hiện tại: Nexium (thay GPMLogin từ 2026-12-24) + chọn account/proxy theo metro
 
-### 16.1. Luồng đăng bài
+> Phần mô tả GPMLogin chi tiết bên dưới giữ lại làm lịch sử/rollback (`posting.driver: gpmlogin`).
+> Luồng đang chạy: `posting.driver: nexium`, module `agent/src/browser/nexium.js` (+ `nexiumProfiles.js`, `posting.js`),
+> MCP `http://127.0.0.1:19996/mcp` header `X-Nexium-Token`, token env `NEXIUM_TOKEN` hoặc `agent/data/nexium.json`,
+> mapping `agent/data/nexium-profiles.json`; profile tạo/adopt lazy theo email, start trả `ws_url` (Zero-Port Pipe CDP),
+> đổi proxy sau khi tạo qua REST `PATCH /api/v1/profiles/{id}`; timezone lệch IP proxy → `GPM_TZ_MISMATCH`;
+> lệnh `node agent/bin/cli.js nexium --action status|probe|stop-all --json`; test `agent/test/nexium.test.js`.
+> Không gửi header `Sec-Fetch-*` tới MCP Nexium (server trả 403) — client dùng `node:http(s)`.
+> Pipe WS của Nexium không nhận global `WebSocket` (undici) — `agent/src/browser/rawWs.js` mở handshake tối giản qua `net/tls` (không Origin/extension).
+> Đừng thay lại bằng `new WebSocket(ws_url)`; `allow_network_sniffer: true` là bắt buộc để `Network.enable` chạy.
+> Mã lỗi nội bộ `GPM_SESSION_FAILED`/`GPM_INFRA`/`GPM_TZ_MISMATCH` và tên event `gpm_*` giữ nguyên để tương thích CLI/runbook.
+
+### 16.1. Luồng đăng bài (GPMLogin legacy)
 - Luồng đăng review (`run`/`post`/`batch`/daemon) dùng **GPMLogin thay local Chrome** (`posting.driver: gpmlogin`, `posting.concurrency: 2`, worker pool trong runner/daemon; offline/mock vẫn tuần tự). Precheck/validate và `loginfarm.js` **không đổi**.
 - Driver: `agent/src/browser/gpmlogin.js` — gọi MCP HTTP JSON-RPC `gpmlogin.url` (`http://127.0.0.1:9495/mcp`), token env `GPMLOGIN_TOKEN` → file `agent/data/gpmlogin.json` (gitignored). CDP handle riêng, `setupLane` không áp fingerprint override (GPMLogin tự spoof), kiểm timezone browser khớp timezone IP proxy (lệch → `update_profile timezone` + restart 1 lần; vẫn lệch → `GPM_TZ_MISMATCH`).
 - **Chỉ đăng nhập bằng session có sẵn** (không bao giờ login password trong luồng đăng): thứ tự **DB `accounts.session_json` → Sheet cột I (chỉ đọc khi DB thiếu/hết hạn) → `precheck_results.cookie_json` (valid mới nhất)**. Thiếu/hết phiên/check fail → item giữ `PENDING`, error_code `GPM_SESSION_FAILED`, đúng câu **`đăng nhập qua gpm login bằng session không thành công`**, log `gpm_session_failed`; không đánh dấu account chết, không gọi Telegram.
@@ -774,7 +791,7 @@ daemon có thể đang giữ lock. Đừng hoảng, cũng đừng tự unpause.
 
 ### 17.2. Trình tự bắt buộc (mọi lệnh có `--json`, chạy từ repo root)
 1. `node agent/bin/cli.js status --json`: cần `paused=no`, `lock=none`. Nếu `paused` → xử lý theo mục 4.1. Nếu daemon đang chạy/lock → one-shot sẽ `LOCKED`: báo chủ hoặc chờ, không force lock, không retry mù.
-2. `node agent/bin/cli.js gpmlogin --action status --json`: cần `reachable=yes`; nếu không → P0 báo chủ (GPMLogin tắt/token thiếu), chưa đăng.
+2. `node agent/bin/cli.js nexium --action status --json`: cần `reachable=yes`; nếu không → P0 báo chủ (Nexium tắt/token thiếu), chưa đăng.
 3. `node agent/bin/cli.js observe --enrich --alias <alias> --json`: kiểm `summary.complete=true` và `summary.city` có giá trị. Thiếu city → **DỪNG**, báo chủ (strict metro không cho đoán); lỗi mạng thì thử lại đúng 1 lần.
 4. `node agent/bin/cli.js identity --action capacity --city "<city>" --json`: cần `summary.validGeoWithSession >= N`. Thiếu → báo chủ số hiện có/thiếu, đề xuất giảm N hoặc bổ sung account cùng metro; **không dùng account khác metro**. (Số này chưa trừ cooldown; nếu bước 7 ra ít hơn N thì xem `skipped`.)
 5. **Proxy:** không chuẩn bị tay. `_resolveGpmProxy` tự kiểm proxy đang pin (live), tự chọn proxy khớp metro trong pool, hoặc tự lấy **GeoNode geo-targeted trước** rồi fallback SocksNode API; không có thì trả `PROXY_GEO_MISMATCH` (item PENDING). Chỉ cần credentials sẵn có (mục 17.4) — không in secret.
@@ -787,7 +804,7 @@ daemon có thể đang giữ lock. Đừng hoảng, cũng đừng tự unpause.
    - Sheet tab `Bài đăng` có dòng encid; tab `Tài khoản` cập nhật cột I (cookie) / M (map quán); nếu nghi lệch chạy `profiles --sync-sheet --json` (bắt buộc sync sau batch).
    - **BẮT BUỘC sau MỖI review (kể cả `already`):** chạy `node agent/bin/cli.js profiles --sync-sheet --json` để đồng bộ trạng thái account trên tab `Tài khoản` thành **Used (đã review)** (cột H, kèm M map quán), rồi kiểm/xác nhận tab `Bài đăng` đã có dòng encid + link (review_sheet_sync tự append/update khi đăng; nếu thiếu chạy lại sync). Thứ tự: sync trạng thái account → sync kết quả bài đăng → báo chủ. Không chờ chủ nhắc.
    - **Countdown cột H (2026-12-20):** account `Used` hiển thị `Used (còn Xd Yh)` (hoặc `Xh Ym` nếu <1 ngày) tính từ `review_history.posted_at` mới nhất; đủ **5 ngày** thì lần sync kế tiếp tự trả về `Valid`. Đây là logic trong `agent/src/ops/sheetSync.js` (`statusForAccount`/`usedStatusAt`), không phải Apps Script; muốn cập nhật số đếm thì chạy `profiles --sync-sheet --json` (sau mỗi review hoặc khi cần).
-   - Observer +1/+3/+7/+30 đã lên lịch (`observe --report --json` / `review_history`); engagement +1/+3/+5/+7 nằm trong `agent/data/gpmlogin-profiles.json`.
+   - Observer +1/+3/+7/+30 đã lên lịch (`observe --report --json` / `review_history`); engagement +1/+3/+5/+7 nằm trong `agent/data/nexium-profiles.json` (legacy GPMLogin: `gpmlogin-profiles.json`).
    - Báo chủ ngắn: đã đăng xong bao nhiêu/N, verdict, link, lỗi còn lại (nếu có), next.
 10. Thiếu item vì cooldown/cap → hẹn chạy phần còn lại sau cooldown (hoặc để daemon), không seed trùng.
 
@@ -795,24 +812,24 @@ daemon có thể đang giữ lock. Đừng hoảng, cũng đừng tự unpause.
 | Kết quả | Nghĩa | Việc làm |
 |---|---|---|
 | exit 0, `summary.done ≥ 1` | xong | kiểm chứng bước 9 |
-| `GPM_SESSION_FAILED` (message `đăng nhập qua gpm login bằng session không thành công`) | phiên account chết/không có trong DB/Sheet/precheck | item PENDING; báo chủ account + nguồn đã thử; **không** login password/validate lại; chờ chủ cập nhật cookie |
-| `GPM_INFRA` | GPMLogin tắt/lỗi, ProxyCheckFailed | kiểm `gpmlogin --action status`, `proxies --action status`; item PENDING retry ~2 phút; báo nếu kéo dài |
+| `GPM_SESSION_FAILED` (message `đăng nhập qua nexium bằng session không thành công`) | phiên account chết/không có trong DB/Sheet/precheck | item PENDING; báo chủ account + nguồn đã thử; **không** login password/validate lại; chờ chủ cập nhật cookie |
+| `GPM_INFRA` | Nexium tắt/lỗi, launch không lên CDP pipe, ProxyCheckFailed | kiểm `nexium --action status`, `proxies --action status`; item PENDING retry ~2 phút; báo nếu kéo dài |
 | `PROXY_GEO_MISMATCH` | pool không có proxy khớp + auto-fetch thất bại | xem log `gpm_proxy_geonode_no_match`/`gpm_proxy_autofetch_failed`; kiểm creds GeoNode/SocksNode; item PENDING ~15 phút; báo chủ |
-| `GPM_TZ_MISMATCH` | timezone GPMLogin không chỉnh được theo IP proxy | item PENDING ~30 phút; báo infra |
+| `GPM_TZ_MISMATCH` | timezone browser Nexium lệch timezone IP proxy | item PENDING ~30 phút; kiểm proxy/metro, báo infra |
 | `METRO_MISMATCH` | item cũ/account khác metro | item DEAD; không retry; seed lại đúng metro |
 | exit 1 config/usage | sai flag/config | đọc `error.hint`, sửa lệnh; không retry mù |
 | exit 2/3/4 | rate-limit / drift / proxy-session | theo mục 8.1 |
 | `LOCKED` / daemon running | one-shot bị chặn | không force lock; báo chủ hoặc chờ daemon rảnh |
 
 ### 17.4. Đã có sẵn — KHÔNG cần tìm/đoán/cấu hình lại (lúc ghi 2026-12-20)
-- GPMLogin `127.0.0.1:9495/mcp` chạy sẵn; token `agent/data/gpmlogin.json` (env `GPMLOGIN_TOKEN` ưu tiên); client `agent/src/browser/gpmlogin.js`.
+- Nexium `127.0.0.1:19996/mcp` chạy sẵn; header `X-Nexium-Token`, token env `NEXIUM_TOKEN` hoặc `agent/data/nexium.json`; client `agent/src/browser/nexium.js` (REST `PATCH /api/v1/profiles/{id}` dùng khi đổi proxy). Legacy GPMLogin `127.0.0.1:9495/mcp` + `gpmlogin.json` chỉ dùng khi `posting.driver: gpmlogin`.
 - GeoNode creds `agent/data/geonode.json`; SocksNode key env `SOCKSNODE_API_KEY` hoặc `agent/data/socksnode.json` (còn ~4.22 GB); pool `_local/pools/proxies.txt` (7 alive lúc ghi); observer pool `_local/pools/observers.txt`.
 - LLM: `LLM_API_KEY` đã set; cấu hình `gen` trong `config.yaml`.
 - Sheet: `agent/data/sheet.json` + `google-service-account.json` sẵn; `sheet.autoSync=true`, `clearSessionAfterSync=false`.
 - Observer/Fusion key có sẵn (env hoặc `agent/data/fusion.json`); `observe --enrich` chạy được.
-- Config đã chốt: `posting.driver=gpmlogin`, `concurrency=2`, `autoFetchProxy=true`; `seed.requireSameMetro=true`, `allowCrossMetro=false`; `browserCreateMs=150000`; `chrome.journey=true`, dwell 2500–7000ms; humanize A/B/D bật sẵn (`agent/src/browser/humanize.js`).
+- Config đã chốt: `posting.driver=nexium`, `concurrency=2`, `autoFetchProxy=true`; `seed.requireSameMetro=true`, `allowCrossMetro=false`; `browserCreateMs=150000`; `chrome.journey=true`, dwell 2500–7000ms; humanize A/B/D bật sẵn (`agent/src/browser/humanize.js`).
 - Dữ liệu lúc ghi: accounts 10869 tổng; DB `state=valid` 389 (CLI `status` báo valid 1059 vì cộng `new`); valid có city/tz + session DB **317** (SF 52, LA 38, Houston 13, NY 10, Las Vegas 9, San Diego 8); `pinned=0` (auto-pin khi đăng); `targets=0`, `items=0`; daemon down; paused=no; lock none. Số tươi luôn lấy bằng `identity --action capacity --city "<city>" --json`.
-- Seed cho phép account `state=valid` có city/tz mà chưa pin proxy (driver gpmlogin); account khác metro bị loại; target thiếu city bị loại (`noCity`).
+- Seed cho phép account `state=valid` có city/tz mà chưa pin proxy (driver nexium/gpmlogin); account khác metro bị loại; target thiếu city bị loại (`noCity`).
 - Vùng KHÓA: precheck/fingerprint/canary/magic-link (`AGENTS.md` mục 11–13) — không đụng khi chạy đơn.
 
 ### 17.5. Tuyệt đối không làm khi có đơn
@@ -836,3 +853,9 @@ daemon có thể đang giữ lock. Đừng hoảng, cũng đừng tự unpause.
 - **Seed thật có thể chọn account khác với seed dry-run trước đó** (cùng alias vẫn ra id khác): đừng dùng id/account trong `data.sample` của dry-run để báo cáo như id thật; lấy id thật từ `inspect`/`status` sau khi seed thật, hoặc chỉ báo account sau khi đã xác nhận từ DB/CLI.
 - **Item id trong `inspect`:** `inspect --id` cần id thật trong DB; nếu `CONFIG_ERROR item not found` nghĩa là id đó chỉ có trong sample dry-run (hoặc gõ sai), không phải item đã seed.
 - **Sync Sheet diff-only (2026-12-20):** `profiles --sync-sheet` / sync sau review / `validate` batch mặc định **chỉ PUT ô có giá trị thay đổi** (so khớp cell hiện có trên Sheet); output có `updated/unchanged/changedCells`. Chỉ khi chủ **cho phép rõ ràng** mới dùng `profiles --sync-sheet --force-all` để ghi lại toàn bộ ô (hoặc `profiles --reconcile-sheet` — vốn ghi lại cả tab, cũng phải xin phép). Không tự ý dùng `--force-all`.
+- **KHÔNG sửa `config.yaml` bằng `Get-Content -Raw` / `Set-Content` mặc định của Windows PowerShell 5.1:** nó đọc UTF-8 thành ANSI rồi ghi lại → mojibake tiếng Việt (`TÃ i khoáº£n`, `BÃ i Ä‘Äƒng`, `sessionFailureMessage`), làm `profiles --sync-sheet` lỗi `sheets GET 400 Unable to parse range: 'TÃ i khoáº£n'!A1:Z1` (CLI báo `SCHEMA_DRIFT`). Sửa bằng cách ghi UTF-8 no-BOM qua Node hoặc edit tool; kiểm `git diff config.yaml` chỉ đúng dòng giá trị thay đổi. Nếu gặp lỗi 400 range mojibake → sửa `sheet.tab`/`sheet.reviewTab`/`gpmlogin.sessionFailureMessage` rồi chạy lại sync.
+- **Chạy item đúng `nextRunAt` nhưng bị `TARGET_COOLDOWN`:** bình thường khi 2 bài cùng target quá gần (Medium 12–24h, Large 6–12h, Small 48–96h). `run` trả `exit 0, retry:1, done:0`, item vẫn `PENDING`; xem `inspect --id <id> --json` → `data.nextRunAt` mới rồi hẹn automation lúc sau (nhớ activeHours: Texas mở 14:30Z, đóng 04:00Z; OR mở 16:30Z, đóng 06:00Z). Không retry mù, không `--ignore-active-hours`.
+- **SCHEMA_DRIFT `missing: data.createReview...` + `navigatedTo .../unconfirmed_review/<biz>` (2026-12-21):** Post đã bấm, GQL `CreateReview` trả response rỗng/không đọc được (`status:null`, body text 0 bytes) và trang chuyển sang `/unconfirmed_review/...` → item DEAD `SCHEMA_DRIFT`, `mutated=1`, `result=null`. Đây là bài **chưa xác nhận** (có thể Yelp yêu cầu verify account/điện thoại), không phải đã đăng chắc chắn. Không `retry-dead` mù (dễ trùng bài); báo chủ kèm snapshot + account để kiểm tra email/SMS Yelp trước; nếu muốn thử lại phải để guard `listMyReviews` chạy và cân nhắc rủi ro.
+- **`PROXY_GEO_MISMATCH` do cạn SocksNode (2026-12-22):** log `exit_geo_lookup_failed ... proxy CONNECT rejected with 466` cho pool cũ + `gpm_proxy_geonode_no_match` (thử 12 session) + `gpm_proxy_autofetch_failed ... SocksNode API 402: Remaining bandwidth must be positive`; `proxies --action status` báo `remainingGb` âm (vd -0.79). Item giữ `PENDING` (retry ~15 phút), không DEAD, không dùng proxy sai. Cần chủ nạp thêm dung lượng SocksNode (hoặc thêm proxy pool khớp metro account). Nếu account city có dạng `"Jacksonville, FL"` mà GeoNode báo `lastReason: proxy_city_Jacksonville_not_Jacksonville, FL` → nghi lỗi chuẩn hoá city/state trong `_fetchMatchingGeoNodeProxy` (tách state khỏi city trước khi tạo token geo); ghi nhận để sửa khi chủ duyệt, không tự sửa giữa lượt đăng.
+- **GPMLogin chập chờn khi SocksNode cạn (2026-12-23):** `gpmlogin --action status` có lúc báo `GPM_INFRA` vài giây rồi gọi lại OK; `batch` có thể lỗi `engagements ProxyCheckFailed` (proxy SocksNode cũ chết) hoặc `start_profile` timeout 30s (`operation was aborted due to timeout`) sau khi GeoNode tạo profile OK → `GPM_INFRA`, item `PENDING`, `nextRunAt` ~+2 phút. Đây là lỗi hạ tầng (proxy/GPMLogin), không phải policy: kiểm `proxies --action status` (`remainingGb`), không retry mù nhiều lần trong cùng giờ, báo chủ nạp SocksNode/restart GPMLogin.
+- **Enrich-fast chạy 15 luồng (chủ yêu cầu 2026-12-22):** lần sau chạy `enrich-fast` phải chạy **15 luồng song song cùng lúc** (hiện code vẫn tuần tự 1 luồng trong `fastEnrich.js` — cần bổ sung concurrency 15 trước khi chạy mẻ lớn kế tiếp; precheck thì dùng 15–16 workers).

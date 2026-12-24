@@ -191,3 +191,57 @@ Mục tiêu: giảm bytes proxy/1 verdict mà vẫn giữ nguyên canary gate, f
   vì vậy dùng `--workers 1 --chunk 250` (mặc định chunk 250) để 1 job/exit xử lý nhiều row,
   tránh `--chunk 1` + nhiều workers (mỗi job/chunk là 1 page load mới).
 - `route_noise_body`/`bw_top` trong `_local/runs/<runId>/job-*.jsonl` cho biết ngay vì sao tốn bytes.
+
+## 9. Findings 2026-12-23 — token single-use, soft-block retry/reload, trần throughput 1 page
+
+> Bối cảnh: GeoNode `geonode_GTXwfgOtco` (proxy mới user cấp), B remote session (WinDisc 800x600), Chrome 159.0.8154.113, worker 159. Mọi thử nghiệm dùng temp dir/script ngoài repo, không ghi `bridge.db`.
+
+### 9.1 hCaptcha token là single-use (KHÔNG tái sử dụng)
+
+Test trên exit sạch thật (GeoNode AT&T `108.90.64.126`, session `ae08cb5f`), email synthetic `@gmail.com`:
+
+- Mint token mới → POST → `The email address or password you entered is incorrect.` (`invalid`/clean).
+- Dùng lại đúng token đó 4 lần → cả 4 lần `We're unable to log you in right now.` (`unable`).
+- Mint token mới khác → POST → `incorrect` ngay (`invalid`).
+- Dùng lại token mới 2 lần → cả 2 lần `unable`.
+
+Kết luận: token hCaptcha **single-use**, Yelp validate mỗi POST; tái dùng = `unable` (giống token rỗng). Không thể mint 1 lần dùng vĩnh viễn; mỗi dòng bắt buộc mint token mới. `invalid_domain` (`@example.invalid`) trên lần clean trả `incorrect` bình thường → synthetic canary domain không phải nguyên nhân.
+
+### 9.2 Soft-block `trouble sending a login link` là retryable, không phải burn vĩnh viễn
+
+Pattern lặp lại trên nhiều exit sạch (cùng exit/GeoNode session):
+
+- Lần POST đầu tiên (token mint đầu thường chậm 8–12s, có lúc `tokfail` 12s) → `trouble sending a login link`.
+- Retry vài lần mint token mới; **sau khi reload `/login/`** (sau 2 lần trouble) thì lần 3–4 trả `incorrect` (clean).
+- Ví dụ exit `108.90.64.126`:
+  - `FP_PARITY=0`: `tokfail(12.2s) → trouble → invalid` (try 3, `@example.invalid`).
+  - `FP_PARITY=1`: `trouble(10.0s) → trouble → (reload) trouble → invalid` (try 4 `@gmail.com`).
+  - Sau khi đã clean, mint token mới ngay có thể lại `trouble` (risk decision theo request/token), retry/reload vẫn cứu được.
+- Có exit burned thật: 2 exit (Comcast/Rocks) fail 12–17 lần tries liên tiếp không clean → cần cap retry/reload để không đốt proxy.
+
+**Hệ quả với code hiện tại:** `agent/src/precheck/worker.js` đang fail-fast ngay lần `trouble_link` đầu tiên (`blocked=true`, `abandonReason=canary_trouble_link|trouble_link_delivery`) và canary gate reject exit sau 1 POST. Với hành vi Yelp 2026-12-23, cách này bỏ oan exit sạch → 0 verdict/burn hàng loạt. Cần thay bằng **retry ladder bounded + reload sau 2 trouble**, áp dụng cả canary; giữ nguyên bộ verdict clean `{invalid, valid, closed}` và `MAX_SESSION_BURNS=30`.
+
+### 9.3 Throughput: mint là bottleneck thật, 1 page ~1 token/s
+
+Đo trực tiếp trên 1 page (đã warmup):
+
+| Test | Kết quả |
+|---|---:|
+| Warmup mint đầu (fresh page) | 8–12s; đôi lúc `tokfail` 12s |
+| Serial 8 token | 9.97s (~1.25s/token, **0.80 token/s**) |
+| 8 widget execute song song | 7.22s (~0.90s/token, **1.11 token/s**; token về 2.6–7s) |
+| 32 widget song song | 31.2s, chỉ 28/32 token, 4 lỗi/timeout → **~0.9 token/s** (bão hoà) |
+| 2 tab cùng 1 Chrome, mỗi tab 8 token | warmup fail cả 2; 7+5=12 token / 15.5s (**0.77 token/s**, tệ hơn 1 tab) |
+| 8 POST song song | wall 1.7–2.9s, tất cả HTTP 200 |
+| 32 POST song song (encoded path) | wall 4.76s, ~6.7 POST/s, **0 × 429/403** (exit lúc đó đang trouble) |
+
+Kết luận:
+- 1 page trần ~1 token/s (kể cả tăng widget song song); 2 tab cùng browser không scale.
+- POST song song đủ nhanh, không bị 429/403 với burst 32 POST; **mint là bottleneck**.
+- `100 dòng/20s` cho 1 worker/1 page là **bất khả thi** (100 token tối thiểu ~90–110s). Muốn đạt ~5 dòng/s phải chạy **≥5–6 Chrome process độc lập** (không phải nhiều tab cùng Chrome), mỗi process 1 exit sạch; kèm retry/reload và cap để giảm flake.
+
+### 9.4 Ghi chú vận hành khi test
+
+- Thử nghiệm dùng các biến `HC_EXP`, `HC_TRIES`, `HC_CONC`, `HC_MULTI`, `EXP_FP_PARITY`, `FORCE_LINE`, script đặt tạm ở `C:\Users\Public\hcexp`/`fptest` trên B (không thuộc repo).
+- `trouble_link` không còn là bằng chứng đủ để kết luận exit burned/client-side; cần ít nhất 3–4 fresh-token attempts + reload trước khi kết luận (trừ khi gặp `r403`/`r407`/429/2FA).
+- Kế hoạch tối ưu tốc độ + giảm flaky: xem `PRECHECK_OPTIMIZATION_PLAN.md`.

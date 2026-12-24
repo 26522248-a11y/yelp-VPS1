@@ -866,11 +866,11 @@ const methods = {
   async _createInBrowser(ctx, input) {
     let openBrowser = null;
     let setupTab = null;
-    const useGpm = !!(this.cfg.posting && this.cfg.posting.driver === 'gpmlogin');
+    const useGpm = require('../../browser/posting').isManaged(this.cfg);
     if (useGpm) {
-      // GPMLogin owns the browser + fingerprint. Never apply the local-login
-      // fingerprint overrides; only enable the CDP domains for the lane.
-      ({ setupLane: setupTab } = require('../../browser/gpmlogin'));
+      // Nexium/GPMLogin owns the browser + fingerprint. Never apply the
+      // local-login fingerprint overrides; only enable the CDP domains.
+      setupTab = require('../../browser/posting').moduleFor(this.cfg).setupLane;
     } else {
       try {
         ({ openBrowser, setupTab } = require('../../browser/loginfarm'));
@@ -900,8 +900,8 @@ const methods = {
     };
     try {
       if (owned && useGpm) {
-        throw new AppError(CODES.CONFIG_ERROR, 'GPMLogin driver requires an active profile handle passed by the session opener', {
-          hint: 'Run posting through run/post/batch so the session is seeded into GPMLogin before submit.',
+        throw new AppError(CODES.CONFIG_ERROR, 'managed posting driver requires an active profile handle passed by the session opener', {
+          hint: 'Run posting through run/post/batch so the session is seeded into the managed browser profile before submit.',
         });
       }
       if (owned) await launchStagger({ cfg: this.cfg, log: this.log });

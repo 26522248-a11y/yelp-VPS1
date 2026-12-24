@@ -157,7 +157,7 @@ const COMMANDS = {
     flags: {
       accounts: { type: 'string' },
       limit: { type: 'int', min: 1, max: 10000 },
-      workers: { type: 'int', min: 1, max: 16 },
+      workers: { type: 'int', min: 1, max: 20 },
       chunk: { type: 'int', min: 1, max: 1000 },
       provider: { type: 'string', choices: ['auto', 'socksnode', 'geonode'] },
       'skip-lines': { type: 'int', min: 0, max: 100000 },
@@ -187,6 +187,7 @@ const COMMANDS = {
       accounts: { type: 'string' },
       email: { type: 'string' },
       limit: { type: 'int', min: 1, max: 10000 },
+      concurrency: { type: 'int', min: 1, max: 50 },
       'no-fallback': { type: 'bool' },
       'no-sheet': { type: 'bool' },
       refresh: { type: 'bool' },
@@ -285,8 +286,13 @@ const COMMANDS = {
     flags: { probe: { type: 'bool' } },
     positional: 0,
   },
+  nexium: {
+    summary: 'Nexium posting driver: status (read-only), probe (connectivity), stop-all (orphans owned by dead PIDs)',
+    flags: { action: { type: 'string', choices: ['status', 'probe', 'stop-all'] } },
+    positional: 0,
+  },
   gpmlogin: {
-    summary: 'GPMLogin driver: status (read-only), probe (connectivity), stop-all (orphans owned by dead PIDs)',
+    summary: 'legacy GPMLogin driver: status (read-only), probe (connectivity), stop-all (orphans owned by dead PIDs)',
     flags: { action: { type: 'string', choices: ['status', 'probe', 'stop-all'] } },
     positional: 0,
   },

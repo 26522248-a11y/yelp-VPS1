@@ -681,7 +681,8 @@ async function seedOneShot(ctx, f) {
 // pool must not block that chain; local/offline drivers still require a pool.
 function needsProxyPreflight(cfg) {
   const p = (cfg && cfg.posting) || {};
-  return !(p.driver === 'gpmlogin' && p.autoFetchProxy !== false);
+  const managed = p.driver === 'nexium' || p.driver === 'gpmlogin';
+  return !(managed && p.autoFetchProxy !== false);
 }
 
 const GPM_RESOURCE_CODES = ['GPM_SESSION_FAILED', 'PROXY_GEO_MISMATCH'];
@@ -1970,27 +1971,33 @@ async function cmdDoctor(ctx) {
     return 'not_configured (GQL fallback)';
   })();
   add('fusion', true, fusion, 'Optional: agent/data/fusion.json {"apiKey":"..."} or YELP_FUSION_API_KEY', false);
-  // GPMLogin driver: never fatal here; --probe performs the live MCP handshake.
+  // Managed posting driver (Nexium default, legacy GPMLogin): never fatal here;
+  // --probe performs the live MCP handshake.
   try {
-    const gpm = require('../browser/gpmlogin');
-    const driver = (ctx.cfg.posting && ctx.cfg.posting.driver) || 'gpmlogin';
-    const tokenPresent = !!gpm.tokenOf(ctx.cfg);
-    if (driver !== 'gpmlogin') {
-      add('gpmlogin', true, `driver=${driver} (not used)`, '', false);
+    const driver = (ctx.cfg.posting && ctx.cfg.posting.driver) || 'nexium';
+    const managed = driver === 'nexium' || driver === 'gpmlogin';
+    const drv = require('../browser/posting').moduleFor(ctx.cfg);
+    const tokenPresent = !!drv.tokenOf(ctx.cfg);
+    const label = managed ? driver : 'posting';
+    if (!managed) {
+      add('nexium', true, `driver=${driver} (not used)`, '', false);
     } else if (!tokenPresent) {
-      add('gpmlogin', false, 'token not configured', 'Set GPMLOGIN_TOKEN or agent/data/gpmlogin.json {"token":"..."}', false);
+      add(label, false, 'token not configured', driver === 'nexium'
+        ? 'Set NEXIUM_TOKEN or agent/data/nexium.json {"token":"..."} (header X-Nexium-Token)'
+        : 'Set GPMLOGIN_TOKEN or agent/data/gpmlogin.json {"token":"..."}', false);
     } else if (ctx.args.flags.probe && !ctx.cfg.offline) {
       try {
-        const gs = await gpm.status(ctx.cfg, { timeoutMs: 4000 });
-        add('gpmlogin', true, `reachable (${gs.server && gs.server.version || '?'}; ${gs.profilesTotal} profiles; ${gs.mapped} mapped)`, '', false);
+        const gs = await drv.status(ctx.cfg, { timeoutMs: 4000 });
+        add(label, true, `reachable (${gs.server && gs.server.version || '?'}; ${gs.profilesTotal} profiles; ${gs.mapped} mapped)`, '', false);
       } catch (e) {
-        add('gpmlogin', false, `unreachable: ${gpm.redact((e && e.message) || e)}`, 'Start GPMLogin and check gpmlogin.url', false);
+        add(label, false, `unreachable: ${drv.redact((e && e.message) || e)}`,
+          driver === 'nexium' ? 'Start Nexium and check nexium.url / X-Nexium-Token' : 'Start GPMLogin and check gpmlogin.url', false);
       }
     } else {
-      add('gpmlogin', true, 'token configured (run doctor --probe for live MCP check)', '', false);
+      add(label, true, 'token configured (run doctor --probe for live MCP check)', '', false);
     }
   } catch (e) {
-    add('gpmlogin', false, String((e && e.message) || e).slice(0, 160), 'Check agent/src/browser/gpmlogin.js', false);
+    add('posting', false, String((e && e.message) || e).slice(0, 160), 'Check agent/src/browser/nexium.js', false);
   }
   // Google Sheet export: non-fatal, but a revoked service-account key must be
   // visible here instead of surfacing as a mysterious 400 during a job.
@@ -2152,6 +2159,7 @@ const REGISTRY = {
   status: { run: cmdStatus, lock: false, readOnly: true },
   health: { run: cmdHealth, lock: false, readOnly: true },
   inspect: { run: cmdInspect, lock: false, readOnly: true },
+  nexium: { run: cmdNexium, lock: false },
   gpmlogin: { run: cmdGpmlogin, lock: false },
   seed: { run: cmdSeed, lock: false },
   gen: { run: cmdGen, lock: false, readOnly: true },
@@ -2197,20 +2205,20 @@ async function cmdEnrichFast(ctx) {
   return runFastEnrich(ctx, { flags: ctx.args.flags });
 }
 
-async function cmdGpmlogin(ctx) {
+async function cmdManagedDriver(ctx, cmdName, modPath) {
   const f = ctx.args.flags;
   const action = String(f.action || 'status');
-  const gpm = require('../browser/gpmlogin');
+  const drv = require(modPath);
   if (action === 'stop-all') {
-    const res = await gpm.stopOrphans(ctx.cfg, ctx.log);
+    const res = await drv.stopOrphans(ctx.cfg, ctx.log);
     return {
       ok: true, code: CODES.OK, exit: EXIT.OK,
       summary: { action, stopped: res.stopped.length, skipped: res.skipped },
       data: res,
-      next: ['node agent/bin/cli.js gpmlogin --action status --json'],
+      next: [`node agent/bin/cli.js ${cmdName} --action status --json`],
     };
   }
-  const s = await gpm.status(ctx.cfg, { timeoutMs: action === 'probe' ? 8000 : 5000 });
+  const s = await drv.status(ctx.cfg, { timeoutMs: action === 'probe' ? 8000 : 5000 });
   return {
     ok: true, code: CODES.OK, exit: EXIT.OK,
     summary: {
@@ -2223,9 +2231,17 @@ async function cmdGpmlogin(ctx) {
   };
 }
 
+async function cmdGpmlogin(ctx) {
+  return cmdManagedDriver(ctx, 'gpmlogin', '../browser/gpmlogin');
+}
+
+async function cmdNexium(ctx) {
+  return cmdManagedDriver(ctx, 'nexium', '../browser/nexium');
+}
+
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
-  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion, cmdValidate, cmdPrecheck, cmdPipeline, cmdEnrichFast, cmdGpmlogin,
+  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion, cmdValidate, cmdPrecheck, cmdPipeline, cmdEnrichFast, cmdGpmlogin, cmdNexium,
   cmdIdentity, cmdObserve, cmdProfiles, cmdGen, genContext,
   planAndMaybeGenerate, generateForPairs, firstSix, recentPairTexts,
   selectResourceCode, needsProxyPreflight, refineExitForGpm,

@@ -241,6 +241,12 @@ test('proxyMatch: static/live metro+state+timezone rules and least-used selectio
   assert.equal(pm.matchStatic({ host: 'global.socksnode.com', port: 10000, u: 'u-country-us-state-california-city-sanfrancisco-session-abcd-lifetime-60', p: 'x' }, sf).ok, true);
   assert.equal(pm.matchStatic({ host: 'global.socksnode.com', port: 10000, u: 'u-country-us-state-california-city-losangeles-session-abcd-lifetime-60', p: 'x' }, sf).ok, false);
   assert.equal(pm.citiesMatch('San Francisco', 'sanfrancisco'), true);
+  // Non-metro account stored as "City, ST" must still match the bare city from proxy geo.
+  assert.equal(pm.citiesMatch('Jacksonville, FL', 'Jacksonville'), true);
+  const jax = { city: 'Jacksonville, FL', tz: 'America/New_York' };
+  assert.equal(pm.matchGeo({ country: 'US', region: 'Florida', city: 'Jacksonville', timezone: 'America/New_York' }, jax).ok, true);
+  assert.equal(pm.matchStatic({ host: 'g', port: 1, meta: { country: 'us', state: 'florida', city: 'jacksonville' } }, jax).ok, true);
+  assert.equal(pm.matchGeo({ country: 'US', region: 'Florida', city: 'Miami', timezone: 'America/New_York' }, jax).ok, false);
   // live geo
   assert.equal(pm.matchGeo({ country: 'US', region: 'California', city: 'Oakland', timezone: 'America/Los_Angeles' }, sf).ok, true);
   assert.equal(pm.matchGeo({ country: 'US', region: 'California', city: 'Los Angeles', timezone: 'America/Los_Angeles' }, sf).ok, false);
@@ -326,7 +332,7 @@ test('Seeder allows a valid same-metro account without pinned proxy on the GPMLo
     });
     bridge.upsertTarget({ alias: 'biz-nopin', biz: 'BIZ-NP', name: 'NP', city: 'San Francisco', tz: 'America/Los_Angeles', hoursJson: HOURS, reviewCount: 200, category: 'Cafe' });
     const cfg = loadConfig({ dataDir: dir });
-    assert.equal(cfg.posting.driver, 'gpmlogin');
+    assert.equal(cfg.posting.driver, 'nexium');
     const seeder = new Seeder({ cfg, bridge, log: { info() {}, warn() {}, debug() {} } });
     const plan = seeder.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-nopin', TEXT)], limit: 1 });
     assert.equal(plan.items, 1, JSON.stringify(plan.skipped));
@@ -394,6 +400,8 @@ test('CLI exit/refine: GPM failures map to resource/transient; autoFetch skips p
   const { EXIT } = require('../src/core/errors');
   assert.equal(needsProxyPreflight({ posting: { driver: 'gpmlogin', autoFetchProxy: true } }), false);
   assert.equal(needsProxyPreflight({ posting: { driver: 'gpmlogin', autoFetchProxy: false } }), true);
+  assert.equal(needsProxyPreflight({ posting: { driver: 'nexium', autoFetchProxy: true } }), false);
+  assert.equal(needsProxyPreflight({ posting: { driver: 'nexium', autoFetchProxy: false } }), true);
   assert.equal(needsProxyPreflight({ posting: { driver: 'local', autoFetchProxy: true } }), true);
   assert.equal(refineExitForGpm({ errors: { GPM_SESSION_FAILED: 1 } }, EXIT.OK), EXIT.RESOURCE);
   assert.equal(refineExitForGpm({ errors: { PROXY_GEO_MISMATCH: 2 } }, EXIT.OK), EXIT.RESOURCE);

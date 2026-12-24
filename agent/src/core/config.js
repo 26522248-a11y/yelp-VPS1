@@ -65,12 +65,29 @@ const DEFAULTS = {
     preSubmitMs: 400,
   },
   worker: { recycleAfter: 40 },
-  // Posting flow driver. gpmlogin replaces local Chrome for review posting;
-  // precheck/validate keep their local Chrome path unchanged.
+  // Posting flow driver. nexium (or legacy gpmlogin) replaces local Chrome for
+  // review posting; precheck/validate keep their local Chrome path unchanged.
   posting: {
-    driver: 'gpmlogin',      // gpmlogin | local (local kept only for offline/mock)
+    driver: 'nexium',        // nexium | gpmlogin | local (local kept only for offline/mock)
     concurrency: 1,          // worker pool size; config.yaml sets 2 for real runs
     autoFetchProxy: true,    // ask provider API for a matching proxy when pool has none
+  },
+  nexium: {
+    url: 'http://127.0.0.1:19996/mcp',
+    tokenHeader: 'X-Nexium-Token',
+    tokenEnv: 'NEXIUM_TOKEN',
+    tokenFile: 'agent/data/nexium.json',
+    mappingFile: 'agent/data/nexium-profiles.json',
+    startTimeoutMs: 90000,
+    stopTimeoutMs: 10000,
+    sessionFailureMessage: 'đăng nhập qua nexium bằng session không thành công',
+    sheetFallback: 'on-missing', // off | on-missing | always
+    precheckLedgerFallback: true,
+    engagementDays: [1, 3, 5, 7],
+    transport: 'pipe',
+    enableCdp: true,
+    preferTcpCdp: false,
+    allowNetworkSniffer: true,
   },
   gpmlogin: {
     url: 'http://127.0.0.1:9495/mcp',
@@ -276,6 +293,12 @@ const SCHEMA = {
   },
   worker: { recycleAfter: D.num },
   posting: { driver: D.str, concurrency: D.num, autoFetchProxy: D.bool },
+  nexium: {
+    url: D.str, tokenHeader: D.str, tokenEnv: D.str, tokenFile: D.str, mappingFile: D.str,
+    startTimeoutMs: D.num, stopTimeoutMs: D.num, sessionFailureMessage: D.str,
+    sheetFallback: D.str, precheckLedgerFallback: D.bool, engagementDays: D.nums,
+    transport: D.str, enableCdp: D.bool, preferTcpCdp: D.bool, allowNetworkSniffer: D.bool,
+  },
   gpmlogin: {
     url: D.str, tokenEnv: D.str, tokenFile: D.str, mappingFile: D.str,
     startTimeoutMs: D.num, stopTimeoutMs: D.num, sessionFailureMessage: D.str,

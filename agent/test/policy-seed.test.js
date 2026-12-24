@@ -107,7 +107,13 @@ test('seed strict metro: only same-metro accounts are paired; cross-metro legacy
   const targets = path.join(dir, 'targets.txt');
   fs.writeFileSync(accounts, Array.from({ length: 4 }, (_, i) => `user${i + 1}@example.com:pass${i + 1}`).join('\n') + '\n');
   fs.writeFileSync(targets, [1, 2, 3].map(i => `biz-${i}|1|5|${TEXT} ${i}`).join('\n') + `\nbiz-ny|1|5|${TEXT} NY\n`);
-  const res = runCli(['seed', '--accounts', accounts, '--targets', targets, '--no-legacy', '--no-auto-enrich', '--all', '--data', dir, '--json']);
+  const cfgText = fs.readFileSync(path.join(__dirname, '..', '..', 'config.yaml'), 'utf8')
+    .replace(/^(\s*)allowCrossMetro:\s*true/m, '$1allowCrossMetro: false')
+    .replace(/^(\s*)requireSameMetro:\s*false/m, '$1requireSameMetro: true')
+    .replace(/^(\s*)allowCrossMetroOnSmall:\s*true/m, '$1allowCrossMetroOnSmall: false');
+  const cfgFile = path.join(dir, 'config-strict.yaml');
+  fs.writeFileSync(cfgFile, cfgText);
+  const res = runCli(['seed', '--accounts', accounts, '--targets', targets, '--no-legacy', '--no-auto-enrich', '--all', '--config', cfgFile, '--data', dir, '--json']);
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.equal(res.json.data.items, 3, 'strict same-metro: biz-ny gets no San Francisco account');
   const b = new Bridge(path.join(dir, 'bridge.db'), {});
@@ -419,6 +425,7 @@ test('targetWeeklyWait caps the 3rd created review on a small target for a rolli
   const policy = require('../src/core/policy');
   const dir = tmpDir('target-weekly');
   const cfg = loadConfig({ dataDir: dir });
+  cfg.seed.targetWeeklyCapSmall = 2;
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   const nowMs = Date.now();
   try {
@@ -437,6 +444,9 @@ test('a fragile target rejects cross-metro accounts unless allowCrossMetroOnSmal
   const { Seeder, inlineTarget } = require('../src/state/seed');
   const dir = tmpDir('fragile-geo');
   const cfg = loadConfig({ dataDir: dir });
+  cfg.seed.requireSameMetro = true;
+  cfg.seed.allowCrossMetro = false;
+  cfg.seed.allowCrossMetroOnSmall = false;
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
     bridge.upsertAccount({ email: 'tx@example.com', pass: 'p', state: 'valid', city: 'Houston', tz: 'America/Chicago', stickyProxyId: '127.0.0.1:9000', reviewCount: 8, ageDays: 200 });

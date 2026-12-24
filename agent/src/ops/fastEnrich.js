@@ -256,6 +256,7 @@ async function runFastEnrich(ctx, opts = {}) {
   const noFallback = !!f.noFallback;
   const noSheet = !!f.noSheet;
   const dryRun = !!f.dryRun;
+  const concurrency = Math.max(1, Math.min(50, Number(f.concurrency || f.workers || 1)));
   const fetchPublic = opts.deps && opts.deps.fetchPublic ? opts.deps.fetchPublic : null;
   const fallbackFn = opts.deps && opts.deps.runFallback ? opts.deps.runFallback : runFallbackValidate;
   const syncSheetFn = opts.deps && opts.deps.syncSheet ? opts.deps.syncSheet : null;
@@ -301,18 +302,18 @@ async function runFastEnrich(ctx, opts = {}) {
     return res.text;
   };
 
-  const rows = [];
+  const rows = new Array(candidates.length);
   const sheetEmails = [];
   let fastCount = 0;
   let fallbackCount = 0;
   let failedCount = 0;
   try {
-    for (const cand of candidates) {
+    const processOne = async (cand, idx) => {
       const email = cand.email;
       const base = { email: reveal ? email : maskTextEmail(email) };
       if (dryRun) {
-        rows.push({ ...base, tier: 'dry_run', ok: true, reason: null });
-        continue;
+        rows[idx] = { ...base, tier: 'dry_run', ok: true, reason: null };
+        return;
       }
       let tier = 'fast';
       let ok = false;
@@ -433,15 +434,25 @@ async function runFastEnrich(ctx, opts = {}) {
         const fbOk = !!(fb && fb.ok);
         if (fbOk) { fallbackCount++; sheetEmails.push(email); } else failedCount++;
         ok = fbOk;
-        rows.push({
+        rows[idx] = {
           ...base, tier, ok, reason,
           fallback: fb ? { ok: fb.ok, verdict: fb.verdict, code: fb.code, reason: fb.reason, summary: fb.summary } : null,
-        });
-        continue;
+        };
+        return;
       }
       if (!ok) failedCount++;
-      rows.push({ ...base, tier, ok, reason, geo: geoInfo, publicProfile: pubInfo });
-    }
+      rows[idx] = { ...base, tier, ok, reason, geo: geoInfo, publicProfile: pubInfo };
+    };
+    let nextIdx = 0;
+    const worker = async () => {
+      for (;;) {
+        const i = nextIdx++;
+        if (i >= candidates.length) return;
+        await processOne(candidates[i], i);
+      }
+    };
+    const n = Math.max(1, Math.min(concurrency, candidates.length || 1));
+    await Promise.all(Array.from({ length: n }, () => worker()));
   } finally {
     if (fetcher) fetcher.close();
   }
@@ -476,7 +487,7 @@ async function runFastEnrich(ctx, opts = {}) {
       mode: 'enrich-fast', precheckRunId: f.precheckRun || null,
       selected: candidates.length, fast: fastCount, fallback: fallbackCount, failed: failedCount,
       skippedEnriched: skipped.enriched, skippedOutsideAccounts: skipped.outsideAccounts, refresh,
-      dryRun, sheetSync, elapsedMs: now() - t0,
+      dryRun, concurrency, sheetSync, elapsedMs: now() - t0,
     },
     data: { rows, sheetSync },
     next: [

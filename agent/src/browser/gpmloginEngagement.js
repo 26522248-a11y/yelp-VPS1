@@ -8,8 +8,8 @@
 const { CODES } = require('../core/errors');
 const { now, truncate, sleep } = require('../core/util');
 const policy = require('../core/policy');
-const gpmlogin = require('./gpmlogin');
-const profiles = require('./gpmloginProfiles');
+const gpmlogin = require('./gpmlogin'); // shared CDP handle helpers (attachFirst/setupLane)
+const posting = require('./posting');
 const seedMod = require('./sessionSeed');
 const { resolveGpmProxy } = require('../net/gpmProxyResolve');
 
@@ -41,6 +41,8 @@ async function lightActions(B, { doSleep = sleep, waitMs = null, rnd = Math.rand
  * @param {{ cfg: any, bridge: any, proxies: any, exitGeo?: any, log: any, limit?: number, nowMs?: number, sheetSync?: any, deps?: any }} opts
  */
 async function runDueEngagements({ cfg, bridge, proxies, exitGeo = null, log, limit = 1, nowMs = Date.now(), sheetSync = null, deps = {} }) {
+  const driver = posting.moduleFor(cfg);
+  const profiles = posting.profilesFor(cfg);
   const tasks = profiles.dueEngagements(cfg, nowMs).slice(0, Math.max(0, Number(limit) || 0));
   const out = { due: tasks.length, done: [], failed: [], skipped: [] };
   if (!tasks.length) return out;
@@ -90,15 +92,15 @@ async function runDueEngagements({ cfg, bridge, proxies, exitGeo = null, log, li
       out.failed.push({ email, encid: task.encid, day: task.day, code: 'PROXY_MISSING' });
       continue;
     }
-    const gcfg = (cfg && cfg.gpmlogin) || {};
+    const gcfg = posting.sectionFor(cfg);
     const allowSheet = (gcfg.sheetFallback || 'on-missing') !== 'off';
     const sheetReader = allowSheet ? (mail) => sheet.readAccountCookie({ cfg, email: mail }) : null;
-    const openProfile = deps && typeof deps.openProfile === 'function' ? deps.openProfile : gpmlogin.openProfileForPosting;
+    const openProfile = deps && typeof deps.openProfile === 'function' ? deps.openProfile : driver.openProfileForPosting;
     let opened = null;
     try {
       opened = await openProfile({ cfg, bridge, log: logObj, account: acc, proxy, exitGeo: geo, sheetReader });
       await (deps && typeof deps.lightActions === 'function' ? deps.lightActions : lightActions)(opened.browser, { doSleep, waitMs: deps.waitMs, rnd: deps.rnd });
-      const cookies = await gpmlogin.captureCookies(opened.browser);
+      const cookies = await driver.captureCookies(opened.browser);
       if (cookies.length && seedMod.hasSessionCookie(cookies)) {
         const merged = {
           cookies,
@@ -109,7 +111,7 @@ async function runDueEngagements({ cfg, bridge, proxies, exitGeo = null, log, li
         const oldCookies = (acc.session && Array.isArray(acc.session.cookies)) ? acc.session.cookies : [];
         const changed = !oldCookies.length || seedMod.cookiesFingerprint(oldCookies) !== seedMod.cookiesFingerprint(cookies);
         if (changed || opened.source !== 'db') {
-          bridge.upsertAccount({ email, session: gpmlogin.storedSession(merged, proxy, acc), cookieAt: now() });
+          bridge.upsertAccount({ email, session: driver.storedSession(merged, proxy, acc), cookieAt: now() });
           if (cfg.sheet && cfg.sheet.autoSync !== false) {
             try {
               await sheet.syncAccounts({ cfg, bridge, emails: [email], append: true, onlyValid: true, log: logObj });

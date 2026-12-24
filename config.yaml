@@ -53,29 +53,29 @@ agent:
   seed:
     accountCooldownMinH: 18
     accountCooldownMaxH: 36
-    accountWeeklyCap: 3
+    accountWeeklyCap: 6
     targetSmallMax: 30
     targetMediumMax: 150
     targetSmallH: [48, 96]          # 2-4 days between reviews on a thin page
     targetMediumH: [12, 24]
     targetLargeH: [6, 12]
     targetDefaultH: [24, 48]
-    targetWeeklyCapSmall: 2         # rolling 7-day created reviews per target
-    targetWeeklyCapMedium: 4
-    targetWeeklyCapLarge: 7
+    targetWeeklyCapSmall: 5         # rolling 7-day created reviews per target
+    targetWeeklyCapMedium: 7
+    targetWeeklyCapLarge: 10
     targetMonthlyWindowDays: 30
-    targetMonthlyCapSmall: 5        # 20-49 reviews (>= weekly cap)
-    targetMonthlyCapMedium: 10      # 50-149 reviews
-    targetMonthlyCapLarge: 20       # >=150 reviews
+    targetMonthlyCapSmall: 8        # 20-49 reviews (>= weekly cap)
+    targetMonthlyCapMedium: 13      # 50-149 reviews
+    targetMonthlyCapLarge: 23       # >=150 reviews
     targetNrrSpikeThreshold: 2      # >2 distinct filtered reviews in 7d = cooldown
     targetNrrSpikeWindowDays: 7
-    allowCrossMetro: false
-    requireSameMetro: true          # account must be in the same metro as the target; proxy must match account address/metro
-    fragileTargetMaxReviews: 20     # <20 reviews = thin/fragile page
+    allowCrossMetro: true            # fallback for medium/large targets only
+    requireSameMetro: false          # same-metro preferred; cross-metro blocked on small targets via allowCrossMetroOnSmall=false
+    fragileTargetMaxReviews: 30     # small (<30 reviews) never gets cross-metro accounts
     allowCrossMetroOnSmall: false   # never pair an out-of-metro account on a thin page
     blockFragileTargetsForThin: true
-    accountWeeklyCapThin: 2
-    autoRatingWeights: { 4: 0.60, 5: 0.40 }
+    accountWeeklyCapThin: 5
+    autoRatingWeights: { 4: 0.30, 5: 0.70 }   # owner-approved 2026-12-20: 70% 5-star / 30% 4-star
     requireTargetCity: false
   policy:
     activeHours:
@@ -171,16 +171,34 @@ agent:
     dedupeSec: 900
 
   posting:
-    driver: gpmlogin               # GPMLogin driver replaces local Chrome for review posting
+    driver: nexium                 # Nexium driver replaces local Chrome for review posting (legacy: gpmlogin)
     concurrency: 2                 # worker pool size (profiles open in parallel)
-    autoFetchProxy: true           # when pool has no exit matching account metro, fetch one via SocksNode API key
+    autoFetchProxy: true           # when pool has no exit matching account metro, fetch one via GeoNode/SocksNode
 
+  nexium:
+    url: http://127.0.0.1:19996/mcp
+    tokenHeader: X-Nexium-Token
+    tokenEnv: NEXIUM_TOKEN
+    tokenFile: agent/data/nexium.json               # optional {"token":"..."} (gitignored)
+    mappingFile: agent/data/nexium-profiles.json    # email <-> Nexium profile mapping (gitignored)
+    startTimeoutMs: 90000
+    stopTimeoutMs: 10000
+    sessionFailureMessage: "đăng nhập qua nexium bằng session không thành công"
+    sheetFallback: on-missing       # off | on-missing | always (Sheet column I)
+    precheckLedgerFallback: true
+    engagementDays: [1, 3, 5, 7]
+    transport: pipe                 # pipe (Zero-Port Pipe CDP) | tcp (legacy compat if supported)
+    enableCdp: true
+    preferTcpCdp: false
+    allowNetworkSniffer: true       # opt-in Network.enable so the submit flow can capture the GQL create response
+
+  # Legacy GPMLogin driver kept for rollback: set posting.driver: gpmlogin.
   gpmlogin:
     url: http://127.0.0.1:9495/mcp
     tokenEnv: GPMLOGIN_TOKEN
     tokenFile: agent/data/gpmlogin.json            # optional {"token":"..."} (gitignored)
     mappingFile: agent/data/gpmlogin-profiles.json # email <-> profile mapping (gitignored)
-    startTimeoutMs: 30000
+    startTimeoutMs: 90000
     stopTimeoutMs: 10000
     sessionFailureMessage: "đăng nhập qua gpm login bằng session không thành công"
     sheetFallback: on-missing       # off | on-missing | always (Sheet column I)

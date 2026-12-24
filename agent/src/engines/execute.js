@@ -42,8 +42,13 @@ function hasCookies(session) {
 }
 
 function gpmloginSessionMessage(cfg) {
-  return (cfg && cfg.gpmlogin && cfg.gpmlogin.sessionFailureMessage)
-    || 'đăng nhập qua gpm login bằng session không thành công';
+  try {
+    const posting = require('../browser/posting');
+    return posting.moduleFor(cfg).conf(cfg).sessionFailureMessage;
+  } catch (e) { /* fall through to static defaults */ }
+  return (cfg && cfg.nexium && cfg.nexium.sessionFailureMessage)
+    || (cfg && cfg.gpmlogin && cfg.gpmlogin.sessionFailureMessage)
+    || 'đăng nhập qua nexium bằng session không thành công';
 }
 
 class ExecuteEngine {
@@ -138,7 +143,7 @@ class ExecuteEngine {
     return px;
   }
 
-  // GPMLogin proxy resolution lives in net/gpmProxyResolve.js so the daemon
+  // Managed-driver proxy resolution lives in net/gpmProxyResolve.js so the daemon
   // engagement tick reuses the same verify/pick/auto-fetch chain (never a
   // stale pinned exit from a previous provider session).
   async _resolveGpmProxy(acc) {
@@ -1066,8 +1071,9 @@ class ExecuteEngine {
 
   _useGpm() {
     if (this.offline) return false;
-    if (!(this.cfg && this.cfg.posting && this.cfg.posting.driver === 'gpmlogin')) return false;
-    // Only the real Yelp adapter uses the GPMLogin driver. Injected test doubles
+    const posting = require('../browser/posting');
+    if (!posting.isManaged(this.cfg)) return false;
+    // Only the real Yelp adapter uses the managed posting driver. Injected test doubles
     // and the mock adapter keep the original openProfile/login path.
     try {
       const { YelpAdapter } = require('../adapters/yelp');
@@ -1075,16 +1081,18 @@ class ExecuteEngine {
     } catch (e) { return false; }
   }
 
-  // GPMLogin path for posting: session-only (DB -> Sheet -> precheck), never a
-  // password login. The profile is opened by GPMLogin and closed via stop_profile.
+  // Managed-driver path for posting: session-only (DB -> Sheet -> precheck),
+  // never a password login. The profile is opened by Nexium/GPMLogin and closed
+  // via profile stop.
   async _openSessionGpm(acc, proxy) {
-    const gpmlogin = require('../browser/gpmlogin');
+    const posting = require('../browser/posting');
+    const gpmlogin = posting.moduleFor(this.cfg);
     const sessionSeed = require('../browser/sessionSeed');
     const sheetSync = require('../ops/sheetSync');
-    const gcfg = this.cfg.gpmlogin || {};
+    const gcfg = posting.sectionFor(this.cfg);
     const allowSheet = (gcfg.sheetFallback || 'on-missing') !== 'off';
     const sheetReader = allowSheet ? (email) => sheetSync.readAccountCookie({ cfg: this.cfg, email }) : null;
-    const budget = Number(gcfg.startTimeoutMs || 30000) * 3 + 60000;
+    const budget = Number(gcfg.startTimeoutMs || 90000) * 3 + 60000;
     const opening = gpmlogin.openProfileForPosting({
       cfg: this.cfg, bridge: this.bridge, log: this.log,
       account: acc, proxy, exitGeo: this.exitGeo, sheetReader,
@@ -1096,7 +1104,7 @@ class ExecuteEngine {
       opening.then(late => { try { if (late && late.browser) hygiene.closeBrowser(late.browser, { log: this.log }); } catch (x) { /* ignore */ } }).catch(() => {});
       if (e && [CODES.GPM_SESSION_FAILED, CODES.GPM_INFRA, CODES.GPM_TZ_MISMATCH].includes(e.code)) throw e;
       const info = classifyError(e);
-      throw new AppError(CODES.GPM_INFRA, `GPMLogin open failed: ${truncate(info.message, 160)}`);
+      throw new AppError(CODES.GPM_INFRA, `Posting browser open failed: ${truncate(info.message, 160)}`);
     }
     const sess = (opened && opened.session) || {};
     const cookies = Array.isArray(sess.cookies) ? sess.cookies : [];
@@ -1298,8 +1306,8 @@ class ExecuteEngine {
   _scheduleEngagement(item, encid) {
     if (!this._useGpm() || !encid) return;
     try {
-      const gpmlogin = require('../browser/gpmlogin');
-      gpmlogin.scheduleEngagement(this.cfg, item.account, encid, now());
+      const posting = require('../browser/posting');
+      posting.moduleFor(this.cfg).scheduleEngagement(this.cfg, item.account, encid, now());
     } catch (e) {
       this.log.warn('engagement_schedule_failed', { id: item.id, err: truncate(e && e.message, 120) });
     }

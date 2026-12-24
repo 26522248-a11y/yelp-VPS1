@@ -188,18 +188,19 @@ class Runner {
       } catch (e) {
         this.log.warn('retention_prune_failed', { error: String(e.message || e).slice(0, 160) });
       }
-      if (!this.offline && this.cfg.posting && this.cfg.posting.driver === 'gpmlogin') {
+      const posting = require('../browser/posting');
+      if (!this.offline && posting.isManaged(this.cfg)) {
         // Stop only profiles this tool left running under a dead owner PID;
         // manually opened profiles (no ownerPid) and live workers are untouched.
         try {
-          const gpmlogin = require('../browser/gpmlogin');
-          const cleaned = await gpmlogin.stopOrphans(this.cfg, this.log);
+          const driver = posting.moduleFor(this.cfg);
+          const cleaned = await driver.stopOrphans(this.cfg, this.log);
           if (cleaned.stopped.length) this.log.info('gpm_orphans_cleaned', cleaned);
         } catch (e) {
           this.log.warn('gpm_orphans_cleanup_failed', { err: String((e && e.message) || e).slice(0, 160) });
         }
         // Light engagement (+1/+3/+5/+7 days) runs before the posting pool with
-        // the same GPMLogin driver; a failure never blocks posting.
+        // the same managed driver; a failure never blocks posting.
         try {
           const eng = require('../browser/gpmloginEngagement');
           const er = await eng.runDueEngagements({

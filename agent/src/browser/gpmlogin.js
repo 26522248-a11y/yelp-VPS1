@@ -133,22 +133,29 @@ class GpmClient {
   async init() {
     if (!this.token) throw new AppError(CODES.GPM_INFRA, 'GPMLogin token is not configured (GPMLOGIN_TOKEN or agent/data/gpmlogin.json)');
     let res;
-    try {
-      res = await fetch(this.c.url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          accept: 'application/json, text/event-stream',
-          authorization: `Bearer ${this.token}`,
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0', id: ++this.rpcId, method: 'initialize',
-          params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'yelp-agent', version: '1' } },
-        }),
-        signal: AbortSignal.timeout(Math.min(15000, this.timeoutMs)),
-      });
-    } catch (e) {
-      throw new AppError(CODES.GPM_INFRA, `GPMLogin MCP unreachable: ${redact((e && e.message) || e)}`, { transport: true });
+    // The local MCP endpoint can briefly reset/refuse connections right after a
+    // long profile start or while GPMLogin is busy. Reconnect a few times with
+    // a short backoff instead of failing the whole job as GPM_INFRA.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = await fetch(this.c.url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json, text/event-stream',
+            authorization: `Bearer ${this.token}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0', id: ++this.rpcId, method: 'initialize',
+            params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'yelp-agent', version: '1' } },
+          }),
+          signal: AbortSignal.timeout(Math.min(15000, this.timeoutMs)),
+        });
+        break;
+      } catch (e) {
+        if (attempt < 2) { await sleep(300 * (attempt + 1)); continue; }
+        throw new AppError(CODES.GPM_INFRA, `GPMLogin MCP unreachable: ${redact((e && e.message) || e)}`, { transport: true });
+      }
     }
     const sid = res.headers.get('mcp-session-id');
     const text = await res.text().catch(() => '');
@@ -182,6 +189,17 @@ class GpmClient {
       if (attempt < 1 && (http === 400 || http === 404)) {
         this.sessionId = null;
         await this.init();
+        return this.callTool(name, args, attempt + 1);
+      }
+      // Transport reset/timeout: the MCP session is gone. Re-initialize and
+      // retry idempotent calls (start_profile included: a retry after the
+      // original already started returns ProfileInUse, handled by startWithRetry).
+      // create_profile is NOT retried to avoid duplicate profiles.
+      const transport = !!(e && e.meta && e.meta.transport);
+      if (transport && name !== 'create_profile' && attempt < 2) {
+        this.sessionId = null;
+        await sleep(400 * (attempt + 1));
+        try { await this.init(); } catch (x) { /* next loop attempt surfaces it */ }
         return this.callTool(name, args, attempt + 1);
       }
       throw e;

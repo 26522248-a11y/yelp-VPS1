@@ -7,7 +7,7 @@
 // via exitGeo.geoFor(proxy), which now also returns the city.
 
 const { parseProxyGeo } = require('../state/proxies');
-const { findMetro, stateOfCity, stateAbbr, placeKey, haversineKm } = require('../core/geo');
+const { findMetro, stateOfCity, stateAbbr, placeKey, haversineKm, parseUsCityState } = require('../core/geo');
 const { sameArea } = require('../core/policy');
 
 // Metro area radius (km) around the account metro centre. Geo-IP city names
@@ -42,9 +42,24 @@ function citySlug(v) {
   return String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+// Account addresses are stored as "City, ST" (e.g. "Jacksonville, FL") while
+// Geo-IP / proxy metadata usually carries just the city name ("Jacksonville").
+// Strip the state suffix before fuzzy city comparison so non-metro accounts
+// are not rejected by a false proxy_city_Jacksonville_not_Jacksonville, FL.
+function cityOnly(v) {
+  const s = String(v || '').trim();
+  if (!s) return '';
+  const parsed = parseUsCityState(s);
+  if (parsed) return parsed.city;
+  return s.split(',')[0].trim();
+}
+
 function citiesMatch(a, b) {
   if (!a || !b) return false;
-  return !!(sameArea(a, b) || (placeKey(a) && placeKey(a) === placeKey(b)) || (citySlug(a) && citySlug(a) === citySlug(b)));
+  const ca = cityOnly(a);
+  const cb = cityOnly(b);
+  if (!ca || !cb) return false;
+  return !!(sameArea(a, b) || (placeKey(a) && placeKey(a) === placeKey(b)) || (citySlug(ca) && citySlug(ca) === citySlug(cb)));
 }
 
 function accountCityOf(account) {
@@ -127,17 +142,19 @@ function matchStatic(proxy, account) {
 
 // Live verification used by the posting driver: reject a wrong static token
 // immediately, otherwise ask the exit itself (ipinfo through the proxy).
+// Metadata alone is not trusted as proof of life: a GeoNode/SocksNode session
+// can expire or die while its username still carries the right state/city.
+// When exitGeo is provided the live probe is authoritative (it also catches a
+// dead pinned proxy and lets the resolver replace it).
 async function proxyMatchesAccountLive(proxy, account, { exitGeo = null } = {}) {
   const st = matchStatic(proxy, account);
   if (st.known && !st.ok) return st;
-  if (st.known && st.ok && st.level === 'metro') return { ...st, source: 'metadata' };
   if (!exitGeo || typeof exitGeo.geoFor !== 'function') {
     return st.known ? { ...st, source: 'metadata' } : { ok: false, reason: 'exit_geo_unavailable' };
   }
   let geo = null;
   try { geo = await exitGeo.geoFor(proxy); } catch (e) { geo = null; }
   if (!geo) {
-    // Country/state-only metadata cannot prove the metro; without a live lookup fail closed.
     return { ok: false, reason: 'exit_geo_lookup_failed', state: st.known ? st.ok : null };
   }
   const m = matchGeo(geo, account);
@@ -180,4 +197,4 @@ async function selectMatchingProxy({ pool, exitGeo = null, account, excludeKeys 
   return null;
 }
 
-module.exports = { METRO_RADIUS_KM, matchGeo, matchStatic, proxyMatchesAccountLive, selectMatchingProxy, accountCityOf, normCountry, normStateOf, citySlug, citiesMatch };
+module.exports = { METRO_RADIUS_KM, matchGeo, matchStatic, proxyMatchesAccountLive, selectMatchingProxy, accountCityOf, normCountry, normStateOf, citySlug, cityOnly, citiesMatch };
