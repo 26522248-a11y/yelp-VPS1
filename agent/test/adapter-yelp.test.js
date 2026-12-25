@@ -491,3 +491,142 @@ test('listMyReviewsInBrowser maps HTTP 403/429 to retryable NETWORK_TIMEOUT, not
   }
 });
 
+
+function directFormMock(over = {}) {
+  let currentUrl = 'https://www.yelp.com/profile';
+  const navs = [];
+  const bigHtml = '<!doctype html><html data-cookbook-theme="light"><head><title>Write a Review for Paradise Nails & Spa - Yelp</title></head>'
+    + '<body><h1>Write a Review for Paradise Nails &amp; Spa</h1><textarea name="comment"></textarea>'
+    + `<button data-testid="post-button">Post review</button><!--${'x'.repeat(6000)}--></body></html>`;
+  const stateFor = (url) => {
+    if (/\/writeareview\/biz\//.test(url)) {
+      if (over.formStatus === 403) return { url, title: 'yelp.com', status: 403, readyState: 'complete', bytes: 1679, hasBody: true, bodyLen: 20, cmsg: false };
+      return { url, title: 'Write a Review for Paradise Nails & Spa', status: 200, readyState: 'complete', bytes: bigHtml.length, hasBody: true, bodyLen: 900, cmsg: false };
+    }
+    return { url, title: 'Account Settings', status: 200, readyState: 'complete', bytes: 120000, hasBody: true, bodyLen: 4000, cmsg: false };
+  };
+  const B = {
+    send: async (method, params) => {
+      if (method === 'Page.navigate') { navs.push(params.url); currentUrl = params.url; }
+      return { result: {} };
+    },
+    sendS: async () => ({ result: {} }),
+    ev: async (lane, expr) => {
+      if (expr.includes('performance.getEntriesByType')) return JSON.stringify(stateFor(currentUrl));
+      if (expr.startsWith('!!document.querySelector')) {
+        if (expr.includes('first_name')) return true;
+        if (expr.includes('textarea, [contenteditable="true"]')) return /\/writeareview\/biz\//.test(currentUrl);
+        if (expr.includes('textarea')) return true;
+        if (expr.includes('contenteditable')) return false;
+        return false;
+      }
+      if (expr.includes('document.documentElement')) return /\/writeareview\/biz\//.test(currentUrl) ? bigHtml : '<html><body>profile</body></html>';
+      if (expr.includes('Intl.DateTimeFormat')) {
+        return JSON.stringify({
+          tz: 'America/Los_Angeles', open: '', origin: 'biz-details-war-button',
+          title: 'Write a Review for Paradise Nails & Spa', form: { cta: false, ctaKind: null, ctaCandidate: null, textarea: true, editable: false },
+        });
+      }
+      if (expr.includes('post-button')) return true;
+      if (expr === 'window.innerHeight') return 800;
+      return null;
+    },
+  };
+  return { B, navs, bigHtml };
+}
+
+test('_directFormJourney opens /profile then the direct review form and returns directForm ok', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.cfg = { chrome: { dwellMinMs: 0, dwellMaxMs: 1, stepWaitMs: 3000 } };
+  adapter.log = { debug() {}, info() {}, warn() {}, error() {} };
+  adapter._testSleep = async () => {};
+  const { B, navs } = directFormMock();
+  const out = await adapter._directFormJourney(B, { sid: 'S' }, 'S', {
+    id: 'verify-direct', biz: 't9WeVKXLrU_Odgixm-UG0Q', alias: 'paradise-nails-and-spa-beaverton',
+    rating: 5, tz: 'America/Los_Angeles', reviewOrigin: 'biz-details-war-button',
+  }, 20000);
+  assert.ok(out && out.journey);
+  assert.equal(out.journey.ok, true);
+  assert.equal(out.journey.directForm, true);
+  assert.equal(out.journey.blocked, null);
+  assert.equal(out.journey.form.opened, true);
+  assert.equal(out.journey.title, 'Write a Review for Paradise Nails & Spa');
+  assert.deepEqual(navs, [
+    'https://www.yelp.com/profile',
+    'https://www.yelp.com/writeareview/biz/t9WeVKXLrU_Odgixm-UG0Q',
+  ]);
+});
+
+test('_directFormJourney returns null when input.biz is missing', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.cfg = { chrome: {} };
+  adapter.log = { debug() {}, info() {}, warn() {}, error() {} };
+  const out = await adapter._directFormJourney({}, { sid: 'S' }, 'S', { id: 'x', alias: 'biz-x' }, 5000);
+  assert.equal(out, null);
+});
+
+test('_directFormJourney retries a 403 form exactly once and reports CHALLENGE_BLOCKED', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.cfg = { chrome: { dwellMinMs: 0, dwellMaxMs: 1, stepWaitMs: 3000 } };
+  adapter.log = { debug() {}, info() {}, warn() {}, error() {} };
+  adapter._testSleep = async () => {};
+  const { B, navs } = directFormMock({ formStatus: 403 });
+  adapter._waitStable = async () => {
+    const url = navs[navs.length - 1];
+    if (/\/writeareview\/biz\//.test(url)) return { url, title: 'yelp.com', status: 403, readyState: 'complete', bytes: 1679, hasBody: true, bodyLen: 20, cmsg: false };
+    return { url, title: 'Account Settings', status: 200, readyState: 'complete', bytes: 120000, hasBody: true, bodyLen: 4000, cmsg: false };
+  };
+  const out = await adapter._directFormJourney(B, { sid: 'S' }, 'S', {
+    id: 'verify-403', biz: 'BIZENCID', alias: 'biz-x', rating: 5, tz: 'America/Los_Angeles',
+  }, 20000);
+  assert.ok(out && out.journey);
+  assert.equal(out.journey.ok, false);
+  assert.equal(out.journey.blocked, 'CHALLENGE_BLOCKED');
+  assert.equal(navs.filter(u => /\/writeareview\/biz\//.test(u)).length, 2, 'one initial attempt + one bounded retry');
+});
+
+test('_submitViaDom directForm skips the CTA click and reaches star/post without touching window.__agentCta', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.cfg = { chrome: {} };
+  adapter.log = { debug() {}, info() {}, warn() {}, error() {} };
+  const comment = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  const evs = [];
+  const sends = [];
+  const B = {
+    send: async (method, params, sid) => { sends.push({ method, params, sid }); return { result: {} }; },
+    ev: async (lane, expr) => {
+      const e = String(expr);
+      evs.push(e);
+      if (e.includes('window.__agentCta')) throw new Error('CTA must not be read or clicked in directForm mode');
+      if (e === `!!document.querySelector('textarea, [contenteditable="true"]')`) return true;
+      if (e.includes('el.focus()')) return true;
+      if (e.includes('const v = el.value')) return comment;
+      if (e.includes('button[data-testid="post-button"]') && e.includes('getBoundingClientRect')) {
+        return JSON.stringify({
+          found: true, disabled: false, selector: 'post-button', x: 10, y: 20, w: 100, h: 30,
+          inViewport: true, hitMatchesButton: true, hitSummary: 'button', text: 'Post review',
+        });
+      }
+      if (e === 'location.href') return 'https://www.yelp.com/writeareview/biz/BIZENCID';
+      if (e.includes('[role="dialog"]')) return null;
+      if (e.includes('[role="alert"]')) return '[]';
+      return null;
+    },
+  };
+  let starCalls = 0;
+  adapter._selectStar = async () => { starCalls++; return { matched: true, selected: true, count: 5, value: 5 }; };
+  adapter._networkTap = () => ({ posts: [], responses: [], finished: new Set(), bodies: new Map(), navigatedTo: null, reset() {}, stop() {} });
+  adapter._tapResult = async () => ({
+    ok: true, status: 200, body: '', json: null,
+    navigatedTo: 'https://www.yelp.com/review_share/BIZENCID/review/ENC123',
+  });
+  const res = await adapter._submitViaDom(B, { sid: 'S' }, {
+    id: 'direct-test', alias: 'biz-x', biz: 'BIZENCID', rating: 5, comment, directForm: true,
+  }, 5000);
+  assert.equal(starCalls, 1, 'star selection runs after the direct-form editor check');
+  assert.equal(res.ok, true);
+  assert.ok(evs.some(e => e.includes('button[data-testid="post-button"]') && e.includes('getBoundingClientRect')), 'reaches the Post button step');
+  assert.ok(sends.some(s => s.method === 'Input.dispatchMouseEvent'), 'reaches the Post click');
+  assert.ok(!evs.some(e => e.includes('window.__agentCta')), 'never invokes CTA pick/click');
+});
+

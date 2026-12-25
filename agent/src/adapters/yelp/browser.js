@@ -178,6 +178,132 @@ const methods = {
     }
   },
 
+  // Second-chance journey when search -> /biz is blocked by DataDome: open the
+  // review form URL directly after a /profile warm-up (verified 200 OK live).
+  async _directFormJourney(B, lane, sid, input, navMs) {
+    if (!input || !input.biz) return null;
+    const C = this.cfg.chrome || {};
+    const steps = [];
+    const rng = human.liveRng(`direct-form:${input.id || input.alias || 'unknown'}`);
+    const minDwell = Math.max(0, Number(C.dwellMinMs || 2500));
+    const maxDwell = Math.max(minDwell + 1, Number(C.dwellMaxMs || 7000));
+    const stepMs = Math.max(3000, Math.min(navMs, Number(C.stepWaitMs || 12000)));
+    const pause = (ms) => (typeof this._testSleep === 'function' ? this._testSleep(ms) : sleep(ms));
+    const fail = (blocked, page) => ({
+      journey: { ok: false, fallback: 'direct_form', steps, ...(page ? { page } : {}), blocked },
+      html: '',
+    });
+    const newStep = (url, marker) => ({ url, title: '', status: 0, readyState: 'navigate', bytes: 0, marker: marker || null, at: now() });
+
+    const profileUrl = `https://${HOST}/profile`;
+    const profileStep = newStep(profileUrl, 'input[name="first_name"]');
+    steps.push(profileStep);
+    let pState = null;
+    try {
+      await withTimeout(B.send('Page.navigate', { url: profileUrl }, sid), navMs, CODES.TIMEOUT);
+    } catch (e) {
+      profileStep.readyState = 'navigate_failed';
+      profileStep.error = String((e && e.message) || e).slice(0, 80);
+      const blocked = /#cmsg|403|challenge/i.test(profileStep.error) ? 'CHALLENGE_BLOCKED' : 'PAGE_LOAD_INCOMPLETE';
+      return fail(blocked, { url: profileUrl, status: 0, bytes: 0, readyState: 'navigate_failed' });
+    }
+    pState = await this._waitStable(B, lane, { timeoutMs: stepMs, marker: 'input[name="first_name"]' });
+    Object.assign(profileStep, {
+      url: (pState && pState.url) || profileUrl,
+      title: (pState && pState.title) || '',
+      status: (pState && pState.status) || 0,
+      readyState: (pState && pState.readyState) || 'unknown',
+      bytes: (pState && pState.bytes) || 0,
+    });
+    const profileUrlNow = String(profileStep.url || '');
+    if (Number(profileStep.status) === 403
+        || /\/login(?:[/?#]|$)/i.test(profileUrlNow)
+        || (profileStep.readyState === 'unknown' && Number(profileStep.status) === 0 && Number(profileStep.bytes) === 0)) {
+      const blocked = Number(profileStep.status) === 403 ? 'CHALLENGE_BLOCKED' : 'PAGE_LOAD_INCOMPLETE';
+      return fail(blocked, { url: profileUrlNow, status: profileStep.status, bytes: profileStep.bytes, readyState: profileStep.readyState });
+    }
+    const dwellMs = rng.int(minDwell, maxDwell);
+    if (dwellMs > 0) {
+      if (sid && B && typeof B.send === 'function') {
+        try { await human.idleJitter(B, sid, dwellMs, { rnd: () => rng.float(), sleepFn: pause }); } catch (e) { await pause(dwellMs); }
+      } else {
+        await pause(dwellMs);
+      }
+    }
+    await human.humanScroll(B, lane, { direction: 1, fraction: 0.3, rnd: () => rng.float(), sleepFn: pause }).catch(() => {});
+
+    const formUrl = `https://${HOST}/writeareview/biz/${encodeURIComponent(String(input.biz))}`;
+    const marker = 'textarea, [contenteditable="true"]';
+    const goForm = async () => {
+      const step = newStep(formUrl, marker);
+      steps.push(step);
+      try {
+        await withTimeout(B.send('Page.navigate', { url: formUrl }, sid), navMs, CODES.TIMEOUT);
+      } catch (e) {
+        step.readyState = 'navigate_failed';
+        step.error = String((e && e.message) || e).slice(0, 80);
+        return { step, state: null, failed: true };
+      }
+      const state = await this._waitStable(B, lane, { timeoutMs: stepMs, marker });
+      Object.assign(step, {
+        url: (state && state.url) || formUrl,
+        title: (state && state.title) || '',
+        status: (state && state.status) || 0,
+        readyState: (state && state.readyState) || 'unknown',
+        bytes: (state && state.bytes) || 0,
+      });
+      return { step, state, failed: false };
+    };
+
+    let form = await goForm();
+    if (form.failed || !form.state || form.state.status === 403 || form.state.cmsg || form.state.readyState === 'unknown') {
+      await pause(1500);
+      form = await goForm();
+    }
+    if (form.failed || !form.state) {
+      return fail('PAGE_LOAD_INCOMPLETE', { url: formUrl, status: 0, bytes: 0, readyState: 'navigate_failed' });
+    }
+    const state = form.state;
+    const stateUrl = state.url || formUrl;
+    const stateStatus = Number(state.status) || 0;
+    const html = await B.ev(lane, 'document.documentElement ? document.documentElement.outerHTML : ""').catch(() => '');
+    const probe = await withTimeout(B.ev(lane, journeyProbeJs()), 6000, CODES.TIMEOUT).catch(() => null);
+    let info = {};
+    try { info = probe ? JSON.parse(probe) : {}; } catch (e) { info = {}; }
+    const page = classifyPageLoad({ status: stateStatus, html, url: stateUrl });
+    const editor = await B.ev(lane, `!!document.querySelector('textarea, [contenteditable="true"]')`).catch(() => false);
+    const pageInfo = { url: stateUrl, status: stateStatus, bytes: page.bytes, readyState: state.readyState };
+    if (page.code || !editor) {
+      return {
+        journey: {
+          ok: false, fallback: 'direct_form', steps, page: pageInfo, form: null,
+          blocked: page.code || 'PAGE_LOAD_INCOMPLETE',
+        },
+        html,
+      };
+    }
+    const textarea = await B.ev(lane, `!!document.querySelector('textarea')`).catch(() => false);
+    const editable = await B.ev(lane, `!!document.querySelector('[contenteditable="true"]')`).catch(() => false);
+    const submit = await B.ev(lane, `(() => {
+      const btn = document.querySelector('button[data-testid="post-button"]');
+      if (btn) return !btn.disabled;
+      return [...document.querySelectorAll('button,[role="button"]')].some(e => /(post review|submit review)/i.test((e.textContent || '').trim()) && !e.disabled);
+    })()`).catch(() => false);
+    return {
+      journey: {
+        ok: true, fallback: 'direct_form', directForm: true, steps,
+        tz: info.tz || input.tz || null,
+        origin: input.reviewOrigin || null,
+        hours: null,
+        title: info.title || state.title || null,
+        form: { cta: false, directForm: true, opened: true, textarea: !!textarea, editable: !!editable, submit: !!submit },
+        page: pageInfo,
+        blocked: null,
+      },
+      html,
+    };
+  },
+
   // The generic header link lands on /writeareview with no business attached.
   // Recover by opening the business review URL we already resolved in Recon.
   async _recoverReviewUrl(B, lane, input) {
@@ -535,29 +661,41 @@ const methods = {
     const rating = Math.max(1, Math.min(5, Number(input.rating) || 5));
     const sid = lane.sid;
 
-    const pickRaw = await B.ev(lane, REVIEW_CTA_PICK_FN).catch(() => null);
     let cand = null;
-    try { cand = JSON.parse(pickRaw || 'null'); } catch (e) { cand = null; }
-    if (!cand || !cand.found) return { ok: false, error: 'cta_missing', ctaCandidate: cand };
-    if (cand.kind === 'edit') {
-      // The account already has a live review here. Opening it would edit the
-      // published text; treat it as terminal instead.
-      return { ok: false, verdict: 'already', code: 'ALREADY_REVIEWED', ctaCandidate: cand };
-    }
-    if (cand.kind !== 'write' && cand.kind !== 'draft') {
-      return { ok: false, error: 'cta_unknown_kind', ctaCandidate: cand };
-    }
-    const cta = await B.ev(lane, REVIEW_CTA_CLICK_JS).catch(() => 'error');
-    if (cta !== 'clicked') return { ok: false, error: 'cta_' + cta, ctaCandidate: cand };
-    await this._recoverReviewUrl(B, lane, input).catch(() => false);
+    if (input.directForm === true) {
+      let ready = false;
+      for (let i = 0; i < 12 && !ready; i++) {
+        // eslint-disable-next-line no-await-in-loop
+        const probe = await B.ev(lane, `!!document.querySelector('textarea, [contenteditable="true"]')`).catch(() => false);
+        ready = !!probe;
+        if (!ready && i < 11) await sleep(300);
+      }
+      if (!ready) return { ok: false, error: 'direct_form_editor_missing' };
+      cand = { found: true, kind: 'write', directForm: true };
+    } else {
+      const pickRaw = await B.ev(lane, REVIEW_CTA_PICK_FN).catch(() => null);
+      try { cand = JSON.parse(pickRaw || 'null'); } catch (e) { cand = null; }
+      if (!cand || !cand.found) return { ok: false, error: 'cta_missing', ctaCandidate: cand };
+      if (cand.kind === 'edit') {
+        // The account already has a live review here. Opening it would edit the
+        // published text; treat it as terminal instead.
+        return { ok: false, verdict: 'already', code: 'ALREADY_REVIEWED', ctaCandidate: cand };
+      }
+      if (cand.kind !== 'write' && cand.kind !== 'draft') {
+        return { ok: false, error: 'cta_unknown_kind', ctaCandidate: cand };
+      }
+      const cta = await B.ev(lane, REVIEW_CTA_CLICK_JS).catch(() => 'error');
+      if (cta !== 'clicked') return { ok: false, error: 'cta_' + cta, ctaCandidate: cand };
+      await this._recoverReviewUrl(B, lane, input).catch(() => false);
 
-    let ready = false;
-    for (let i = 0; i < 12 && !ready; i++) {
-      await sleep(300 + rng.int(0, 300));
-      const probe = await B.ev(lane, `JSON.stringify({t:!!document.querySelector('textarea'), c:!!document.querySelector('[contenteditable="true"]')})`).catch(() => null);
-      try { const p = JSON.parse(probe || '{}'); ready = !!(p.t || p.c); } catch (e) { ready = false; }
+      let ready = false;
+      for (let i = 0; i < 12 && !ready; i++) {
+        await sleep(300 + rng.int(0, 300));
+        const probe = await B.ev(lane, `JSON.stringify({t:!!document.querySelector('textarea'), c:!!document.querySelector('[contenteditable="true"]')})`).catch(() => null);
+        try { const p = JSON.parse(probe || '{}'); ready = !!(p.t || p.c); } catch (e) { ready = false; }
+      }
+      if (!ready) return { ok: false, error: 'editor_missing' };
     }
-    if (!ready) return { ok: false, error: 'editor_missing' };
 
     const star = await this._selectStar(B, lane, rating);
     if (!star.matched || !star.selected) {
@@ -966,6 +1104,22 @@ const methods = {
           } catch (e) { /* hours are soft: keep the sampled fallback */ }
         }
       }
+      if (journey.blocked && input.biz) {
+        const fb = await this._directFormJourney(B, lane, sid, input, cdpNavMs).catch(() => null);
+        if (fb && fb.journey) {
+          if (fb.journey.ok) {
+            journey = fb.journey;
+            lastHtml = fb.html || lastHtml;
+            if (journey.origin) origin = journey.origin;
+          } else {
+            const prevSteps = Array.isArray(journey.steps) ? journey.steps : [];
+            const fbSteps = Array.isArray(fb.journey.steps) ? fb.journey.steps : [];
+            journey.steps = prevSteps.concat(fbSteps);
+            if (fb.journey.page) journey.page = fb.journey.page;
+            if (!journey.blocked && fb.journey.blocked) journey.blocked = fb.journey.blocked;
+          }
+        }
+      }
 
       const pageError = () => {
         const code = journey.blocked === 'CHALLENGE_BLOCKED' ? CODES.CHALLENGE_BLOCKED : CODES.PAGE_LOAD_INCOMPLETE;
@@ -982,6 +1136,13 @@ const methods = {
 
       if (input.dryRun) {
         if (journey.blocked) throw pageError();
+        if (journey.directForm || journey.formFallback) {
+          return {
+            status: 0, verdict: 'preview', encid: null,
+            shape: { preview: true, directForm: true }, journey,
+            preview: { origin, tz: journey.tz || null, form: journey.form || null },
+          };
+        }
         if (!journey.ok || !journey.form || !journey.form.cta) {
           const err = new DriftError('browser preview: review CTA not found on business page', {
             stage: 'action', status: (journey.page && journey.page.status) || 0,
@@ -1021,7 +1182,7 @@ const methods = {
 
       // DOM only. If the page is a challenge/blank shell the error is a load
       // failure; only a fully loaded biz page with a missing form is drift.
-      const payloadInput = { ...input, reviewOrigin: origin };
+      const payloadInput = { ...input, reviewOrigin: origin, directForm: !!(journey.formFallback || journey.directForm) };
       const dom = await this._submitViaDom(B, lane, payloadInput, cdpCreateMs)
         .catch(e => {
           // Action-engine refusals (target slot, abort) must reach the engine;
