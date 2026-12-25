@@ -1422,6 +1422,8 @@ class ExecuteEngine {
     let profileDir = null;
     let sheetSyncEmail = null;
     let reviewEvent = null;
+    let accountRef = null;
+    let proxyRef = null;
     this._pendingReviewEvent = null;
     try {
       const payload = item.payload || {};
@@ -1432,6 +1434,7 @@ class ExecuteEngine {
       if (!textCheck.ok) throw new AppError(CODES.NO_TEXT, textCheck.reason);
 
       const acc = this._loadAccount(item);
+      accountRef = acc;
       const target = this.bridge.getTarget(alias);
       if (!target || !target.biz) {
         throw new AppError(CODES.TARGET_NOT_ENRICHED, `target ${alias} is missing biz`, {
@@ -1476,6 +1479,7 @@ class ExecuteEngine {
       let proxy;
       if (useGpm) proxy = await this._resolveGpmProxy(acc);
       else proxy = this._proxyFor(acc);
+      proxyRef = proxy;
       profileDir = useGpm ? null : this._profileDir(acc);
 
       // Infrastructure gate: no Chrome is spawned until the pin, geo, observer
@@ -1751,6 +1755,17 @@ class ExecuteEngine {
       }
 
       const isChallengeShell = [CODES.CHALLENGE_BLOCKED, CODES.PAGE_LOAD_INCOMPLETE].includes(info.code);
+      let isExitBlock = false;
+      if (isChallengeShell) {
+        const steps = e && e.meta && e.meta.journey && e.meta.journey.steps;
+        if (Array.isArray(steps) && steps.length) {
+          const first = steps[0] || {};
+          const st = Number(first.status);
+          const bytes = Number(first.bytes) || 0;
+          const readyUnknown = String(first.readyState || '').toLowerCase() === 'unknown';
+          isExitBlock = st === 403 || ((st === 0 || readyUnknown) && bytes === 0);
+        }
+      }
 
       let drift = null;
       if ([CODES.SCHEMA_DRIFT, CODES.CHALLENGE_BLOCKED, CODES.PAGE_LOAD_INCOMPLETE].includes(info.code) && this.forensics) {
@@ -1784,6 +1799,32 @@ class ExecuteEngine {
         }
         let delay = backoffMs(attempts, this.cfg.action.retryBaseMs, this.cfg.action.retryMaxMs);
         if (isChallengeShell) {
+          if (isExitBlock && !mutated && accountRef) {
+            // The very first navigation (/search) was rejected at Yelp's edge:
+            // this exit IP is blocked by Varnish, not the target or referrer.
+            // Report/unpin the exit and retry quickly on a fresh proxy; never
+            // penalize the target with the long challenge cooldown.
+            if (proxyRef && this.proxies && typeof this.proxies.report === 'function') {
+              try { this.proxies.report(proxyRef, false, '403'); } catch (x) { /* health is best effort */ }
+            }
+            try {
+              this.bridge.upsertAccount({
+                email: accountRef.email, stickyProxyId: null, proxySession: null, lastIp: null,
+              });
+              accountRef.sticky_proxy_id = null;
+            } catch (x) {
+              this.log.warn('execute_exit_unpin_failed', {
+                id: item.id, account: accountRef.email, err: truncate(x && x.message, 160),
+              });
+            }
+            const nextInMs = 45000 + Math.floor(Math.random() * 30000);
+            const nextRunAt = now() + nextInMs;
+            this.bridge.retry(item.id, { code: info.code, message: info.message, nextRunAt });
+            this.log.warn('execute_exit_blocked_rotate', {
+              id: item.id, account: accountRef.email, attempt: attempts, nextInMs,
+            });
+            return { id: item.id, state: 'PENDING', code: info.code, ms: now() - t0, mutated };
+          }
           const chAlias = (item.payload && item.payload.alias) || item.target || '';
           const c = this._noteTargetChallenge(chAlias, info.code === CODES.CHALLENGE_BLOCKED);
           delay = Math.min(c.max, c.base * Math.pow(2, Math.max(0, attempts - 1)));

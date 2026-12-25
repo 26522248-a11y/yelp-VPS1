@@ -663,6 +663,66 @@ test('a failed login still closes the Chrome opened by openProfile (P1)', async 
 
 // ---------- P1 regression: enrichment never downgrades a real review_count ----------
 
+test('CHALLENGE_BLOCKED distinguishes exit 403 on /search (fast retry + unpin) from target /biz block (long backoff)', async () => {
+  const runCase = async (label, steps) => {
+    const dir = tmpDir(`challenge-origin-${label}`);
+    pinAccount(dir); pinTarget(dir); const id = seedItem(dir);
+    const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+    const cfg = loadConfig({ dataDir: dir });
+    cfg.offline = true;
+    cfg.action.maxAttempts = 5;
+    const adapter = {
+      openProfile: async () => ({ loggedIn: true, loginRequired: false, browser: fakeBrowser(), session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+      create: async () => {
+        throw new AppError('CHALLENGE_BLOCKED', 'blocked', { status: 403, journey: { steps, page: {} } });
+      },
+      close() {},
+    };
+    const engine = new ExecuteEngine({
+      cfg, bridge, adapter, proxies: null, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} }, offline: true,
+    });
+    try {
+      const item = bridge.claim({ id });
+      const tBefore = Date.now();
+      const res = await engine.runJob(item);
+      const row = bridge.get(id);
+      return { res, row, bridge, tBefore, cfg };
+    } catch (e) {
+      bridge.close();
+      throw e;
+    }
+  };
+
+  // Case A: first navigation /search returned 403 -> blocked exit, not target.
+  {
+    const { res, row, bridge, tBefore } = await runCase('exit', [{ status: 403, bytes: 1679 }]);
+    try {
+      assert.equal(res.state, 'PENDING');
+      assert.equal(res.code, 'CHALLENGE_BLOCKED');
+      assert.equal(row.state, 'PENDING');
+      const delta = Number(row.next_run_at) - tBefore;
+      assert.ok(delta > 0 && delta < 2 * 60 * 1000, `exit block retry must be fast, got ${delta}ms`);
+      const acc = bridge.getAccount('user1@example.com');
+      assert.equal(acc.sticky_proxy_id, null, 'blocked exit must be unpinned from the account');
+      const ch = bridge.kvGet('target:challenge:biz-1');
+      if (ch) assert.equal(Number((JSON.parse(ch) || {}).until) > 0, false, 'exit block must not set target challenge cooldown');
+    } finally { bridge.close(); }
+  }
+
+  // Case B: /search was 200, only /biz was blocked -> target challenge backoff stays long.
+  {
+    const { res, row, bridge, tBefore } = await runCase('target', [{ status: 200, bytes: 51234 }, { status: 403, bytes: 1526 }]);
+    try {
+      assert.equal(res.state, 'PENDING');
+      assert.equal(res.code, 'CHALLENGE_BLOCKED');
+      assert.equal(row.state, 'PENDING');
+      const delta = Number(row.next_run_at) - tBefore;
+      assert.ok(delta >= 20 * 60 * 1000, `target block must keep long backoff, got ${delta}ms`);
+    } finally { bridge.close(); }
+  }
+});
+
 test('Runner.run({ targets }) processes only listed targets and leaves other PENDING items untouched', async () => {
   const dir = tmpDir('runner-targets');
   pinAccount(dir); pinTarget(dir, 'biz-a'); pinTarget(dir, 'biz-b');
