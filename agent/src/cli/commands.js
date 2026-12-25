@@ -564,7 +564,7 @@ async function planAndMaybeGenerate(ctx, f, opts = {}) {
     plan.gen = auto ? { deferred: true } : null;
     return { plan, enrich, auto: { auto, deferred: auto && dryRun, generated: [] }, failedEnrich };
   } finally {
-    if (observer && typeof observer.close === 'function') { try { observer.close(); } catch (e) { /* ignore */ } }
+    if (observer && typeof observer.close === 'function') { try { await observer.close(); } catch (e) { /* ignore */ } }
   }
 }
 

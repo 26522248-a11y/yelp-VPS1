@@ -128,7 +128,25 @@ class Observer {
       });
     }
     this.proxies = this.proxiesOverride || ProxyPool.fromFile(this.poolPath);
-    this.adapter = this.adapterOverride || createYelpAdapter({ cfg: this.cfg, log: this.log });
+    let gqlTransport = null;
+    if (!this.adapterOverride && !this.cfg.offline) {
+      let useBrowserGql = false;
+      try {
+        const postingMod = require('../browser/posting');
+        useBrowserGql = postingMod.driverOf(this.cfg) === 'nexium'
+          || !!(this.cfg.observer && this.cfg.observer.browserGql === true);
+      } catch (e) { useBrowserGql = false; }
+      if (useBrowserGql) {
+        try {
+          const { createObserverGqlTransport } = require('../browser/observerGql');
+          gqlTransport = createObserverGqlTransport({ cfg: this.cfg, log: this.log, proxyPool: this.proxies });
+        } catch (e) {
+          this.log.warn('observer_gql_transport_init_failed', { error: String((e && e.message) || e).slice(0, 140) });
+          gqlTransport = null;
+        }
+      }
+    }
+    this.adapter = this.adapterOverride || createYelpAdapter({ cfg: this.cfg, log: this.log, ...(gqlTransport ? { gqlTransport } : {}) });
 
     // Same gateway host on both pools means the "separate" observer can still
     // land on an author exit. Refuse by default; an explicit override keeps the
@@ -955,8 +973,8 @@ class Observer {
     return out;
   }
 
-  close() {
-    try { if (this.adapter) this.adapter.close(); } catch (e) { /* ignore */ }
+  async close() {
+    try { if (this.adapter && typeof this.adapter.close === 'function') await this.adapter.close(); } catch (e) { /* ignore */ }
   }
 }
 

@@ -318,7 +318,7 @@ const SCHEMA = {
   clean: { deadProfileRetainDays: D.num },
   legacy: { dir: D.strNull },
   profiles: { dir: D.strNull },
-  observer: { proxyPoolPath: D.strNull, cohortsDays: D.nums, configTag: D.strNull, fusionApiKeyEnv: D.str, allowSharedGateway: D.bool, batchSize: D.num },
+  observer: { proxyPoolPath: D.strNull, cohortsDays: D.nums, configTag: D.strNull, fusionApiKeyEnv: D.str, allowSharedGateway: D.bool, batchSize: D.num, browserGql: D.bool },
   seed: {
     accountCooldownMinH: D.num, accountCooldownMaxH: D.num, accountWeeklyCap: D.num,
     targetSmallMax: D.num, targetMediumMax: D.num,

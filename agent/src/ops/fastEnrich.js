@@ -214,7 +214,7 @@ function createPublicFetcher(ctx) {
       });
       return { status: res.status, text: res.text };
     },
-    close() { try { if (typeof obs.close === 'function') obs.close(); } catch (e) { /* ignore */ } },
+    async close() { try { if (typeof obs.close === 'function') await obs.close(); } catch (e) { /* ignore */ } },
   };
 }
 
@@ -454,7 +454,7 @@ async function runFastEnrich(ctx, opts = {}) {
     const n = Math.max(1, Math.min(concurrency, candidates.length || 1));
     await Promise.all(Array.from({ length: n }, () => worker()));
   } finally {
-    if (fetcher) fetcher.close();
+    if (fetcher) await fetcher.close();
   }
 
   let sheetSync = null;

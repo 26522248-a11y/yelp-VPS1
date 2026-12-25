@@ -39,7 +39,9 @@ class YelpAdapter {  constructor(opts = {}) {
       maxBodyBytes: this.cfg.adapters.maxBodyBytes,
     });
     this.browserSem = new Semaphore(Math.max(1, Number(this.cfg.action.browserConcurrency || 1)));
+    this.gqlTransport = opts.gqlTransport || null;
     this.closed = false;
+    this._closePromise = undefined;
   }
 
   _pool(ctx) {
@@ -73,14 +75,19 @@ class YelpAdapter {  constructor(opts = {}) {
 
   async _gql(ctx, op, docId, variables, operationType, timeoutMs) {
     const body = JSON.stringify([{ operationName: op, variables, extensions: { operationType, documentId: docId } }]);
-    const res = await this._pool(ctx).request({
-      method: 'POST',
-      path: '/gql/batch',
-      headers: this._headers(ctx, { 'content-type': 'application/json', 'x-apollo-operation-name': op }),
-      body,
-      timeoutMs: timeoutMs || this.cfg.timeouts.profileMs,
-    });
-    if (ctx && res.headers['set-cookie']) ctx.absorb(res.headers['set-cookie']);
+    let res;
+    if (this.gqlTransport) {
+      res = await this.gqlTransport.gql({ op, body, opsHeader: op, timeoutMs: timeoutMs || this.cfg.timeouts.profileMs });
+    } else {
+      res = await this._pool(ctx).request({
+        method: 'POST',
+        path: '/gql/batch',
+        headers: this._headers(ctx, { 'content-type': 'application/json', 'x-apollo-operation-name': op }),
+        body,
+        timeoutMs: timeoutMs || this.cfg.timeouts.profileMs,
+      });
+    }
+    if (ctx && res.headers && res.headers['set-cookie']) ctx.absorb(res.headers['set-cookie']);
     this._guardStatus(res, op);
     const json = jsonOf(res.text);
     const html = /^\s*</.test(res.text);
@@ -103,17 +110,26 @@ class YelpAdapter {  constructor(opts = {}) {
     const ops = (Array.isArray(operations) ? operations : []).filter(Boolean);
     if (!ops.length) return { res: { status: 0, headers: {} }, json: [], err: null };
     const body = JSON.stringify(ops);
-    const res = await this._pool(ctx).request({
-      method: 'POST',
-      path: '/gql/batch',
-      headers: this._headers(ctx, {
-        'content-type': 'application/json',
-        'x-apollo-operation-name': ops.map(o => o.operationName).filter(Boolean).slice(0, 4).join(','),
-      }),
-      body,
-      timeoutMs: timeoutMs || this.cfg.timeouts.profileMs,
-    });
-    if (ctx && res.headers['set-cookie']) ctx.absorb(res.headers['set-cookie']);
+    let res;
+    if (this.gqlTransport) {
+      const names = ops.map(o => o.operationName).filter(Boolean);
+      const opsHeader = names.slice(0, 4).join(',');
+      res = await this.gqlTransport.gql({
+        op: names.join(','), opsHeader, body, timeoutMs: timeoutMs || this.cfg.timeouts.profileMs,
+      });
+    } else {
+      res = await this._pool(ctx).request({
+        method: 'POST',
+        path: '/gql/batch',
+        headers: this._headers(ctx, {
+          'content-type': 'application/json',
+          'x-apollo-operation-name': ops.map(o => o.operationName).filter(Boolean).slice(0, 4).join(','),
+        }),
+        body,
+        timeoutMs: timeoutMs || this.cfg.timeouts.profileMs,
+      });
+    }
+    if (ctx && res.headers && res.headers['set-cookie']) ctx.absorb(res.headers['set-cookie']);
     this._guardStatus(res, 'gqlBatch');
     const json = jsonOf(res.text);
     if (json === null) {
@@ -577,9 +593,16 @@ class YelpAdapter {  constructor(opts = {}) {
   }
 
   close() {
-    if (this.closed) return;
+    if (this.closed) return this._closePromise;
     this.closed = true;
     this.pools.close();
+    if (this.gqlTransport && typeof this.gqlTransport.close === 'function') {
+      let closed = null;
+      try { closed = this.gqlTransport.close(); } catch (e) { closed = null; }
+      this._closePromise = Promise.resolve(closed).catch(() => {});
+      return this._closePromise;
+    }
+    return undefined;
   }
 }
 

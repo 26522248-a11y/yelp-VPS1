@@ -425,7 +425,7 @@ async function cmdObserve(ctx) {
   } finally {
     // Close only after every await above has settled. A setImmediate here would
     // tear down keep-alive sockets mid-request.
-    try { obs.close(); } catch (e) { /* ignore */ }
+    try { await obs.close(); } catch (e) { /* ignore */ }
   }
 }
 

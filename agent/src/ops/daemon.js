@@ -211,7 +211,7 @@ class AgentDaemon {
         const r = await obs.runDueChecks(50);
         if (this.log) this.log.info('observer_tick', r);
       } finally {
-        try { obs.close(); } catch (e) { /* ignore */ }
+        try { await obs.close(); } catch (e) { /* ignore */ }
       }
     } catch (e) {
       const msg = String((e && e.message) || e);
