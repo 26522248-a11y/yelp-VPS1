@@ -82,6 +82,91 @@ test('execute closes the browser in finally on every error branch', async () => 
 });
 
 
+test('CHALLENGE_BLOCKED/PAGE_LOAD_INCOMPLETE keep snapshot but retry up to maxAttempts; SCHEMA_DRIFT stays fatal', async () => {
+  for (const code of ['CHALLENGE_BLOCKED', 'PAGE_LOAD_INCOMPLETE']) {
+    const dir = tmpDir(`retry-${code}`);
+    pinAccount(dir); pinTarget(dir); seedItem(dir);
+    const browser = fakeBrowser();
+    const adapter = {
+      openProfile: async () => ({ loggedIn: true, loginRequired: false, browser, session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+      create: async () => { throw new AppError(code, 'blocked'); },
+      close() {},
+    };
+    const cfg = loadConfig({ dataDir: dir });
+    cfg.offline = true;
+    cfg.action.maxAttempts = 4;
+    const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+    const saved = [];
+    const engine = new ExecuteEngine({
+      cfg, bridge, adapter, proxies: null,
+      forensics: { saveDrift: async (d) => { saved.push(d); return { file: 'snapshot.html', missing: [] }; } },
+      log: { debug() {}, info() {}, warn() {}, error() {} }, offline: true,
+    });
+    try {
+      const id = bridge.db.prepare('SELECT id FROM items ORDER BY created_at LIMIT 1').get().id;
+      const item = bridge.claim({ id });
+      const tBefore = Date.now();
+      const res = await engine.runJob(item);
+      assert.equal(res.state, 'PENDING', `${code}: first failure must retry, not die`);
+      assert.equal(res.code, code);
+      const row = bridge.get(id);
+      assert.equal(row.state, 'PENDING');
+      assert.ok(Number(row.next_run_at) - tBefore >= 20 * 60 * 1000, `${code}: challenge shell uses long backoff, not 1.5s loop`);
+      assert.equal(saved.length, 1, `${code}: snapshot still saved for debugging`);
+      assert.equal(browser.closed, true);
+    } finally { bridge.close(); }
+  }
+  // maxAttempts still terminates the retry loop.
+  {
+    const dir = tmpDir('retry-cap');
+    pinAccount(dir); pinTarget(dir); seedItem(dir);
+    const adapter = {
+      openProfile: async () => ({ loggedIn: true, loginRequired: false, browser: fakeBrowser(), session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+      create: async () => { throw new AppError('CHALLENGE_BLOCKED', 'blocked'); },
+      close() {},
+    };
+    const cfg = loadConfig({ dataDir: dir });
+    cfg.offline = true;
+    cfg.action.maxAttempts = 1;
+    const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+    const engine = new ExecuteEngine({
+      cfg, bridge, adapter, proxies: null,
+      forensics: { saveDrift: async () => ({ file: 'snapshot.html', missing: [] }) },
+      log: { debug() {}, info() {}, warn() {}, error() {} }, offline: true,
+    });
+    try {
+      const id = bridge.db.prepare('SELECT id FROM items ORDER BY created_at LIMIT 1').get().id;
+      const res = await engine.runJob(bridge.claim({ id }));
+      assert.equal(res.state, 'DEAD', 'attempts >= maxAttempts still dies');
+    } finally { bridge.close(); }
+  }
+  // SCHEMA_DRIFT remains fatal on the first attempt.
+  {
+    const dir = tmpDir('drift-fatal');
+    pinAccount(dir); pinTarget(dir); seedItem(dir);
+    const adapter = {
+      openProfile: async () => ({ loggedIn: true, loginRequired: false, browser: fakeBrowser(), session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+      create: async () => { throw new AppError('SCHEMA_DRIFT', 'drift'); },
+      close() {},
+    };
+    const cfg = loadConfig({ dataDir: dir });
+    cfg.offline = true;
+    cfg.action.maxAttempts = 4;
+    const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+    const engine = new ExecuteEngine({
+      cfg, bridge, adapter, proxies: null,
+      forensics: { saveDrift: async () => ({ file: 'snapshot.html', missing: ['x'] }) },
+      log: { debug() {}, info() {}, warn() {}, error() {} }, offline: true,
+    });
+    try {
+      const id = bridge.db.prepare('SELECT id FROM items ORDER BY created_at LIMIT 1').get().id;
+      const res = await engine.runJob(bridge.claim({ id }));
+      assert.equal(res.state, 'DEAD', 'SCHEMA_DRIFT is still fatal');
+    } finally { bridge.close(); }
+  }
+});
+
+
 test('target with biz only passes; a 15-char text is refused', async () => {
   const dir = tmpDir('biz-only');
   pinAccount(dir); pinTarget(dir, 'biz-1', { city: null, hoursJson: null });

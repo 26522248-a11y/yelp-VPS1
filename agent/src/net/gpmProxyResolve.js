@@ -245,11 +245,17 @@ async function resolveGpmProxy(opts = {}) {
         return pinned;
       }
       log.warn('gpm_pinned_proxy_mismatch', { email: acc.email, reason: (chk && chk.reason) || 'mismatch' });
+      if (chk && chk.reason === 'exit_geo_lookup_failed' && typeof proxies.report === 'function') {
+        try { proxies.report(pinned, false, 'GEO'); } catch (e) { /* best effort */ }
+      }
     }
   }
+  const reportHealth = (p, ok, c) => {
+    try { if (typeof proxies.report === 'function') proxies.report(p, ok, c); } catch (e) { /* best effort */ }
+  };
   let picked = /** @type {any} */ (await selectMatchingProxy({
     pool: proxies, exitGeo, account: acc,
-    excludeKeys: pinned ? [pinned.key] : [], forceLive: true, maxProbe: 16, usageOf,
+    excludeKeys: pinned ? [pinned.key] : [], forceLive: true, maxProbe: 16, usageOf, report: reportHealth,
   }));
   if (!picked && (!cfg.posting || cfg.posting.autoFetchProxy !== false)) {
     picked = await fetchMatchingProxyFromApi({ ...opts });

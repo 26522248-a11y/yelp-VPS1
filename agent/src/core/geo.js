@@ -15,7 +15,7 @@ const METROS = [
   { city: 'Philadelphia', state: 'PA', tz: 'America/New_York', locale: 'en-US', lat: 39.9526, lon: -75.1652, aliases: [] },
   { city: 'Washington', state: 'DC', tz: 'America/New_York', locale: 'en-US', lat: 38.9072, lon: -77.0369, aliases: ['washington dc', 'arlington', 'alexandria'] },
   { city: 'Atlanta', state: 'GA', tz: 'America/New_York', locale: 'en-US', lat: 33.749, lon: -84.388, aliases: [] },
-  { city: 'Miami', state: 'FL', tz: 'America/New_York', locale: 'en-US', lat: 25.7617, lon: -80.1918, aliases: ['miami beach'] },
+  { city: 'Miami', state: 'FL', tz: 'America/New_York', locale: 'en-US', lat: 25.7617, lon: -80.1918, aliases: ['miami beach', 'fort lauderdale'] },
   { city: 'Orlando', state: 'FL', tz: 'America/New_York', locale: 'en-US', lat: 28.5383, lon: -81.3792, aliases: [] },
   { city: 'Charlotte', state: 'NC', tz: 'America/New_York', locale: 'en-US', lat: 35.2271, lon: -80.8431, aliases: [] },
   { city: 'Norfolk', state: 'VA', tz: 'America/New_York', locale: 'en-US', lat: 36.8508, lon: -76.2859, aliases: ['virginia beach', 'chesapeake', 'portsmouth', 'hampton', 'newport news', 'suffolk'] },

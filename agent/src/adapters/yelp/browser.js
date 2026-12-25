@@ -132,50 +132,19 @@ const methods = {
       // Prefer a real click on the business card: the browser then sends the
       // /search Referer itself. A direct Page.navigate is the fallback and must
       // carry the referrer explicitly.
-      const aliasEsc = JSON.stringify(String(input.alias));
-      const clicked = await B.ev(lane, `(function(){
-        const want = String(${aliasEsc}).toLowerCase();
-        const a = [...document.querySelectorAll('a[href*="/biz/"]')]
-          .find(x => String(x.getAttribute('href') || '').toLowerCase().includes('/biz/' + want));
-        if (!a) return false;
-        a.scrollIntoView({ block: 'center' });
-        a.click();
-        return true;
-      })()`).catch(() => false);
-      let bizState;
-      if (clicked) {
-        // The search page already has an <h1>, so _waitStable alone returns the
-        // old document before the click navigation commits. Wait for the URL to
-        // reach /biz/ first, then let the real business page settle.
-        const navEnd = now() + Math.min(stepMs, 8000);
-        let lastState = null;
-        let onBiz = false;
-        while (now() < navEnd) {
-          // eslint-disable-next-line no-await-in-loop
-          lastState = await this._pageState(B, lane);
-          if (lastState && lastState.status !== 403 && !lastState.cmsg && /\/biz\//i.test(String(lastState.url || ''))) {
-            onBiz = true;
-            break;
-          }
-          // eslint-disable-next-line no-await-in-loop
-          await sleep(200);
-        }
-        if (onBiz) {
-          const step = {
-            url: lastState.url, title: '', status: 0, readyState: 'navigate', bytes: 0,
-            marker: 'h1', at: now(), via: 'click',
-          };
-          steps.push(step);
-          bizState = await this._waitStable(B, lane, { timeoutMs: stepMs, marker: 'h1' });
-          Object.assign(step, {
-            url: bizState.url || lastState.url, title: bizState.title, status: bizState.status,
-            readyState: bizState.readyState, bytes: bizState.bytes,
-          });
-        } else {
-          bizState = await go(`https://${HOST}/biz/${encodeURIComponent(input.alias)}`, 'h1', searchUrl);
-        }
-      } else {
-        bizState = await go(`https://${HOST}/biz/${encodeURIComponent(input.alias)}`, 'h1', searchUrl);
+      // Go to the /biz URL directly WITHOUT the /search Referer. Verified on
+      // 2026-12-25 against DataDome: navigating with referrer=/search?... (or
+      // a.click() from the search card) triggers a 403 interstitial (1552B),
+      // whereas a clean top-level navigation to /biz/<alias> returns 200 and
+      // renders the full page (~1.9MB). Keep the search visit + dwell first so
+      // the visit history stays human, then navigate top-level.
+      const bizUrl = `https://${HOST}/biz/${encodeURIComponent(input.alias)}`;
+      let bizState = await go(bizUrl, 'h1');
+      if (bizState && (bizState.status === 403 || bizState.cmsg || bizState.readyState === 'unknown')) {
+        // Bounded retry on a transient challenge shell: one fresh top-level
+        // load after a short pause before declaring CHALLENGE_BLOCKED.
+        await sleep(2000);
+        bizState = await go(bizUrl, 'h1');
       }
       await human.humanScroll(B, lane, { direction: 1, fraction: 0.45, rnd: () => rng.float(), sleepFn: sleep }).catch(() => {});
       await dwell();

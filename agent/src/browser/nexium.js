@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const https = require('https');
+const crypto = require('crypto');
 const { AppError, CODES } = require('../core/errors');
 const { now, sha1, sleep } = require('../core/util');
 const { proxyToUrl } = require('../net/proxyUrl');
@@ -22,6 +23,7 @@ const shared = require('./gpmlogin');
 const { RawWebSocket } = require('./rawWs');
 
 const DEFAULT_SESSION_MESSAGE = 'đăng nhập qua nexium bằng session không thành công';
+const NOOP_LOG = { debug() {}, info() {}, warn() {}, error() {} };
 const ROOT = profiles.ROOT;
 const {
   attachFirst, setupLane, checkSessionWithSeed, readTimezone, canonTz,
@@ -613,6 +615,36 @@ async function openProfileForPosting({ cfg, bridge, log, account, proxy, exitGeo
   }
 }
 
+// A blocked page (CHALLENGE_BLOCKED / PAGE_LOAD_INCOMPLETE) usually means the
+// profile cookie/fingerprint is flagged. Keep the old profile in Nexium (never
+// delete it) and point the mapping at a brand-new profile so the next retry
+// starts clean; the caller also drops the pinned proxy.
+/**
+ * @param {any} cfg
+ * @param {string} email
+ * @param {any} log
+ */
+async function rotateProfile(cfg, email, log = NOOP_LOG) {
+  const client = new NexiumClient(cfg, log);
+  await client.init();
+  const prev = profiles.getEntry(cfg, email);
+  const base = `${String(email || '').trim()}-${stampNow()}`;
+  let name = base;
+  let created = null;
+  for (let i = 0; i < 3 && !created; i++) {
+    const clash = await findProfileByName(client, name);
+    if (clash) { name = `${base}-${crypto.randomBytes(2).toString('hex')}`; continue; }
+    created = await createProfile(client, cfg, name, '');
+  }
+  if (!created) throw new AppError(CODES.GPM_INFRA, 'Nexium profile rotate could not allocate a fresh name');
+  const saved = profiles.putEntry(cfg, email, {
+    profileId: created.id, name: created.name || name, status: 'idle', ownerPid: null,
+    last_proxy_hash: null, rotated_from: (prev && prev.profileId) || null, rotated_at: now(),
+  });
+  log.info('gpm_profile_rotated', { email, from: (prev && prev.profileId) || null, profileId: created.id, driver: 'nexium' });
+  return saved;
+}
+
 function scheduleEngagement(cfg, email, encid, postedAtMs = Date.now()) {
   const days = (cfg && cfg.nexium && Array.isArray(cfg.nexium.engagementDays))
     ? cfg.nexium.engagementDays : [1, 3, 5, 7];
@@ -671,5 +703,5 @@ module.exports = {
   connectHandle, setupLane, attachFirst, checkSessionWithSeed, readTimezone, canonTz,
   expectedTimezone, ensureProfile, createProfile, findProfileByName, updateProfileProxy,
   startOnce, startWithRetry, storedSession, openProfileForPosting, status, stopOrphans,
-  sessionFailure, stampNow, scheduleEngagement, captureCookies, profiles, listItems,
+  rotateProfile, sessionFailure, stampNow, scheduleEngagement, captureCookies, profiles, listItems,
 };

@@ -154,6 +154,39 @@ class ExecuteEngine {
     });
   }
 
+  // Target-level challenge backoff persisted in kv: when DataDome blocks one
+  // business page across attempts, resting the target beats burning fresh
+  // profiles/proxies on every attempt (measured 2026-12-25: rotation alone did
+  // not clear the 403). Keep the account's profile and sticky exit untouched.
+  _targetChallengeState(alias) {
+    try {
+      const raw = this.bridge.kvGet(`target:challenge:${String(alias)}`);
+      if (!raw) return { count: 0, until: 0, lastAt: 0 };
+      const o = JSON.parse(raw) || {};
+      return { count: Number(o.count || 0), until: Number(o.until || 0), lastAt: Number(o.lastAt || 0) };
+    } catch (e) { return { count: 0, until: 0, lastAt: 0 }; }
+  }
+
+  _noteTargetChallenge(alias, isChallenge) {
+    const t = now();
+    const prev = this._targetChallengeState(alias);
+    const fresh = prev.lastAt && (t - prev.lastAt) < 2 * 3600e3;
+    const count = isChallenge ? (fresh ? prev.count + 1 : 1) : prev.count;
+    const base = Math.max(60000, Number((this.cfg.action || {}).challengeRetryBaseMs || 1800000));
+    const max = Math.max(base, Number((this.cfg.action || {}).challengeRetryMaxMs || 21600000));
+    let until = prev.until || 0;
+    if (isChallenge) {
+      const itemMs = Math.min(max, base * Math.pow(2, Math.max(0, count - 1)));
+      until = Math.max(until, t + itemMs);
+      // >=3 challenge hits within 2h -> target-wide rest of at least 3h.
+      if (count >= 3) until = Math.max(until, t + Math.min(max, 3 * 3600e3));
+    }
+    try {
+      this.bridge.kvSet(`target:challenge:${String(alias)}`, JSON.stringify({ count, until, lastAt: t }));
+    } catch (e) { /* best effort */ }
+    return { count, until, base, max };
+  }
+
   _linkRetryDelay() {
     const base = Math.max(5000, Number(this.cfg.recon.linkRotateMs) || 30000);
     const spread = Math.min(30000, Math.floor(base * 0.2));
@@ -1405,6 +1438,12 @@ class ExecuteEngine {
           hint: 'Run: node agent/bin/cli.js observe --enrich --alias ' + alias,
         });
       }
+      const chState = this._targetChallengeState(alias);
+      if (chState.until > now()) {
+        this.bridge.defer(item.id, { code: CODES.CHALLENGE_BLOCKED, message: 'target challenge cooldown', nextRunAt: chState.until });
+        this.log.info('execute_deferred', { id: item.id, reason: 'TARGET_CHALLENGE_COOLDOWN', waitMs: chState.until - now() });
+        return { id: item.id, state: 'PENDING', code: CODES.CHALLENGE_BLOCKED, ms: now() - t0, mutated };
+      }
 
       // Static preflight first: active hours, cooldowns, metro/target/text gates
       // must defer/block BEFORE any live proxy geo lookup, pool probing or
@@ -1711,6 +1750,8 @@ class ExecuteEngine {
         }
       }
 
+      const isChallengeShell = [CODES.CHALLENGE_BLOCKED, CODES.PAGE_LOAD_INCOMPLETE].includes(info.code);
+
       let drift = null;
       if ([CODES.SCHEMA_DRIFT, CODES.CHALLENGE_BLOCKED, CODES.PAGE_LOAD_INCOMPLETE].includes(info.code) && this.forensics) {
         try {
@@ -1732,12 +1773,26 @@ class ExecuteEngine {
       }
 
       try {
-        if (drift || info.permanent || !info.retryable || attempts >= maxAttempts) {
+        // A saved snapshot is not a fatal drift by itself: CHALLENGE_BLOCKED /
+        // PAGE_LOAD_INCOMPLETE also store one for debugging but must stay
+        // retryable until action.maxAttempts (only SCHEMA_DRIFT is fatal).
+        const fatalDrift = info.code === CODES.SCHEMA_DRIFT && drift;
+        if (fatalDrift || info.permanent || !info.retryable || attempts >= maxAttempts) {
           this.bridge.dead(item.id, { code: info.code, message: info.message });
           this.log.warn('execute_dead', { id: item.id, account: item.account, code: info.code, attempts });
           return { id: item.id, state: 'DEAD', code: info.code, ms: now() - t0, mutated, drift: drift || null };
         }
-        const delay = backoffMs(attempts, this.cfg.action.retryBaseMs, this.cfg.action.retryMaxMs);
+        let delay = backoffMs(attempts, this.cfg.action.retryBaseMs, this.cfg.action.retryMaxMs);
+        if (isChallengeShell) {
+          const chAlias = (item.payload && item.payload.alias) || item.target || '';
+          const c = this._noteTargetChallenge(chAlias, info.code === CODES.CHALLENGE_BLOCKED);
+          delay = Math.min(c.max, c.base * Math.pow(2, Math.max(0, attempts - 1)));
+          // Jitter 0-5min so multiple accounts do not reopen together.
+          const nextAt = Math.max(now() + delay, c.until) + Math.floor(Math.random() * 300e3);
+          this.bridge.retry(item.id, { code: info.code, message: info.message, nextRunAt: nextAt });
+          this.log.warn('execute_retry', { id: item.id, account: item.account, code: info.code, delay: nextAt - now(), attempts });
+          return { id: item.id, state: 'PENDING', code: info.code, ms: now() - t0, mutated };
+        }
         this.bridge.retry(item.id, { code: info.code, message: info.message, nextRunAt: now() + delay });
         this.log.warn('execute_retry', { id: item.id, account: item.account, code: info.code, delay, attempts });
         return { id: item.id, state: 'PENDING', code: info.code, ms: now() - t0, mutated };

@@ -41,6 +41,10 @@ const DEFAULTS = {
     maxAttempts: 4,
     retryBaseMs: 1500,
     retryMaxMs: 120000,
+    // Challenge backoff: DataDome challenge shells need a long cool-down, not
+    // a 1.5s loop that burns accounts and profiles on a flagged target.
+    challengeRetryBaseMs: 1800000,
+    challengeRetryMaxMs: 21600000,
     // Reconcile guard: before a retried/mutated submit, listMyReviews must not
     // already contain the review. Disable for a straight login -> review ->
     // observe flow (advanced use: duplicates become possible).
@@ -283,7 +287,7 @@ const SCHEMA = {
   },
   action: {
     ratePerSec: D.num, jobGapMs: D.num, maxAttempts: D.num, retryBaseMs: D.num,
-    retryMaxMs: D.num, guard: D.bool,
+    retryMaxMs: D.num, challengeRetryBaseMs: D.num, challengeRetryMaxMs: D.num, guard: D.bool,
   },
   chrome: {
     launchMinMs: D.num, launchMaxMs: D.num, launchWindowMs: D.num,

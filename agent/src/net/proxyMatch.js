@@ -165,9 +165,9 @@ async function proxyMatchesAccountLive(proxy, account, { exitGeo = null } = {}) 
 // Static state/city tokens are trusted first (fast, offline, test-friendly);
 // country-only rows are probed live through the exit (up to maxProbe).
 /**
- * @param {{ pool?: any, exitGeo?: any, account?: any, excludeKeys?: any[], forceLive?: boolean, maxProbe?: number, usageOf?: Function|null }} [opts]
+ * @param {{ pool?: any, exitGeo?: any, account?: any, excludeKeys?: any[], forceLive?: boolean, maxProbe?: number, usageOf?: Function|null, report?: Function|null }} [opts]
  */
-async function selectMatchingProxy({ pool, exitGeo = null, account, excludeKeys = [], forceLive = false, maxProbe = 16, usageOf = null } = {}) {
+async function selectMatchingProxy({ pool, exitGeo = null, account, excludeKeys = [], forceLive = false, maxProbe = 16, usageOf = null, report = null } = {}) {
   if (!pool) return null;
   const alive = (typeof pool.alive === 'function' ? pool.alive() : (typeof pool.all === 'function' ? pool.all() : [])) || [];
   const excluded = new Set((excludeKeys || []).filter(Boolean).map(String));
@@ -190,7 +190,12 @@ async function selectMatchingProxy({ pool, exitGeo = null, account, excludeKeys 
     probed++;
     let geo = null;
     try { geo = await exitGeo.geoFor(px); } catch (e) { geo = null; }
-    if (!geo) continue;
+    if (!geo) {
+      // Dead/expired provider session (e.g. CONNECT 466): record a strike so
+      // repeated probes stop re-selecting it once health cooldown kicks in.
+      if (typeof report === 'function') { try { report(px, false, 'GEO'); } catch (e) { /* best effort */ } }
+      continue;
+    }
     const m = matchGeo(geo, account);
     if (m.ok) return { proxy: px, geo, source: 'live' };
   }

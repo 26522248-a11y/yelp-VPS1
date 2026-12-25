@@ -172,7 +172,7 @@ test('the draft editor is cleared through selectAll/Backspace before typing', as
   assert.equal(typed, false, 'no text typed into a dirty editor');
 });
 
-test('journey omits find_loc without a city and prefers a DOM click (referrer fallback)', async () => {
+test('journey omits find_loc without a city and navigates to /biz directly without a /search referrer', async () => {
   const adapter = Object.create(YelpAdapter.prototype);
   adapter.log = { debug() {}, info() {}, warn() {}, error() {} };
   adapter.cfg = { chrome: { cdpNavMs: 1500, dwellMinMs: 0, dwellMaxMs: 1, stepWaitMs: 500 } };
@@ -183,7 +183,6 @@ test('journey omits find_loc without a city and prefers a DOM click (referrer fa
     ev: async (lane, expr) => {
       const s = String(expr);
       if (s.includes('scrollBy')) return null;
-      if (s.includes('querySelectorAll') && s.includes('/biz/')) return true;
       if (s.includes('resolvedOptions')) return JSON.stringify({ tz: 'America/New_York', open: '', origin: 'biz-details-war-button', form: { cta: true } });
       if (s.includes('performance.getEntriesByType')) return state;
       if (s.includes('outerHTML')) return '<html data-cookbook-theme="light"><head><title>Biz - Yelp</title></head><body><h1>Biz</h1>' + 'x'.repeat(6000) + '</body></html>';
@@ -194,22 +193,34 @@ test('journey omits find_loc without a city and prefers a DOM click (referrer fa
   const out = await adapter._browseJourney(B, { sid: 'S' }, 'S', { id: 'i', alias: 'biz-x', city: null }, 1500);
   assert.ok(navs[0].url.includes('/search?find_desc='));
   assert.ok(!/find_loc/.test(navs[0].url), 'no find_loc when city is null');
-  assert.equal(navs.length, 1, 'the business page was reached by clicking, not a second navigate');
+  assert.equal(navs.length, 2, 'search then top-level navigate to /biz');
+  assert.equal(navs[1].url, 'https://www.yelp.com/biz/biz-x');
+  assert.equal(navs[1].referrer, undefined, 'no /search referrer (avoids DataDome 403)');
   assert.equal(out.journey.ok, true);
 
-  // Fallback: no link on the results page -> navigate with an explicit referrer.
+  // City present -> find_loc preserved; first biz 403 retried once cleanly.
   navs.length = 0;
+  let bizCalls = 0;
   const B2 = {
-    send: B.send,
+    send: async (m, p) => {
+      if (m === 'Page.navigate') {
+        navs.push(p);
+        if (String(p.url).endsWith('/biz/biz-x')) bizCalls++;
+      }
+      return { result: {} };
+    },
     ev: async (lane, expr) => {
       const s = String(expr);
-      if (s.includes('querySelectorAll') && s.includes('/biz/')) return false;
+      if (s.includes('performance.getEntriesByType') && String(navs[navs.length - 1].url).endsWith('/biz/biz-x') && bizCalls === 1) {
+        return JSON.stringify({ url: navs[navs.length - 1].url, title: 'yelp.com', status: 403, readyState: 'complete', bytes: 1552, hasBody: true, bodyLen: 0, cmsg: true });
+      }
       return B.ev(lane, expr);
     },
   };
-  await adapter._browseJourney(B2, { sid: 'S' }, 'S', { id: 'i', alias: 'biz-x', city: 'Norfolk' }, 1500);
-  assert.equal(navs.length, 2);
-  assert.equal(navs[1].referrer, navs[0].url, 'fallback navigate carries the search Referer');
+  const out2 = await adapter._browseJourney(B2, { sid: 'S' }, 'S', { id: 'i', alias: 'biz-x', city: 'Norfolk' }, 1500);
+  assert.equal(out2.journey.ok, true);
+  assert.equal(bizCalls, 2, 'one bounded clean retry after a 403 shell');
+  assert.equal(navs[1].referrer, undefined);
   assert.match(navs[0].url, /find_loc=Norfolk/);
 });
 
