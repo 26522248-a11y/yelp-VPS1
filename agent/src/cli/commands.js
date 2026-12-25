@@ -747,6 +747,7 @@ async function runExecution(ctx, opts = {}) {
     dryRun,
     id: opts.id || f.id,
     accountId: opts.accountId || f.accountId,
+    targets: opts.targets,
     rate: f.rate,
     guard,
     budgetMs: Math.max(1000, hardMs - 750),
@@ -1514,10 +1515,32 @@ async function cmdBatch(ctx) {
       next: ['node agent/bin/cli.js batch --accounts <file> --targets <file> --limit 3 --json'],
     };
   }
+  const plan = /** @type {any} */ (seeded.plan || {});
+  let targets = Array.isArray(plan.targets) ? plan.targets.map(String).filter(Boolean) : [];
+  if (!targets.length && Array.isArray(plan.sample)) {
+    targets = plan.sample.map(s => s && s.target ? String(s.target) : '').filter(Boolean);
+  }
+  if (!targets.length && Array.isArray(plan.gen)) {
+    targets = plan.gen.map(g => g && g.target ? String(g.target) : '').filter(Boolean);
+  }
+  if (!targets.length) {
+    const fallback = new Set();
+    if (f.alias) fallback.add(String(f.alias));
+    if (f.targets) {
+      try {
+        const auto = isAutoText(f.text);
+        for (const q of parseTargetsFile(f.targets, auto ? null : f.text, f.rating)) {
+          if (q && q.alias) fallback.add(String(q.alias));
+        }
+      } catch (e) { /* parseTargetsFile already reported the config error in seed */ }
+    }
+    targets = [...fallback];
+  }
   const res = await runExecution(ctx, {
     limit: f.all ? Number.MAX_SAFE_INTEGER : (f.limit || ctx.cfg.limits.default),
     all: !!f.all,
     accountId: f.accountId,
+    targets,
   });
   const summary = /** @type {any} */ (res.summary);
   summary.seeded = seeded.plan.items;

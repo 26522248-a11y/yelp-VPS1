@@ -388,4 +388,22 @@ test('events/runs go to append-only JSONL and secrets are masked', () => {
   } finally { bridge.close(); }
 });
 
+test('bridge.claim({ targets }) only claims matching targets and empty targets claims nothing', () => {
+  const dir = tmpDir('claim-targets');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.seedItems([
+      { account: 'a@example.com', target: 'biz-a', payload: { text: TEXT } },
+      { account: 'b@example.com', target: 'biz-b', payload: { text: TEXT } },
+    ]);
+    const bRow = bridge.db.prepare("SELECT id FROM items WHERE target='biz-b'").get();
+    assert.equal(bridge.claim({ targets: [] }), null, 'empty targets must not claim anything');
+    const claimed = bridge.claim({ targets: ['biz-a'] });
+    assert.ok(claimed);
+    assert.equal(claimed.target, 'biz-a');
+    assert.equal(bridge.get(bRow.id).state, 'PENDING', 'biz-b must stay untouched');
+  } finally { bridge.close(); }
+});
+
+
 

@@ -663,3 +663,23 @@ test('a failed login still closes the Chrome opened by openProfile (P1)', async 
 
 // ---------- P1 regression: enrichment never downgrades a real review_count ----------
 
+test('Runner.run({ targets }) processes only listed targets and leaves other PENDING items untouched', async () => {
+  const dir = tmpDir('runner-targets');
+  pinAccount(dir); pinTarget(dir, 'biz-a'); pinTarget(dir, 'biz-b');
+  seedItem(dir, 'user1@example.com', 'biz-a');
+  seedItem(dir, 'user1@example.com', 'biz-b');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const adapter = profileAdapter();
+  const runner = new Runner({ cfg, bridge, proxies: null, forensics: null, offline: true, log: { debug() {}, info() {}, warn() {}, error() {} }, adapterFactory: () => adapter });
+  try {
+    const out = await runner.run({ targets: ['biz-a'], limit: 10, offline: true, lock: false });
+    assert.equal(out.done, 1);
+    assert.equal(bridge.db.prepare("SELECT state FROM items WHERE target='biz-a'").get().state, 'DONE');
+    const other = bridge.db.prepare("SELECT state, attempts FROM items WHERE target='biz-b'").get();
+    assert.equal(other.state, 'PENDING');
+    assert.equal(other.attempts, 0);
+  } finally { bridge.close(); }
+});
+

@@ -142,6 +142,7 @@ class Runner {
     const filter = {};
     if (opts.accountId) filter.accountId = String(opts.accountId);
     if (opts.id) filter.id = String(opts.id);
+    if (Array.isArray(opts.targets) && opts.targets.length) filter.targets = opts.targets.map(String);
     // The configured pacing is the default; --rate still overrides it and
     // --rate 0 disables the delay explicitly.
     // Delay between jobs: --rate (per-second) wins, then action.jobGapMs, then
@@ -167,6 +168,15 @@ class Runner {
         return {
           mode: 'execute', simulate: true, planOnly: true, plan, ms: 0, processed: 0,
           ...this.counters, stopped: 'plan_only', timedOut: false,
+          limits: { limit: opts.all ? null : limit, all: !!opts.all },
+          state: null,
+        };
+      }
+
+      if (Array.isArray(opts.targets) && opts.targets.length === 0) {
+        return {
+          mode: 'execute', simulate: false, ms: now() - startedAt, processed: 0,
+          ...this.counters, stopped: 'no_work', timedOut: false,
           limits: { limit: opts.all ? null : limit, all: !!opts.all },
           state: null,
         };

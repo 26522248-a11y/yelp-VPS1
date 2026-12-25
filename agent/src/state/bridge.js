@@ -989,6 +989,7 @@ class Bridge {
   // the one-shot post/batch commands.
   claim(filter = {}) {
     const f = filter || {};
+    if (Array.isArray(f.targets) && f.targets.length === 0) return null;
     const t = now();
     return this._tx(() => {
       const args = [];
@@ -1008,6 +1009,10 @@ class Bridge {
           )`;
         args.push(t);
         if (f.accountId) { sql += ' AND account=?'; args.push(String(f.accountId)); }
+        if (Array.isArray(f.targets) && f.targets.length) {
+          sql += ` AND target IN (${f.targets.map(() => '?').join(',')})`;
+          for (const x of f.targets) args.push(String(x));
+        }
         sql += ' ORDER BY priority DESC, next_run_at ASC, updated_at ASC LIMIT 1';
       }
       const row = this.db.prepare(sql).get(...args);
