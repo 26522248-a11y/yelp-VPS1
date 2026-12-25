@@ -27,6 +27,27 @@ const {
   encidFromReviewShare,
 } = dom;
 
+// Classify a /profile (or /user_details) HTML response using page structure,
+// never raw i18n strings: a logged-in Yelp page embeds "Log In", hcaptcha and
+// "We need to confirm it's really you" inside its translation JSON.
+function parseProfilePageForGuard(status, text, url = '') {
+  const s = Number(status) || 0;
+  const t = String(text || '');
+  const u = String(url || '');
+  const m = t.match(/user_details\?userid=([A-Za-z0-9_-]+)/);
+  const userid = m ? m[1] : null;
+  const hasFirstName = /\bname\s*=\s*["']?first_name\b/i.test(t);
+  if (s === 403 || s === 429) return { ok: false, login: false, retryable: true, status: s, userid, reason: `http_${s}` };
+  if (s === 401) return { ok: false, login: true, retryable: false, status: s, userid, reason: 'unauthorized' };
+  if (/\/login(?:[/?#]|$)/i.test(u)) return { ok: false, login: true, retryable: false, status: s, userid, reason: 'login_redirect' };
+  if (userid || hasFirstName) return { ok: true, login: false, retryable: false, status: s, userid, reason: 'ok' };
+  const hasPassword = /\bname\s*=\s*["']?password\b/i.test(t) || /\btype\s*=\s*["']password["']/i.test(t);
+  const loginForm = /<form\b[^>]*\baction\s*=\s*["'][^"']*\/login[^"']*["']/i.test(t) || (hasPassword && /\/login/i.test(t));
+  if (loginForm) return { ok: false, login: true, retryable: false, status: s, userid: null, reason: 'login_form' };
+  if (s === 200) return { ok: false, login: true, retryable: false, status: s, userid: null, reason: 'no_profile_markers' };
+  return { ok: false, login: false, retryable: true, status: s, userid: null, reason: `http_${s}` };
+}
+
 class YelpAdapter {  constructor(opts = {}) {
     this.cfg = opts.cfg;
     this.log = opts.log || { debug() {}, info() {}, warn() {}, error() {} };
@@ -359,27 +380,51 @@ class YelpAdapter {  constructor(opts = {}) {
     await handle.sendS(lane, 'Page.navigate', { url: `https://${HOST}/profile` });
     const raw = await handle.ev(lane, `(async () => {
       try {
-        const get = async (u) => { const r = await fetch(u, { credentials: 'include' }); return { s: r.status, t: await r.text() }; };
-        const p = await get('/profile');
-        if (/Log In|hcaptcha|We need to confirm/i.test(p.t || '')) return JSON.stringify({ s: p.s, error: 'login_or_challenge' });
-        const m = String(p.t || '').match(/user_details\\?userid=([A-Za-z0-9_-]+)/);
-        if (!m) return JSON.stringify({ s: p.s, error: 'no_user_details' });
-        const u = await get('/user_details?userid=' + m[1]);
-        const out = [];
-        const re = /href="[^"]*\\/biz\\/([A-Za-z0-9_-]+)\\?[^"]*hrid=([A-Za-z0-9_-]{15,})/g;
-        let x;
-        while ((x = re.exec(u.t || ''))) out.push({ alias: x[1], encid: x[2] });
-        return JSON.stringify({ s: u.s, rows: out });
-      } catch (e) { return JSON.stringify({ s: 0, error: String((e && e.message) || e).slice(0, 120) }); }
+        const r = await fetch('/profile', { credentials: 'include' });
+        const t = await r.text();
+        return JSON.stringify({ status: r.status, text: t, url: r.url });
+      } catch (e) { return JSON.stringify({ status: 0, error: String((e && e.message) || e).slice(0, 120) }); }
     })()`);
     let j = null;
     try { j = JSON.parse(raw || 'null'); } catch (e) { j = null; }
     if (!j) throw new AppError(CODES.NETWORK_TIMEOUT, 'browser reconcile: empty response');
-    if (j.error) {
-      if (/login_or_challenge/i.test(j.error)) throw new AppError(CODES.SESSION_EXPIRED, 'browser reconcile: session requires re-login');
-      throw new AppError(CODES.SCHEMA_DRIFT, `browser reconcile: ${j.error}`, { missing: ['user_details?userid', 'profile review list'], status: j.s });
+    if (j.error) throw new AppError(CODES.NETWORK_TIMEOUT, `browser reconcile: ${j.error}`);
+    const guard = parseProfilePageForGuard(j.status, j.text, j.url);
+    if (!guard.ok) {
+      if (guard.retryable) throw new AppError(CODES.NETWORK_TIMEOUT, `browser reconcile: HTTP ${guard.status || j.status}`);
+      if (guard.login) throw new AppError(CODES.SESSION_EXPIRED, 'browser reconcile: session requires re-login');
+      throw new AppError(CODES.SCHEMA_DRIFT, `browser reconcile: ${guard.reason}`, {
+        missing: ['user_details?userid', 'profile review list'], status: guard.status,
+      });
     }
-    return Array.isArray(j.rows) ? j.rows : [];
+    if (!guard.userid) {
+      throw new AppError(CODES.SCHEMA_DRIFT, 'browser reconcile: no_user_details', {
+        missing: ['user_details?userid', 'profile review list'], status: guard.status,
+      });
+    }
+    const detailsPath = '/user_details?userid=' + encodeURIComponent(guard.userid);
+    const raw2 = await handle.ev(lane, `(async () => {
+      try {
+        const r = await fetch(${JSON.stringify(detailsPath)}, { credentials: 'include' });
+        const t = await r.text();
+        return JSON.stringify({ status: r.status, text: t, url: r.url });
+      } catch (e) { return JSON.stringify({ status: 0, error: String((e && e.message) || e).slice(0, 120) }); }
+    })()`);
+    let j2 = null;
+    try { j2 = JSON.parse(raw2 || 'null'); } catch (e) { j2 = null; }
+    if (!j2) throw new AppError(CODES.NETWORK_TIMEOUT, 'browser reconcile: empty response');
+    if (j2.error) throw new AppError(CODES.NETWORK_TIMEOUT, `browser reconcile: ${j2.error}`);
+    const s2 = Number(j2.status) || 0;
+    if (s2 === 403 || s2 === 429) throw new AppError(CODES.NETWORK_TIMEOUT, `browser reconcile: HTTP ${s2}`);
+    if (s2 === 401 || /\/login(?:[/?#]|$)/i.test(String(j2.url || ''))) {
+      throw new AppError(CODES.SESSION_EXPIRED, 'browser reconcile: session requires re-login');
+    }
+    if (s2 && s2 !== 200) throw new AppError(CODES.NETWORK_TIMEOUT, `browser reconcile: HTTP ${s2}`);
+    const out = [];
+    const re = /href=["'][^"']*\/biz\/([A-Za-z0-9_-]+)[^"']*(?:[?&]|&amp;)hrid=([A-Za-z0-9_-]{15,})[^"']*["']/g;
+    let x;
+    while ((x = re.exec(String(j2.text || '')))) out.push({ alias: x[1], encid: x[2] });
+    return out;
   }
 
   async listMyReviews(ctx) {
@@ -394,11 +439,15 @@ class YelpAdapter {  constructor(opts = {}) {
       }),
       timeoutMs: this.cfg.timeouts.profileMs,
     });
-    if (ctx && p.headers['set-cookie']) ctx.absorb(p.headers['set-cookie']);
+    if (ctx && p.headers && p.headers['set-cookie']) ctx.absorb(p.headers['set-cookie']);
+    if (Number(p.status) === 403 || Number(p.status) === 429) {
+      throw new AppError(CODES.NETWORK_TIMEOUT, `myReviews: HTTP ${p.status}`);
+    }
     this._guardStatus(p, 'myReviews');
-    const m = (p.text || '').match(/user_details\?userid=([A-Za-z0-9_-]+)/);
-    if (!m) {
-      if (/Log In|hcaptcha|We need to confirm/i.test(p.text || '')) {
+    const guard = parseProfilePageForGuard(p.status, p.text, p.url || '');
+    if (!guard.ok) {
+      if (guard.retryable) throw new AppError(CODES.NETWORK_TIMEOUT, `myReviews: HTTP ${guard.status || p.status}`);
+      if (guard.login) {
         throw new AppError(CODES.SESSION_EXPIRED, 'myReviews: profile requires login/challenge', { status: p.status });
       }
       throw new DriftError('myReviews: profile layout has no user_details link', {
@@ -406,9 +455,15 @@ class YelpAdapter {  constructor(opts = {}) {
         missing: ['user_details?userid', 'profile review list'],
       });
     }
+    if (!guard.userid) {
+      throw new DriftError('myReviews: profile layout has no user_details link', {
+        stage: 'action', status: p.status, body: p.text,
+        missing: ['user_details?userid', 'profile review list'],
+      });
+    }
     const h = await pool.request({
       method: 'GET',
-      path: '/user_details?userid=' + m[1],
+      path: '/user_details?userid=' + encodeURIComponent(guard.userid),
       headers: this._headers(ctx, {
         accept: 'text/html,application/xhtml+xml',
         'sec-fetch-mode': 'navigate',
@@ -416,10 +471,13 @@ class YelpAdapter {  constructor(opts = {}) {
       }),
       timeoutMs: this.cfg.timeouts.profileMs,
     });
-    if (ctx && h.headers['set-cookie']) ctx.absorb(h.headers['set-cookie']);
+    if (ctx && h.headers && h.headers['set-cookie']) ctx.absorb(h.headers['set-cookie']);
+    if (Number(h.status) === 403 || Number(h.status) === 429) {
+      throw new AppError(CODES.NETWORK_TIMEOUT, `myReviews: HTTP ${h.status}`);
+    }
     this._guardStatus(h, 'myReviews');
     const out = [];
-    const re = /href="[^"]*\/biz\/([A-Za-z0-9_-]+)\?[^"]*hrid=([A-Za-z0-9_-]{15,})/g;
+    const re = /href=["'][^"']*\/biz\/([A-Za-z0-9_-]+)[^"']*(?:[?&]|&amp;)hrid=([A-Za-z0-9_-]{15,})[^"']*["']/g;
     let x;
     while ((x = re.exec(h.text || ''))) out.push({ alias: x[1], encid: x[2] });
     return out;
@@ -614,4 +672,4 @@ function createYelpAdapter(opts) {
   return new YelpAdapter(opts);
 }
 
-module.exports = { createYelpAdapter, YelpAdapter, parseProfile, cookieHeader, classifyPageLoad, ctaKindOf, pickReviewCta, editorLengthVerdict, journeyProbeJs, createReviewEntry, findCreateReviewPayload, operationNamesOf, encidFromReviewShare, HOST, sleep };
+module.exports = { createYelpAdapter, YelpAdapter, parseProfilePageForGuard, parseProfile, cookieHeader, classifyPageLoad, ctaKindOf, pickReviewCta, editorLengthVerdict, journeyProbeJs, createReviewEntry, findCreateReviewPayload, operationNamesOf, encidFromReviewShare, HOST, sleep };

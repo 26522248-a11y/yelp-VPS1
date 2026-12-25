@@ -418,3 +418,76 @@ test('yelp wire format and DOM helpers live in their own modules (P2)', () => {
   assert.equal(yelp.createReviewEntry, gql.createReviewEntry);
 });
 
+
+test('parseProfilePageForGuard treats i18n Log In/hcaptcha/confirm strings on a logged-in profile as logged in', () => {
+  const yelp = require('../src/adapters/yelp');
+  assert.equal(typeof yelp.parseProfilePageForGuard, 'function');
+  const html = [
+    '<html><head><script>window.I18N={"Log In":"Log In",',
+    '"hcaptcha":"<a %{hcaptcha_info}>This site is protected by hCaptcha</a>",',
+    '"confirm":"<0>We need to confirm it’s really you.</0> We’ve sent an email with a login link"}</script></head>',
+    '<body><input name="first_name" value="Hanna"><a href="/user_details?userid=ABC">Reviews</a></body></html>',
+  ].join('');
+  const out = yelp.parseProfilePageForGuard(200, html, 'https://www.yelp.com/profile');
+  assert.equal(out.ok, true);
+  assert.equal(out.login, false);
+  assert.equal(out.userid, 'ABC');
+});
+
+test('parseProfilePageForGuard flags a real login form as login, not as a logged-in profile', () => {
+  const yelp = require('../src/adapters/yelp');
+  const html = '<html><body><form action="/login" method="post"><input type="email" name="email"><input type="password" name="password"><button>Log In</button></form></body></html>';
+  const out = yelp.parseProfilePageForGuard(200, html, 'https://www.yelp.com/login');
+  assert.equal(out.ok, false);
+  assert.equal(out.login, true);
+  const formOnly = yelp.parseProfilePageForGuard(200, html, 'https://www.yelp.com/profile');
+  assert.equal(formOnly.ok, false);
+  assert.equal(formOnly.login, true);
+});
+
+test('listMyReviewsInBrowser: logged-in HTML with i18n strings parses rows instead of SESSION_EXPIRED', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.cfg = { timeouts: { profileMs: 1000 } };
+  adapter.log = { debug() {}, info() {}, warn() {}, error() {} };
+  const profileHtml = [
+    '<script>{"Log In":"Log In","hcaptcha_info":"This site is protected by hCaptcha",',
+    '"confirm":"<0>We need to confirm it’s really you.</0>"}</script>',
+    '<input name="first_name" value="Hanna"><a href="/user_details?userid=ABC">Reviews</a>',
+  ].join('');
+  const rowsHtml = '<a href="/biz/biz-x?osq=foo&amp;hrid=ENCID123456789012">review</a>'
+    + '<a href="/biz/biz-y?hrid=ENCID098765432109">review2</a>';
+  const handle = {
+    first: 'target-1',
+    send: async (method) => (method === 'Target.attachToTarget' ? { result: { sessionId: 'S1' } } : { result: {} }),
+    sendS: async () => ({ result: {} }),
+    ev: async (lane, expr) => {
+      if (expr.includes("fetch('/profile'")) return JSON.stringify({ status: 200, url: 'https://www.yelp.com/profile', text: profileHtml });
+      if (expr.includes('/user_details?userid=')) return JSON.stringify({ status: 200, url: 'https://www.yelp.com/user_details?userid=ABC', text: rowsHtml });
+      return null;
+    },
+  };
+  const rows = await adapter.listMyReviewsInBrowser(handle, 'biz-x');
+  assert.deepEqual(rows, [
+    { alias: 'biz-x', encid: 'ENCID123456789012' },
+    { alias: 'biz-y', encid: 'ENCID098765432109' },
+  ]);
+});
+
+test('listMyReviewsInBrowser maps HTTP 403/429 to retryable NETWORK_TIMEOUT, not SESSION_EXPIRED', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.cfg = { timeouts: { profileMs: 1000 } };
+  adapter.log = { debug() {}, info() {}, warn() {}, error() {} };
+  for (const status of [403, 429]) {
+    const handle = {
+      first: 'target-1',
+      send: async (method) => (method === 'Target.attachToTarget' ? { result: { sessionId: 'S1' } } : { result: {} }),
+      sendS: async () => ({ result: {} }),
+      ev: async () => JSON.stringify({ status, url: 'https://www.yelp.com/profile', text: '' }),
+    };
+    await assert.rejects(
+      adapter.listMyReviewsInBrowser(handle, 'biz-x'),
+      (e) => e instanceof AppError && e.code === CODES.NETWORK_TIMEOUT && /HTTP 403|HTTP 429/.test(e.message) && e.code !== CODES.SESSION_EXPIRED,
+    );
+  }
+});
+
